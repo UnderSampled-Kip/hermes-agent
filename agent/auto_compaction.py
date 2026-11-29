@@ -28,6 +28,21 @@ class AutoCompactionPolicy:
     api_mode: str = ""
 
 
+@dataclass(frozen=True)
+class CompactionReadback:
+    """Auto-compaction settings a native runtime itself reported for this conversation (never a Hermes guess).
+    ``enabled``/``threshold``/``window``: the runtime's own effective answer (None: not reported); ``config_limit``:
+    a token limit read back from the runtime's own configuration (its config files, not Hermes'). ``default``: the
+    runtime's default threshold derived by its plugin from a version-matched source rule the runtime does not report,
+    with ``default_source`` naming that derivation (shown only when nothing above answers)."""
+    enabled: bool | None = None
+    threshold: int | None = None
+    window: int | None = None
+    config_limit: int | None = None
+    default: int | None = None
+    default_source: str | None = None
+
+
 def resolve_policy(cfg: dict, api_mode: str) -> AutoCompactionPolicy:
     selected = cfg.get("auto")
     # YAML 1.1 loaders parse an unquoted off scalar as False. Keep the
@@ -97,7 +112,33 @@ def host_auto_enabled(agent) -> bool:
     return policy_for(agent).mode == "hermes"
 
 
-_NO_LIMIT = object()
+@dataclass(frozen=True)
+class ManualCompaction:
+    """How a manual ``/compress`` compacts a conversation under its CONFIGURED compaction. The route's compactor is the
+    engine: ``"hermes"`` (the configured Hermes compressor or context engine of an ordinary route) or ``"native"`` (the
+    runtime's own compactor on its authoritative session; a transcript-mirror summary would not shrink it).
+    ``compression.auto`` only schedules automatic passes (native, hermes or off) and never forbids a manual one.
+    ``refusal``: why the configured compaction cannot run (nothing is attempted, no other engine is substituted)."""
+    engine: str
+    policy: AutoCompactionPolicy | None = None
+    refusal: str | None = None
+
+
+def manual_compaction(cfg: dict, api_mode: str) -> ManualCompaction:
+    """The configured manual compaction of a conversation on ``api_mode`` (``cfg``: its ``compression`` block)."""
+    runtime = _runtime(api_mode)
+    if runtime is None:  # ordinary route: its existing manual path resolves the configured compressor/engine
+        return ManualCompaction("hermes")
+    label = runtime.display_name or runtime.name
+    try:
+        policy = resolve_policy(cfg or {}, api_mode)
+    except ValueError as exc:
+        return ManualCompaction("native", refusal=(
+            f"the compression settings in config.yaml are invalid for {label} ({exc}). Fix them, then run /compress "
+            "again"))
+    if not runtime.supports_manual_compaction:
+        return ManualCompaction("native", policy, refusal=f"{label} doesn't support manual compaction")
+    return ManualCompaction("native", policy)
 
 
 def status_line(agent) -> str | None:
@@ -123,15 +164,49 @@ def status_line(agent) -> str | None:
         if limit is not None:
             return t("compression.auto.hermes_limit", tokens=f"{limit:,}", source=source)
         return t("compression.auto.native_unknown", runtime=label)
-    session_limit = getattr(runtime.session(agent), "auto_compact_token_limit", _NO_LIMIT) if limit is None else _NO_LIMIT
-    if session_limit is not _NO_LIMIT:
-        # The live session reports the limit its launch config resolved (the runtime's own config file).
-        limit, source = session_limit, f"{label} config"
+    readback = _readback(runtime, agent)
+    if readback.enabled is False:
+        return t("compression.auto.native_reported_off", runtime=label)
+    if readback.threshold is not None:
+        window = f"{readback.window:,}" if readback.window else "?"
+        return t("compression.auto.native_reported", runtime=label, tokens=f"{readback.threshold:,}", window=window)
+    if limit is None and readback.config_limit is not None:
+        # The runtime read its own configuration back (a launch config this conversation did not override).
+        limit, source = readback.config_limit, f"{label} config"
     elif limit is None:
         limit, source = runtime.native_compaction_limit(policy)
         if source == "disabled":
             return t("compression.auto.native_disabled", runtime=label)
+    if limit is None and readback.default is not None and readback.default_source:
+        return t("compression.auto.native_default_derived", runtime=label, tokens=f"{readback.default:,}",
+                 source=readback.default_source)
     if limit is None:
+        if readback.window:
+            return t("compression.auto.native_unknown_window", runtime=label, window=f"{readback.window:,}")
         return t("compression.auto.native_unknown", runtime=label)
     key = "native_window" if runtime.compaction_limit_is_window else "native_limit"
     return t(f"compression.auto.{key}", runtime=label, tokens=f"{limit:,}", source=source)
+
+
+def native_window(agent) -> tuple[str, int | None] | None:
+    """``(runtime label, usable context window)`` the conversation's native runtime reported for the model it runs
+    now (``CompactionReadback.window``; None: not reported), or None for an ordinary Hermes route, whose window stays
+    Hermes' model metadata. Read-only; the readback may read the runtime's own files: call off the event loop."""
+    runtime = _runtime(getattr(agent, "api_mode", ""))
+    if runtime is None:
+        return None
+    window = _readback(runtime, agent).window
+    return runtime.display_name or runtime.name, window if type(window) is int and window > 0 else None
+
+
+def _readback(runtime, agent) -> CompactionReadback:
+    """The runtime's own report through its host view; an empty readback when it has none."""
+    from agent.native_runtime_host import NativeHost, NativeRuntime
+    if not isinstance(runtime, NativeRuntime):
+        return CompactionReadback()
+    try:
+        readback = runtime.compaction_readback(NativeHost(agent, runtime))
+    except Exception:
+        logger.debug("%s compaction readback failed", runtime.name, exc_info=True)
+        return CompactionReadback()
+    return readback if isinstance(readback, CompactionReadback) else CompactionReadback()

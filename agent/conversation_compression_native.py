@@ -61,3 +61,29 @@ def compress_native_runtime(
     if native is None:  # the runtime exposes no native compaction: refuse, never substitute a Hermes summary
         raise _checkpoint_blocked(f"{route} owns the authoritative session and exposes no native compaction")
     return native
+
+
+def compact_native_now(agent: Any, *, task_id: str, runtime_name: str, manual: Any = None) -> Any:
+    """Manual compaction of the conversation's OWN native session by its runtime's compactor (forced past the
+    automatic-compaction policy gate; Hermes never substitutes a summary and keeps its transcript mirror). Returns the
+    attempt's ``NativeCompactionOutcome``: ``committed`` only once the runtime confirmed a compaction. ``runtime_name``:
+    the runtime the configuration selected; an agent currently on another route (a fallback or switch) is refused
+    without an attempt, so no other compactor runs instead. A refusal before the attempt started (plugin reload,
+    checkpoint policy) raises. ``manual``: the caller's ``ManualNativeCompaction`` (a stop handle), else a fresh one;
+    either way the caller reports the outcome, so the host emits no warning of its own."""
+    from agent.agent_runtime import turn_runtime
+    from agent.native_runtime_host import ManualNativeCompaction, NativeCompactionOutcome
+    current = turn_runtime(agent)
+    if current.name != runtime_name:
+        return NativeCompactionOutcome("blocked", "route_mismatch", (
+            f"it is currently on the {current.display_name or current.name} route; try again after the next turn"))
+    agent._native_compaction_outcome = None
+    agent._manual_native_compaction = manual if isinstance(manual, ManualNativeCompaction) else ManualNativeCompaction()
+    try:
+        agent._compress_context([], "", force=True, task_id=task_id)
+    finally:
+        agent._manual_native_compaction = None
+    outcome = getattr(agent, "_native_compaction_outcome", None)
+    if isinstance(outcome, NativeCompactionOutcome):
+        return outcome
+    return NativeCompactionOutcome("failed", None, "the runtime reported no compaction outcome")

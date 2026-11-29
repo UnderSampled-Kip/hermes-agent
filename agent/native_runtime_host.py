@@ -15,8 +15,10 @@ optional ``release_native`` primitive.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import inspect
 import logging
+import threading
 from typing import Any, Callable, Iterator, Optional
 
 from agent.agent_runtime import AgentRuntime, Fate, Release, retired_view
@@ -34,9 +36,12 @@ class NativeRuntime(AgentRuntime):
     ``"estimated"`` (priced at the resolved route's rates). ``compaction_cooldown`` says which failures arm the shared
     cooldown of the host's compaction ladder (``_NativeCompaction``); its warnings name ``display_name`` and its
     telemetry classes are prefixed with ``compaction_label`` (default ``name``; set only where the shared-metrics
-    closed set already pins another prefix). Every agent-taking ``AgentRuntime`` hook is the host's
-    (``plugin_runtime_error``)."""
+    closed set already pins another prefix). ``native_session_key``: the binding key naming the native session (its
+    id), which lets the conversation's compaction count span runtime switches, the sessions the runtime replaces and
+    compression continuations (``agent.native_compaction_total``); without one only the bound session counts.
+    Every agent-taking ``AgentRuntime`` hook is the host's (``plugin_runtime_error``)."""
     retain_idle_session: bool = False
+    native_session_key: str = ""
     billing: str = "unknown"
     compaction_label: str = ""
     # "automatic": only automatic attempts arm, on any failure (unavailable, abort, failed, no-op).
@@ -56,8 +61,26 @@ class NativeRuntime(AgentRuntime):
         read for ``error``, ``interrupted``, ``compacted`` and ``no_op_reason``. An outcome that carries
         ``compaction_usage`` (canonical buckets, None when the compaction reported none) asks the host to record the
         boundary from the compaction itself (with its ``thread_id``, ``turn_id``, ``context_window``) instead of
-        awaiting the next turn's usage. Policy (when to attempt, cooldown, warnings, telemetry, commit) is the host's."""
+        awaiting the next turn's usage. ``context_tokens`` (optional int): the runtime's own count of the tokens in its
+        context after the compaction, the figure /context shows until the next turn; None or absent when the runtime
+        reports none (a usage bucket is never read as one). ``context_tokens_at_least`` (optional int): with no
+        ``context_tokens``, a count of only part of that context, which /compress reports as a lower bound and which
+        is never stored or shown as the size. Policy (when to attempt, cooldown, warnings, telemetry, commit) is the
+        host's."""
         raise NotImplementedError
+
+    def compaction_boundaries(self, host: "NativeHost") -> Optional[tuple[int, str]]:
+        """``(count, provenance)``: compaction boundaries the runtime's OWN durable history of the bound native session
+        records (automatic and manual alike, each once), or None when the runtime keeps none Hermes can read. Read-only:
+        no session start, no model call, no binding write; the host may call it for a conversation the runtime does
+        not serve now, with only ``session_id`` and ``binding_get`` to read."""
+        return None
+
+    def compaction_readback(self, host: "NativeHost") -> Any:
+        """The auto-compaction settings the runtime itself reported for this conversation
+        (``agent.auto_compaction.CompactionReadback``), or None when it reported none. Read-only: never starts or
+        rolls a session just to answer."""
+        return None
 
     def release_native(self, host: "NativeHost", *, finite: bool = False) -> bool:
         """Optional between-turns release of the runtime's own session (``host.session``), instead of the
@@ -133,6 +156,56 @@ class NativeRuntime(AgentRuntime):
         compaction = _NativeCompaction(agent, self, **kw)
         compaction.run()
         return compaction.unchanged()
+
+
+def native_compaction_boundaries(agent: Any) -> Optional[tuple[int, str]]:
+    """``(count, provenance)`` of the compactions native runtimes durably recorded for the agent's conversation, every
+    native session it has bound counted once (``agent.native_compaction_total``), or None for ordinary Hermes or when
+    no runtime keeps a count. May read files: call off the event loop."""
+    from agent.agent_runtime import get_runtime_for_agent
+    from agent.native_compaction_total import conversation_compactions
+    runtime = get_runtime_for_agent(agent)
+    if not isinstance(runtime, NativeRuntime):
+        return None
+    return conversation_compactions(agent, runtime)
+
+
+class _ReadOnlyBindings:
+    """A session store that answers binding reads only: a status read can never patch a native binding."""
+    __slots__ = ("_db",)
+
+    def __init__(self, db: Any) -> None:
+        self._db = db
+
+    def get_session_model_config_value(self, session_id: str, key: str) -> Any:
+        return self._db.get_session_model_config_value(session_id, key)
+
+    def get_compression_lineage(self, session_id: str) -> list[str]:
+        return self._db.get_compression_lineage(session_id)
+
+
+class _StatusSubject:
+    """A conversation with no resident agent as the read-only status hooks (``compaction_boundaries``,
+    ``compaction_readback``) see it through ``NativeHost``: its resolved route, bound session and configured policy,
+    no native session, no tools, and bindings it can only read."""
+
+    def __init__(self, route: dict, *, model: str, session_id: str, session_db: Any, policy: Any) -> None:
+        self.api_mode = str(route.get("api_mode") or "")
+        self.provider = str(route.get("provider") or "")
+        self.requested_provider = str(route.get("requested_provider") or "")
+        self.base_url = str(route.get("base_url") or "")
+        self.model, self.session_id, self.auto_compaction_policy = model, session_id, policy
+        self._session_db = _ReadOnlyBindings(session_db) if session_db is not None else None
+
+
+def native_status_subject(route: dict, *, model: str, session_id: str, session_db: Any, policy: Any) -> Any:
+    """What ``agent.auto_compaction.status_line`` and ``native_compaction_boundaries`` read for a native-runtime
+    conversation that has no resident agent (between restarts, after cache eviction), or None when the resolved
+    ``route`` is not a native runtime. Building it starts nothing and writes nothing."""
+    from agent.agent_runtime import get_runtime
+    if not isinstance(get_runtime(str(route.get("api_mode") or "")), NativeRuntime) or not session_id:
+        return None
+    return _StatusSubject(route, model=model, session_id=session_id, session_db=session_db, policy=policy)
 
 
 # The ``AgentRuntime`` hooks the host calls with its agent. ``NativeRuntime`` answers them through the session protocol
@@ -342,8 +415,9 @@ class NativeHost:
     def binding_patch(self, values: dict[str, Any]) -> None:
         db = self._db()
         if db is not None:
+            from agent.native_compaction_total import with_retired_native_session
             _call_guarded(db.patch_session_model_config, "%s binding persistence failed", self._runtime.name,
-                          args=(self.session_id, values))
+                          args=(self.session_id, with_retired_native_session(self, db, values)))
 
     def transcript_head(self) -> Optional[int]:
         from agent.runtime_history_seed import transcript_head
@@ -636,6 +710,47 @@ def _record_native_compaction(agent: Any, route: str, *, thread_id: Any, turn_id
         publish_provider_native(agent)
 
 
+def _positive_int(value: Any) -> Optional[int]:
+    return value if type(value) is int and value > 0 else None
+
+
+@dataclasses.dataclass(frozen=True)
+class NativeCompactionOutcome:
+    """What one native compaction attempt did: ``status`` is the attempt's telemetry status (``committed`` only after
+    the runtime confirmed a compaction), ``failure_class`` its class, ``detail`` the runtime's own reason,
+    ``context_tokens`` the context size the runtime reported after a committed compaction (None: not reported),
+    ``context_tokens_at_least`` a lower bound on it when the runtime could not report the size itself."""
+    status: str
+    failure_class: Optional[str] = None
+    detail: Optional[str] = None
+    context_tokens: Optional[int] = None
+    context_tokens_at_least: Optional[int] = None
+
+
+class ManualNativeCompaction:
+    """The caller's side of one manual native compaction (``compact_native_now``): the caller reports its outcome
+    itself, so the host emits no warning of its own, and may stop it from another thread (``stop``): before the
+    native call starts nothing is attempted; once it runs the stop reaches the runtime's operation
+    (``request_interrupt`` on the callable ``compact_native`` returned, when it offers one)."""
+    __slots__ = ("_lock", "_interrupt", "stopped")
+
+    def __init__(self) -> None:
+        self._lock, self._interrupt, self.stopped = threading.Lock(), None, False
+
+    def stop(self) -> None:
+        with self._lock:
+            self.stopped, interrupt = True, self._interrupt
+        if interrupt is not None:
+            interrupt()
+
+    def bind(self, interrupt: Optional[Callable[[], None]]) -> None:
+        """Route stops to the running operation (``None``: unbind); a stop that arrived meanwhile reaches it now."""
+        with self._lock:
+            self._interrupt, stopped = interrupt, self.stopped
+        if stopped and interrupt is not None:
+            interrupt()
+
+
 class _NativeCompaction:
     """One ``compress_context`` request for a plugin runtime that owns its session (host-internal; the plugin sees
     only ``compact_native``). The host decides whether to attempt, keeps the cooldown, status, warnings, telemetry and
@@ -670,6 +785,9 @@ class _NativeCompaction:
         skipped = self.gate(label)
         if skipped is not None:
             return self.record(*skipped)
+        manual = self.manual()
+        if manual is not None and manual.stopped:  # stopped before it started: no native call
+            return self.record("aborted", "commit_fence_cancelled")
         try:  # the runtime ensures its session exactly as a turn would
             operation = runtime.compact_native(NativeHost(self._agent, runtime), self.messages, self.task_id)
         except Exception as exc:  # unavailable: report, never substitute a Hermes summary
@@ -678,6 +796,8 @@ class _NativeCompaction:
         if operation is None:  # no native session to compact
             return self.record("skipped", f"{label}_no_thread")
         self.begin()
+        if manual is not None:
+            manual.bind(getattr(operation, "request_interrupt", None))
         try:
             outcome = operation()
         except BaseException as exc:
@@ -686,6 +806,9 @@ class _NativeCompaction:
                 self.arm(str(exc))
             self.record("aborted", f"exception:{type(exc).__name__}")
             raise
+        finally:
+            if manual is not None:
+                manual.bind(None)
         error, interrupted, compacted = outcome.error, outcome.interrupted, bool(outcome.compacted)
         self.end(compacted and error is None and not interrupted)
         if error is not None or interrupted:
@@ -697,9 +820,15 @@ class _NativeCompaction:
         else:
             self.committed(outcome)
 
+    def manual(self) -> Optional[ManualNativeCompaction]:
+        manual = getattr(self._agent, "_manual_native_compaction", None) if self.force else None
+        return manual if isinstance(manual, ManualNativeCompaction) else None
+
     def failed(self, warning: str, error: str, failure_class: str, status: str = "failed") -> None:
-        with contextlib.suppress(Exception):
-            self._agent._emit_warning(warning)
+        self._agent._native_compaction_detail = error
+        if self.manual() is None:  # a manual caller reports the outcome itself: one message, not two
+            with contextlib.suppress(Exception):
+                self._agent._emit_warning(warning)
         if self._runtime.compaction_cooldown == "failures" and status == "failed":
             self.record_failure(error)
         else:
@@ -714,9 +843,15 @@ class _NativeCompaction:
         from agent.conversation_compression import _existing_system_prompt
         return self.messages, _existing_system_prompt(self._agent, self._system_message)
 
-    def record(self, status: str, failure_class: Optional[str], method: str = "none") -> None:
-        """This attempt's telemetry (committed / aborted / failed / skipped / blocked)."""
+    def record(self, status: str, failure_class: Optional[str], method: str = "none",
+               context_tokens: Optional[int] = None, context_tokens_at_least: Optional[int] = None) -> None:
+        """This attempt's telemetry (committed / aborted / failed / skipped / blocked), also kept on the agent as the
+        outcome a manual caller reports (``native_compaction_outcome``)."""
         from agent.conversation_compression_telemetry import _emit_bypassed_attempt_telemetry
+        self._agent._native_compaction_outcome = NativeCompactionOutcome(
+            status, failure_class, getattr(self._agent, "_native_compaction_detail", None) if status != "committed" else None,
+            context_tokens, context_tokens_at_least)
+        self._agent._native_compaction_detail = None
         _emit_bypassed_attempt_telemetry(
             self._agent, self._started_at, commit_status=status, failure_class=failure_class,
             approx_tokens=self._approx_tokens, route=self._runtime.name, method=method, attempt_seed=self._seed)
@@ -765,8 +900,14 @@ class _NativeCompaction:
             self.recorded_from(outcome)
         else:
             self.awaiting_usage()
+        context_tokens, at_least = (_positive_int(getattr(outcome, name, None))
+                                    for name in ("context_tokens", "context_tokens_at_least"))
+        compressor = getattr(agent, "context_compressor", None)
+        if context_tokens is not None and compressor is not None:
+            compressor.last_prompt_tokens = context_tokens  # the compacted size, not the compaction call's input
         _reset_read_dedup_caches(self.task_id, session_id=agent.session_id or "")
-        self.record("committed", None, method="provider")
+        self.record("committed", None, method="provider", context_tokens=context_tokens,
+                    context_tokens_at_least=at_least if context_tokens is None else None)
         _emit_compaction_done(agent)
 
     def recorded_from(self, outcome: Any) -> None:

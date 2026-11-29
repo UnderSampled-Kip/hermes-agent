@@ -489,6 +489,9 @@ mechanism instead:
 
 - Manual compaction (`/compress`) asks the app-server to compact the thread
   (`thread/compact/start`) and waits for the compaction turn to complete.
+  Between turns (the session is parked) and after a gateway restart it resumes
+  the same bound thread for the compaction and parks it again; it never starts
+  a new thread.
 - Automatic compaction uses the runtime-neutral `compression.auto` selector
   described below. `compression.codex_app_server_auto` is deprecated: it is
   consulted **only** when the new selector is unset, **only** on Codex, and
@@ -531,13 +534,57 @@ global Codex/Claude configuration file.
 - **off:** disables host automatic passes and Claude native auto-compaction,
   while leaving manual `/compress` available. Codex rejects this unsupported
   selection rather than claiming to disable its native compactor.
+- **Manual `/compress`** runs the conversation's *configured* compaction: the
+  compactor of its configured route. On an ordinary route that is Hermes'
+  compressor (or the configured context engine); on a native runtime it is the
+  runtime's own compactor on the bound native session (Codex
+  `thread/compact/start`, Claude Code's `/compact`), in every `compression.auto`
+  mode, because the selector only schedules automatic passes. The gateway reply
+  names the configured selector it ran under. A configuration the runtime
+  rejects (for example Codex with `auto: off`, or a Claude window outside
+  100,000–1,000,000), a runtime without manual compaction, or a cached agent
+  currently on another route (fallback) is refused before any attempt: no other
+  compactor is substituted, no new native session is started, and nothing is
+  counted. Success is reported, and counted, only after the runtime confirmed a
+  compaction; a native no-op or failure is reported as such.
+- `/context` "Compressions this session" on a native runtime is the runtime's
+  own durable record for the bound native session (Codex rollout `compacted`
+  items, Claude main-chain `compact_boundary` entries), so automatic native
+  compactions count and the figure survives agent rebuilds and restarts.
 - Unset `threshold_tokens` in **native** mode sends no limit override.
   `/context` and startup diagnostics report the native configured value when
   exposed, otherwise explicitly say the runtime has not reported its token
   threshold. They never substitute Hermes' unused default 50%.
-  Codex's effective configuration is read once at native session startup;
-  Claude's launch environment can expose its window, but layered/per-model
-  defaults are not reported by the SDK.
+  Codex's configuration is read once at native session startup and kept after
+  the session is released; Codex reports no effective threshold. Without a
+  configured limit, `/context` shows Codex's default as **derived from a Codex
+  source snapshot**, labelled as such and as liable to change: for Codex 0.163.0
+  only (`ModelInfo::auto_compact_token_limit` at `rust-v0.163.0`) it is 90% of
+  the model's raw catalog context window, capped by the catalog's optional
+  limit (500,000 -> 450,000; never 90% of the usable window Codex reports). It is
+  derived only when that launch's version and effective config (`config/read`:
+  no limit, scope, post-turn, token-budget, window or catalog override) match,
+  the conversation's current model is in Codex's model cache, and that entry
+  reproduces the usable window Codex reported for the model; otherwise the line
+  says the threshold is not reported and shows that window. Claude
+  Code answers a model-free `get_context_usage` control request after each turn
+  with its effective enabled/threshold/window (for example 967,000 of
+  1,000,000 by default), which `/context` shows as reported by Claude Code.
+  A rebuilt agent shows the same answer for the same native session, model,
+  binary and compaction policy until its own session reads again.
+- A conversation with no resident agent (after a restart or cache eviction)
+  still shows its native meter and auto-compaction line on `/context`: they are
+  read through the runtime's read-only status hooks for the route a turn would
+  resolve now, starting no agent, native session or model call and writing no
+  binding. The Codex window then comes from the bound rollout's latest turn when
+  it ran the same model; a derived default additionally needs a launch of this
+  gateway process to have read Codex's version and config.
+- On a native runtime, `/context`'s window and meter use the usable window the
+  runtime reported for the conversation's current model (Codex gpt-6.1-sol:
+  475,000, not the 1,050,000 direct-API window in Hermes' model metadata, the
+  500,000 raw or 872,000 maximum catalog window, or the 450,000 compaction
+  threshold), with or without a resident agent. Until the runtime has reported
+  one, the metadata window is labelled as such rather than shown as native.
 - On ordinary Hermes routes the existing ratio/absolute-cap behavior is
   unchanged. The older `compression.enabled` flag continues to control host
   passes; it does not by itself disable a native runtime's internal compactor.

@@ -141,7 +141,7 @@ def _status_model_route(
     row_route = (_clean_str(session_row.get("model")), _clean_str(session_row.get("billing_provider")), {})
     # First fully-resolved (model AND provider) route wins; the SessionDB row is used even if partial.
     model_name, provider_name, route = next((r for r in routes if r[0] and r[1]), row_route)
-    context_used = context_used or _int_value(getattr(session_entry, "last_prompt_tokens", 0))
+    context_used = context_used or max(0, _int_value(getattr(session_entry, "last_prompt_tokens", 0)))
     user_config: dict[str, Any] = {}
     if not model_name or not provider_name:
         user_config = _quiet_sync(_load_gateway_config, {})
@@ -190,9 +190,11 @@ def _fallback_suffix(agent, shown_model: str) -> str:
     return t("gateway.shared.fallback_model_suffix", primary=primary) if primary else ""
 
 
-def _context_compressor_lines(agent, ctx, used: int) -> list[str]:
+def _context_compressor_lines(agent, ctx, used: int, native_boundaries=None) -> list[str]:
     """/context full view: auto-compression threshold/headroom, compression count + last savings,
-    and cumulative throughput (labelled as throughput, NOT context size)."""
+    and cumulative throughput (labelled as throughput, NOT context size). ``native_boundaries``
+    (``native_compaction_boundaries``): a native runtime's own durable count, which survives agent
+    rebuilds and restarts and counts its automatic compactions, so it replaces the in-memory count."""
     lines: list[str] = []
     from agent.context_breakdown import context_display_source
     mark = "~" if context_display_source(ctx) != "provider_usage" else ""
@@ -209,9 +211,14 @@ def _context_compressor_lines(agent, ctx, used: int) -> list[str]:
         else:
             lines.append(t("gateway.context.threshold", threshold=_fmt(threshold),
                            threshold_pct=threshold_pct, to_go=mark + _fmt(threshold - used)))
-    compressions = _n(ctx, "compression_count")
-    lines.append(t("gateway.context.compressions", count=compressions))
-    savings = getattr(ctx, "_last_compression_savings_pct", None) if compressions else None
+    if native_boundaries is not None:
+        compressions, provenance = native_boundaries
+        lines.append(t("gateway.context.compressions_native", count=compressions, source=provenance))
+        savings = None  # the runtime rewrote its own context; Hermes measured no savings
+    else:
+        compressions = _n(ctx, "compression_count")
+        lines.append(t("gateway.context.compressions", count=compressions))
+        savings = getattr(ctx, "_last_compression_savings_pct", None) if compressions else None
     if savings is not None:
         lines.append(t("gateway.context.last_savings", savings=f"{savings:.0f}"))
     lines += [
@@ -357,7 +364,9 @@ class GatewayStatusCommandsMixin:
             lines.append(t("gateway.status.model", model=fields["model"]) + fallback)
         from agent.context_breakdown import context_display_source
         mark = "~" if context_display_source(getattr(status_agent, "context_compressor", None)) != "provider_usage" else ""
-        if context_total:
+        if not context_used and _int_value(getattr(session_entry, "last_prompt_tokens", 0)) < 0:
+            lines.append(t("gateway.status.context_unknown"))  # compacted since the last turn's usage
+        elif context_total:
             pct = min(100, round((context_used / context_total) * 100))
             from agent.context_pin import agent_context_suffix  # (pinned) / (fallback) for the agent's own window
             compressor_total = _n(getattr(status_agent, "context_compressor", None), "context_length")
@@ -467,24 +476,49 @@ class GatewayStatusCommandsMixin:
         used, context_length, model_name, window_suffix = await self._resolve_context_figures(
             agent, ctx, session_entry, source
         )
+        # A native runtime's own usable window wins over Hermes' metadata (a direct-API window); without a
+        # resident agent it is read for the route a turn would resolve now.
+        found = None if ctx is not None else _quiet_sync(lambda: self._native_status_subject(source, session_entry))
+        native = await self._native_context_window(agent, found)
+        window_line = t("gateway.context.window", total=_fmt(context_length)) + window_suffix
+        if native is not None and native[1]:
+            context_length = native[1]
+            window_line = t("gateway.context.window_native", total=_fmt(context_length), runtime=native[0])
+        elif native is not None and context_length:
+            window_line = t("gateway.context.window_fallback", total=_fmt(context_length), runtime=native[0]) + window_suffix
+        # A native compaction since the last reading: the runtime reported no size, so neither the figure from before
+        # it nor an estimate of the uncompacted Hermes transcript is shown (-1: awaiting usage after a compaction).
+        compacted_unknown = native is not None and (
+            _n(ctx, "last_prompt_tokens") < 0
+            or (_n(ctx, "last_prompt_tokens") <= 0 and _int_value(getattr(session_entry, "last_prompt_tokens", 0)) < 0))
         from agent.context_breakdown import context_display_source
         mark = "~" if context_display_source(ctx) != "provider_usage" else ""
         # Gauge path: preserve the provenance of the selected occupancy figure.
-        if used > 0 and context_length > 0:
-            pct = _pct(used, context_length)
-            filled = round(pct / 100 * 24)
-            lines = [
-                t("gateway.context.header"), "",
-                t("gateway.context.model", model=model_name or "?"),
-                t("gateway.context.window", total=_fmt(context_length)) + window_suffix,
-                t("gateway.context.in_use", used=mark + _fmt(used), total=_fmt(context_length), pct=f"{mark}{pct:.0f}"),
-                t("gateway.context.bar", bar="█" * max(0, filled) + "░" * max(0, 24 - filled)),
-                t("gateway.context.headroom", headroom=mark + _fmt(max(0, context_length - used))),
-                "",
-            ]
+        if compacted_unknown or (used > 0 and context_length > 0):
+            lines = [t("gateway.context.header"), "", t("gateway.context.model", model=model_name or "?")]
+            lines += [window_line] if context_length > 0 else []
+            if compacted_unknown:
+                used = 0
+                lines.append(t("gateway.context.in_use_unknown"))
+            else:
+                pct = _pct(used, context_length)
+                filled = round(pct / 100 * 24)
+                lines += [
+                    t("gateway.context.in_use", used=mark + _fmt(used), total=_fmt(context_length),
+                      pct=f"{mark}{pct:.0f}"),
+                    t("gateway.context.bar", bar="█" * max(0, filled) + "░" * max(0, 24 - filled)),
+                    t("gateway.context.headroom", headroom=mark + _fmt(max(0, context_length - used))),
+                ]
+            lines.append("")
             # Full view — compression / throughput need the live agent.
-            lines += _context_compressor_lines(agent, ctx, used) if ctx is not None else [
-                t("gateway.context.detail_after_first")]
+            if ctx is not None:
+                from agent.native_runtime_host import native_compaction_boundaries
+                boundaries = await _quiet(lambda: asyncio.to_thread(native_compaction_boundaries, agent))
+                # Off the loop: a native runtime's readback may read its own files.
+                lines += await asyncio.to_thread(_context_compressor_lines, agent, ctx, used, boundaries)
+            else:
+                lines += await self._native_status_lines(found)
+                lines.append(t("gateway.context.detail_after_first"))
             # Per-category estimated breakdown (+ optional expanded listings). Same chars/4 engine
             # the desktop popover and /usage use; plain text (monospace isn't guaranteed on
             # messaging platforms). Fail-open: rendering errors never break /context.
@@ -501,8 +535,74 @@ class GatewayStatusCommandsMixin:
         return "\n".join([
             t("gateway.context.header"), "",
             t("gateway.context.estimated", count=_fmt(approx), messages=count),
+            *(await self._native_status_lines(found)),
             t("gateway.context.detail_after_first"),
         ])
+
+    def _native_status_subject(self, source, session_entry):
+        """``(subject, scoped)`` of a native-runtime conversation with no resident agent (after a restart or cache
+        eviction): its read-only status subject for the route a turn would resolve now, and the runner of a read
+        inside the profile serving ``source``. Starts no agent, native session or model call and writes no binding;
+        None for an ordinary route."""
+        from agent.native_runtime_host import native_status_subject
+        from gateway.slash_commands_session import _configured_manual_compaction
+
+        session_key = self._session_key_for_source(source)
+        db = getattr(self._session_db, "_db", self._session_db)
+        multiplex = getattr(getattr(self, "config", None), "multiplex_profiles", False)
+
+        def _scoped(call):
+            if not multiplex:
+                return call()
+            from gateway.run import _profile_runtime_scope
+            with _profile_runtime_scope(self._resolve_profile_home_for_source(source)):
+                return call()
+
+        def _subject():
+            # Resolution is a turn's own (session /model > channel > config); a /context read must not consume or
+            # set the fallback notice the next turn owns.
+            notice = getattr(self, "_pre_agent_fallback_notice", None)
+            try:
+                model, route = self._resolve_session_agent_runtime(source=source, session_key=session_key)
+            finally:
+                self._pre_agent_fallback_notice = notice
+            strategy = _configured_manual_compaction(route)
+            if strategy.engine != "native" or strategy.policy is None:
+                return None
+            return native_status_subject(route, model=model, session_id=session_entry.session_id, session_db=db,
+                                         policy=strategy.policy)
+
+        subject = _scoped(_subject)
+        return None if subject is None else (subject, _scoped)
+
+    async def _native_status_lines(self, found) -> list[str]:
+        """The auto-compaction and durable compaction-count lines of ``_native_status_subject``'s conversation, read
+        through the runtime's read-only status hooks; [] for an ordinary route (None) or on any failure."""
+        from agent.native_runtime_host import native_compaction_boundaries
+        if found is None:
+            return []
+        subject, scoped = found
+
+        def _read():
+            from agent.auto_compaction import status_line
+            lines = [line for line in (status_line(subject),) if line]
+            boundaries = native_compaction_boundaries(subject)
+            if boundaries is not None:
+                lines.append(t("gateway.context.compressions_native", count=boundaries[0], source=boundaries[1]))
+            return lines
+
+        return await _quiet(lambda: asyncio.to_thread(scoped, _read), []) or []
+
+    async def _native_context_window(self, agent, found):
+        """``agent.auto_compaction.native_window`` of the resident agent, else of ``_native_status_subject``'s
+        conversation (``found``); None for an ordinary route or on any failure. Off the event loop."""
+        from agent.auto_compaction import native_window
+        if agent is not None:
+            return await _quiet(lambda: asyncio.to_thread(native_window, agent))
+        if found is None:
+            return None
+        subject, scoped = found
+        return await _quiet(lambda: asyncio.to_thread(scoped, lambda: native_window(subject)))
 
     async def _resolve_context_figures(self, agent, ctx, session_entry, source):
         """``(used, context_length, model_name, window_suffix)`` for /context: used = compressor -> SessionStore;

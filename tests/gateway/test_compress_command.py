@@ -657,24 +657,24 @@ async def test_run_manual_compression_skips_session_store_activity_bump_for_back
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("trigger", ["cache_expiry", "idle", None])
-async def test_codex_app_server_dispatch_forwards_compaction_trigger(trigger):
-    """#166359: the Codex app-server branch must forward ``trigger`` so background compaction
-    stays off durable recency, while manual /compress (no trigger) keeps its semantics."""
-    from agent.conversation_compression_manual import CompressRequest
+@pytest.mark.parametrize("trigger,expect_touch", [("cache_expiry", False), ("idle", False), (None, True)])
+async def test_native_compaction_keeps_background_triggers_off_durable_recency(trigger, expect_touch):
+    """#166359 on a native runtime's compaction: the size it stores after a background (cache_expiry / idle) pass
+    leaves durable recency alone; manual /compress (no trigger) keeps its semantics."""
+    from types import SimpleNamespace
+    from agent.session_activity import compaction_persists_session_activity
+    from gateway.slash_commands_session import _store_native_compacted_size
 
-    history = _make_history()
-    runner = _make_runner(history)
-    entry = runner.session_store.get_or_create_session.return_value
-    agent = MagicMock()
-    agent.context_compressor.compression_count = 0
-    agent._compress_context.side_effect = lambda *a, **kw: setattr(agent.context_compressor, "compression_count", 1)
-    runner._resolve_session_agent_runtime = lambda **kw: ("test-model", {"api_mode": "codex_app_server"})
-    runner._cached_agent_for = lambda *a, **kw: agent
+    writes = []
 
-    await runner._run_manual_compression(_make_source(), entry, history, CompressRequest(), trigger=trigger)
+    class _Async:
+        async def update_session(self, key, **kwargs):
+            writes.append((key, kwargs))
 
-    agent._compress_context.assert_called_once()
-    assert agent._compress_context.call_args.kwargs["trigger"] == trigger
-    assert agent._compress_context.call_args.kwargs["force"] is True
+    gateway = SimpleNamespace(session_store=SimpleNamespace(lookup_by_session_key=lambda key: SimpleNamespace(session_id="s1")),
+                              async_session_store=_Async())
+    agent = SimpleNamespace(_active_session_turn_lease_holder=None)
+    await _store_native_compacted_size(gateway, "k", "s1", 1234,
+                                       touch_activity=compaction_persists_session_activity(agent, trigger))
+    assert writes == [("k", {"last_prompt_tokens": 1234, "touch_activity": expect_touch})]
 
