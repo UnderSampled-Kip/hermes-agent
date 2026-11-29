@@ -154,6 +154,16 @@ def _log_drain_failure(task):
     logging.getLogger(__name__).error('Session drain task died: %r', task.exception())
 
 
+def _earlier_soft_preempt(agent):
+    """The agent still carries a soft new-message interrupt (the gateway's busy preempt), which is
+    never a Stop: Stops, shutdown and restart are hard and stay governed by the stop ledger."""
+    from agent.interrupt_control import _REASON_NEW_MESSAGE, _REASON_USER_INTERRUPT
+    hard = getattr(agent, '_hard_interrupt_requested', None)
+    return (getattr(agent, '_interrupt_requested', False) is True
+            and not (callable(getattr(hard, 'is_set', None)) and hard.is_set())
+            and getattr(agent, '_tool_interrupt_reason', None) in (_REASON_NEW_MESSAGE, _REASON_USER_INTERRUPT))
+
+
 
 @contextlib.asynccontextmanager
 async def keyed_turn(table, key, *, queued=None):
@@ -1314,14 +1324,19 @@ class SessionAuthority:
         """The turn installs its agent for the running claim; a Stop latched while there
         was no agent to deliver it to fires now, never against a later generation. A Stop
         delivered to the cached agent for an earlier generation may have landed after that
-        turn's finalizer cleared it, so it is dropped rather than cancelling this turn. A managed
-        worker is a fresh process per turn and carries no earlier flag to drop."""
+        turn's finalizer cleared it, so it is dropped rather than cancelling this turn. So is a soft
+        busy preempt (a new message) left on it: it was aimed at the turn running then, which may
+        not have seen it (a native runtime whose session did not exist yet), and it must not cancel
+        the very message it made room for. A managed worker is a fresh process per turn and
+        carries no earlier flag to drop."""
         live = self.sessions.get(session_id)
         # The turn's executor thread runs this; the stream lock orders it against session.steer's latch.
         with live.event_stream.lock if live is not None else contextlib.nullcontext():
             self.adopted[session_id] = (generation, agent)
             clear = getattr(agent, 'clear_interrupt', None)
             if self.delivered_stops.pop(session_id, generation) != generation and clear is not None:
+                clear()
+            elif clear is not None and _earlier_soft_preempt(agent):
                 clear()
             if self.pending_stops.get(session_id) == generation:
                 del self.pending_stops[session_id]
