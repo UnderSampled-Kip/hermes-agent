@@ -18,6 +18,7 @@ of this session (they are not in this runtime's context, unlike Hermes' own live
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from typing import Any, Dict, List
@@ -74,6 +75,33 @@ def _rows_after(db: Any, session_id: str, after_id: int | None = None) -> list[d
     return [row.as_wire_row() for row in db.messages.read_transcript(session_id, request)]
 
 
+def _observed_outside_turn(row: dict[str, Any]) -> bool:
+    """A message recorded outside any turn (``SessionDB.append_observed_message``, e.g. what was said on a call).
+    No runtime's session took part in it, so it cannot make a native binding stale: the native session never had it
+    to lose. It stays in Hermes' transcript (recall, a fresh session's seed)."""
+    metadata = row.get("display_metadata")
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            return False
+    return isinstance(metadata, dict) and bool(metadata.get("observation_id"))
+
+
+def observed_after(db: Any, session_id: str, checkpoint: Any) -> list[dict[str, Any]]:
+    """The messages recorded outside any turn (``append_observed_message``) after ``checkpoint``, oldest first:
+    ``{"role": "user" | "assistant", "text", "id"}``. A native runtime hands these to its bound session before its next
+    turn, through its own native channels; nothing here frames them. Empty without a checkpoint (no bound session to
+    catch up)."""
+    if not isinstance(checkpoint, int) or isinstance(checkpoint, bool):
+        return []
+    out = []
+    for row in db.get_messages(session_id, after_id=checkpoint):
+        if row.get("role") in {"user", "assistant"} and _observed_outside_turn(row) and str(row.get("content") or "").strip():
+            out.append({"role": row["role"], "text": str(row["content"]), "id": row.get("id")})
+    return out
+
+
 def binding_is_stale(db: Any, session_id: str, checkpoint: Any, refused_through: Any = None) -> bool:
     """True when Hermes' transcript moved on without the native session holding ``checkpoint``.
 
@@ -93,7 +121,7 @@ def binding_is_stale(db: Any, session_id: str, checkpoint: Any, refused_through:
     if refused:
         after = max(checkpoint, refused_through)
     tail = [row for row in _rows_after(db, session_id, after)
-            if row.get("role") in {"user", "assistant", "tool"}]
+            if row.get("role") in {"user", "assistant", "tool"} and not _observed_outside_turn(row)]
     if refused and tail and tail[0].get("display_kind") == FAILED_TURN_DISPLAY_KIND:
         tail = tail[1:]  # the boundary row that closed the refused turn itself
     return bool(tail[:-1] if tail and tail[-1].get("role") == "user" else tail)

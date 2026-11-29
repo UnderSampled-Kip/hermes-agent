@@ -130,6 +130,7 @@ class Call:
     # participant is on the call, whoever it is (the owner's presence drives auto-join, not the voice); with nobody
     # eligible (ringing, unanswered, everyone left) the consumer idles unconnected and Kip just stays in the call.
     voice: str = "off"  # off | on: whether the current consumer was sent "connect"
+    connected: bool = False  # the voice ran at some point: the call holds the room's texts and wakes Kip at its end
     voice_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     own_identity: str = ""
     sfu: Optional[tuple[str, str]] = None  # the join's SFU token, used by the first voice start if still valid
@@ -581,6 +582,18 @@ class MatrixRTCService:
                 return call
         return None
 
+    def holding(self, room_id: str) -> bool:
+        """Whether the room is in call mode: a connected call is live in it, so its texts are held (no turn, no read
+        receipt) and previewed to the voice; they reach the room's session when read, or at hang-up."""
+        call = self.calls.get(room_id)
+        return bool(call is not None and call.connected and call.state in {"calling", "active"})
+
+    def note_held_message(self, room_id: str, preview: dict) -> None:
+        """A held text's preview for the call's voice (the consumer shapes it into its realtime item)."""
+        call = self.calls.get(room_id)
+        if call is not None and call.consumer and call.voice == "on" and call.state in {"calling", "active"}:
+            self._spawn(call, self._send_consumer(call, {"type": "preview", **preview}))
+
     def note_reply(self, request_id: str, text: str) -> bool:
         """The handed-off request's turn sent (or edited) its answer: the voice may speak it. True when the request
         is pending on a live call (the answer reaches the voice), False when there is no such call."""
@@ -604,6 +617,12 @@ class MatrixRTCService:
             kind = message.get("type")
             if kind == "delegate" and isinstance(message.get("text"), str) and message["text"].strip():
                 await self._handoff(call, message["text"][:4000], str(message.get("id") or "")[:200])
+            elif kind == "transcript" and message.get("role") in {"user", "assistant"} and str(message.get("text") or "").strip():
+                # What was said on the call, both sides: recorded in the room's session only while every eligible
+                # participant is someone Kip takes requests from (as a handoff is).
+                if self.dispatch_authorized(call.room_id):
+                    await self.host._rtc_record_utterance(call.room_id, call.call_id, str(message["role"]),
+                                                          str(message["text"])[:8000], str(message.get("id") or "")[:200])
             elif kind == "hangup":
                 await self._end(call, str(message.get("reason") or "consumer ended the call")[:200])
                 return
@@ -754,7 +773,7 @@ class MatrixRTCService:
         livekit_url, jwt = await self._voice_token(call)
         if call.state not in {"calling", "active"} or len(call.own_key) != p.MEDIA_KEY_BYTES:
             return
-        call.voice = "on"
+        call.voice, call.connected = "on", True
         logger.info("Matrix RTC: voice started for call %s", call.call_id)
         await self._send_consumer(call, {
             "type": "connect", "call_id": call.call_id, "livekit_url": livekit_url, "jwt": jwt,
@@ -796,6 +815,11 @@ class MatrixRTCService:
                 await self._send_event(call.room_id, p.DECLINE_EVENT, {
                     "m.relates_to": {"rel_type": "m.reference", "event_id": call.notification_event}})
         await self._release(call)
+        if call.connected:  # the room leaves call mode: one wake of its session, the call's end and anything unread
+            try:
+                await self.host._rtc_call_ended(call.room_id, call.call_id, reason)
+            except Exception as exc:
+                logger.warning("Matrix RTC: call-end delivery for %s failed: %s", call.room_id, _safe(exc))
 
     async def _release(self, call: Call) -> None:
         """Idempotent: kill the consumer, retract our membership and its delayed leave, forget keys. Called by
