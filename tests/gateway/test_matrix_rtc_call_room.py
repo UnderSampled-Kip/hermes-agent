@@ -368,3 +368,54 @@ def test_a_group_calls_own_turn_can_hang_up_but_not_place_calls(monkeypatch):
         assert "error" in json.loads(T.matrix_call({"action": "start"}))
     finally:
         loop.call_soon_threadsafe(loop.stop)
+
+
+def test_a_delegation_ahead_of_its_own_transcript_carries_those_words_once(db):
+    """GPT-Live's ``delegation.created`` carries the caller's own words and can arrive before that utterance's
+    ``turn.done`` (live 2026-11-28: "Okay, thanks. That's everything I needed" recorded, then the delegation "Bye.",
+    then the "Bye." transcript). The turn gets both, and the late transcript is not taken or recorded again."""
+    rooms = CallRooms(_Adapter(db))
+
+    async def run():
+        await rooms.record(ROOM, "c1", "user", "Okay, thanks. That's everything I needed", "u1")
+        words = rooms.take_request(ROOM, current="Bye.")  # the delegation, ahead of its transcript
+        seed_messages(db, "s", {"role": "user", "content": words})
+        await rooms.record(ROOM, "c1", "user", " Bye.", "u2")  # the same words, late
+        await rooms.record(ROOM, "c1", "assistant", "Bye!", "u3")
+        later = rooms.take_request(ROOM)
+        await rooms.flush(ROOM, everything=True)
+        return words, later
+
+    words, later = asyncio.run(run())
+    assert words == "Okay, thanks. That's everything I needed\nBye."
+    assert later == ""
+    assert [(r["role"], r["content"]) for r in _rows(db)] == [
+        ("user", "Okay, thanks. That's everything I needed\nBye."), ("assistant", "Bye!")]
+
+
+def test_a_delegation_after_its_transcript_takes_the_words_once(db):
+    """The usual order (transcript first, then the delegation with the same words) is unchanged."""
+    rooms = CallRooms(_Adapter(db))
+
+    async def run():
+        await rooms.record(ROOM, "c1", "user", "how much disk is free", "u1")
+        words = rooms.take_request(ROOM, current="How much disk is free?")
+        await rooms.record(ROOM, "c1", "user", "and the backup?", "u2")  # a new utterance is never swallowed
+        return words, rooms.take_request(ROOM)
+
+    assert asyncio.run(run()) == ("how much disk is free", "and the backup?")
+
+
+def test_a_whole_text_still_unread_is_opened_for_kip_at_the_hand_over(db):
+    """A short text the voice had whole but that was not read (its voice cannot be woken by one) reaches Kip's turn
+    when the voice hands over, as a row of the call, and is read then."""
+    from types import SimpleNamespace
+    rooms = CallRooms(_Adapter(db))
+    room = rooms._room(ROOM)
+    from plugins.platforms.matrix.rtc.call_room import Held
+    event = SimpleNamespace(message_id="$t1", text="running late", user_id=PEER, user_name="Alex", media_urls=None)
+    room.held.append(Held(event=event, whole=True))
+
+    opened = asyncio.run(rooms.open_for_kip(ROOM, "c1"))
+    assert [e.message_id for e in opened] == ["$t1"] and room.held[0].read
+    assert [(r["role"], r["content"]) for r in _rows(db)] == [("user", "running late")]

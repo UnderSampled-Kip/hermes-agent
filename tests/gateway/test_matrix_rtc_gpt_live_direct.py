@@ -123,7 +123,7 @@ def test_sideband_events_become_the_interfaces_events():
         "type": "transcript", "role": "user", "text": "hi", "id": ""}
     assert d.normalize({"type": "delegation.created", "item": {"type": "delegation", "target": "client", "id": "dl-9",
                         "content": [{"type": "input_text", "text": "check the disk"}]}}) == {
-        "type": "delegation", "id": "dl-9", "text": "check the disk"}
+        "type": "delegation", "id": "dl-9", "text": "check the disk", "spoken": True}  # the caller's own words
     assert d.normalize({"type": "output_audio.delta", "audio": "AAA"}) is None
     assert d.normalize({"type": "error", "error": {"message": "bad"}}) == {"type": "error", "message": "bad"}
 
@@ -165,7 +165,7 @@ async def test_the_service_runs_the_call_through_the_gateway_held_session():
 
     class Host:
         async def _rtc_deliver_voice_request(self, room_id, user_id, text, **kw):
-            delivered.append((text, kw["request_id"]))
+            delivered.append((text, kw["request_id"], kw.get("spoken")))
 
         async def _rtc_record_utterance(self, *args):
             recorded.append(args)
@@ -178,7 +178,7 @@ async def test_the_service_runs_the_call_through_the_gateway_held_session():
     svc._participants = lambda call: []
     svc.joined[ROOM] = {"@kip:example.org", PEER}
     fake = _FakeDirect([{"type": "transcript", "role": "user", "text": "check the disk", "id": "t1"},
-                        {"type": "delegation", "id": "dl-1", "text": "check the disk"}])
+                        {"type": "delegation", "id": "dl-1", "text": "check the disk", "spoken": True}])
     svc._direct_factory = lambda: fake
     call = svc.calls[ROOM] = Call(room_id=ROOM, controller=PEER, direction="incoming", state="active", voice="on")
     consumer = call.consumer = SimpleNamespace()
@@ -190,8 +190,8 @@ async def test_the_service_runs_the_call_through_the_gateway_held_session():
     await asyncio.sleep(0.05)
     assert to_consumer == [{"type": "answer", "sdp": "v=0 answer"}] and fake.offer == "v=0 offer"
     assert recorded == [(ROOM, call.call_id, "user", "check the disk", "t1")]
-    ((text, request_id),) = delivered
-    assert text == "check the disk"
+    ((text, request_id, spoken),) = delivered
+    assert text == "check the disk" and spoken is True  # the adapter takes it as the caller's words
     assert svc.note_reply(request_id, "Checking.") and svc.note_reply(request_id, "About 15 GB free.")
     svc.note_turn_complete(request_id, True)
     await asyncio.sleep(0.05)
@@ -245,3 +245,44 @@ def test_the_account_voice_list_is_read_with_hermess_codex_login_and_reads_empty
     url, key, fetch = d.voice_catalog()
     assert url == "http://127.0.0.1:9/backend-api/settings/voices?voice_mode=wingman" and key == "tok"
     assert fetch() == []  # nothing listens there: no list, so the cache (or Codex's built-in list) answers
+
+
+@pytest.mark.asyncio
+async def test_a_text_given_to_a_voice_that_cannot_be_woken_stays_unread_for_kip():
+    """V3 client delegation has no response request (live 2026-11-28: ``response.create`` -> "requires a session with
+    Responses delegation"), and GPT-Live did not speak about a speakable text unprompted: the text is context for the
+    voice, but it is not read or counted as handled; it comes back to Kip (next hand-over or the hang-up)."""
+    from plugins.platforms.matrix.rtc.service import Call, MatrixRTCService, RTCConfig
+    assert d.DirectGptLive.NOTIFY_WAKES is False
+    from plugins.platforms.matrix.rtc.phonic import PhonicVoice
+    assert PhonicVoice.NOTIFY_WAKES is True
+    delivered = []
+
+    class Host:
+        async def _rtc_text_delivered(self, *args):
+            delivered.append(args)
+
+    for wakes in (False, True):
+        svc = MatrixRTCService(Host(), RTCConfig(enabled=True))
+        fake = _FakeDirect([])
+        fake.NOTIFY_WAKES = wakes
+        call = svc.calls[ROOM] = Call(room_id=ROOM, controller=PEER, direction="incoming", state="active", voice="on")
+        call.direct = fake
+        svc.note_held_message(ROOM, {"id": "$t", "sender": PEER, "name": "Alex", "kind": "text", "text": "lunch?"})
+        await asyncio.sleep(0.05)
+        assert len(fake.notified) == 1  # the voice has it either way
+        assert len(delivered) == (1 if wakes else 0)
+
+
+def test_a_sideband_that_never_connects_fails_the_open_within_its_bound(monkeypatch):
+    """Live 2026-11-28 (fixture call P1): the call was created, then the sideband connect hung for the whole call, so
+    the consumer never got an answer and nothing closed the session. Opening is bounded; a hung step fails it."""
+    class _Hung(_Http):
+        async def ws_connect(self, url, headers=None):
+            await asyncio.sleep(3600)
+
+    monkeypatch.setattr(d, "OPEN_TIMEOUT_S", 0.05)
+    live = _direct(_Hung())
+    with pytest.raises(d.DirectLiveError, match="did not open"):
+        asyncio.run(live.open("Be brief.", offer_sdp="v=0"))
+    asyncio.run(live.close())

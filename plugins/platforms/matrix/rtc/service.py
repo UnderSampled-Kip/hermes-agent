@@ -781,8 +781,9 @@ class MatrixRTCService:
 
     def note_held_message(self, room_id: str, item: dict) -> None:
         """A message that arrived in the call's room wakes the voice at the next gap (``notify``), like a smartwatch: a
-        short plain text whole, which makes it read (receipt; Kip's session gets it); anything else as a notification
-        only, which leaves it unread until the voice hands it to Kip (``dig_in`` opens it) or the hang-up."""
+        short plain text whole, which makes it read (receipt; Kip's session gets it) when the voice can be woken by it
+        (``NOTIFY_WAKES``); anything else as a notification only, which leaves it unread until the voice hands it to
+        Kip (``dig_in`` opens it) or the hang-up."""
         call = self.calls.get(room_id)
         if call is None or call.voice != "on" or call.state not in {"calling", "active"} or call.direct is None:
             return
@@ -795,6 +796,10 @@ class MatrixRTCService:
             await direct.notify(content)
         except Exception as exc:
             logger.warning("Matrix RTC: text not given to the voice: %s", _safe(exc))
+            return
+        if not getattr(direct, "NOTIFY_WAKES", True):
+            # The voice has it as context but nothing makes it respond: not read, so it stays Kip's (the next
+            # hand-over opens it for him, else the hang-up returns it).
             return
         delivered = getattr(self.host, "_rtc_text_delivered", None)
         if delivered is not None and item.get("kind") == "text":
@@ -947,7 +952,7 @@ class MatrixRTCService:
                     return
                 if event["type"] == "delegation":  # the room's session takes its turn (on the caller's latest words)
                     await self._handoff(call, (event.get("text") or "")[:4000], event["id"][:200],
-                                        quick=bool(event.get("quick")))
+                                        quick=bool(event.get("quick")), spoken=bool(event.get("spoken")))
                 elif event["type"] == "transcript":
                     if str(event.get("text") or "").strip():
                         call.said.append((event.get("role"), str(event["text"])[:2000]))
@@ -972,7 +977,8 @@ class MatrixRTCService:
         if call.direct is direct and call.state != "ended":
             await self._end(call, reason or "voice session ended")
 
-    async def _handoff(self, call: Call, text: str, delegation_id: str = "", *, quick: bool = False) -> None:
+    async def _handoff(self, call: Call, text: str, delegation_id: str = "", *, quick: bool = False,
+                       spoken: bool = False) -> None:
         """Delegated work goes to the call's backing room's normal text session, whatever the headcount: a group
         room's session for a group-backed call, the DM for a DM-backed one. Group-call speech is unattributed and
         is admitted as the call itself (never as the controller), only while room authorization holds for every
@@ -989,7 +995,8 @@ class MatrixRTCService:
         call.pending[request_id], call.delegations = delegation_id, call.delegations + 1
         try:
             await self.host._rtc_deliver_voice_request(call.room_id, call.controller, text, request_id=request_id,
-                                                       attributed=attributed, **({"quick": True} if quick else {}))
+                                                       attributed=attributed, **({"quick": True} if quick else {}),
+                                                       **({"spoken": True} if spoken else {}))
         except Exception as exc:
             call.pending.pop(request_id, None)
             logger.warning("Matrix RTC: voice request delivery failed: %s", _safe(exc))

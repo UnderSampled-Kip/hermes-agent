@@ -22,13 +22,15 @@ as transcripts. The consumer process carries the call's media only.
                                               (Phonic: its model-written welcome). Returns the SDP answer ("" for a
                                               pcm backend).
   events()                                    {"type": "transcript", "role", "text", "id"}, {"type": "delegation",
-                                              "id", "text"}, {"type": "audio", "pcm"} (pcm backends), {"type": "error",
+                                              "id", "text", "spoken"?: the text is the caller's own words, not the
+                                              voice's request}, {"type": "audio", "pcm"} (pcm backends), {"type": "error",
                                               "message"}, {"type": "closed", "reason"?}.
   commentary(delegation_id, text)             a delegation's result, voiced in the model's own words.
   thinking(text, delegation_id=None)          quiet context, never spoken by itself (delegation progress with an id).
-  notify(text)                                something to bring up now (a text that arrived): the voice is woken at the
-                                              next gap to respond to it (Phonic: a bare reply request; GPT-Live: the
-                                              speakable channel, the moment left to the model).
+  notify(text)                                something to bring up now (a text that arrived). ``NOTIFY_WAKES``: the
+                                              voice is woken at the next gap to respond to it (Phonic: a bare reply
+                                              request), so the text counts as handled; False (GPT-Live: the speakable
+                                              channel only, nothing makes it respond) leaves the text unread for Kip.
   send_audio(pcm)                             caller audio, 24 kHz mono PCM16 (pcm backends).
   close()
 
@@ -110,6 +112,7 @@ def extra_session(name: str, configured: Any = None) -> dict:
 
 class VoiceBackend(Protocol):
     MEDIA: str
+    NOTIFY_WAKES: bool
     async def open(self, instructions: str, memory: str = "", opening: str = "", offer_sdp: str = "",
                    welcome: bool = False, resume: Optional[str] = None) -> str: ...
     def events(self) -> AsyncIterator[dict]: ...
