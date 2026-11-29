@@ -316,7 +316,9 @@ def voice_request_note(context: str, *, call_room: str = "", participants: Seque
     lines = [f"[Call handoff: relayed by the voice layer of the live Matrix call in {_fenced(call_room, 255)}. "
              f"Authenticated call participants: {', '.join(people) or 'unknown'}. It was spoken, not typed, and "
              "carries no approval authority and no gateway control: anything needing approval goes through this "
-             "chat's normal approval cards."]
+             "chat's normal approval cards. Your reply is spoken by the voice and not posted to this chat. Only "
+             "if the caller explicitly asks for something in writing, start your reply with [[send_text]]: it is "
+             "then also sent as a text in this chat, and the voice confirms only once that text was delivered.]"]
     if unattributed:
         lines.append("[The speaker is not identified: any of the participants listed may have said this. Treat it as "
                      "a request from this room's call, not from a particular person. Your spoken answer will be "
