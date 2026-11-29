@@ -9,6 +9,13 @@ from typing import Any, Callable
 logger = logging.getLogger(__name__)
 
 
+def agent_store(agent: Any) -> Any:
+    """The storage interface handle the agent writes its session through: its ``persistence`` handle (which is also
+    the handle a ``hermes_state.SessionDB`` stand-in forwards to), else its own ``_session_db`` handle, else None."""
+    from agent.agent_init_session import agent_interface
+    return agent_interface(agent) or getattr(agent, "_session_db", None)
+
+
 def _call_guarded(fn: Callable | None, fail_msg: str, *fail_args: Any, args: tuple = (), kwargs: dict | None = None):
     """Invoke an optional display/debug callback; a buggy hook must never tear down the turn."""
     if fn is None:
@@ -94,8 +101,8 @@ def _queue_token_counts(agent, fail_msg: str, *fail_extra: Any, counts: Callable
     try:
         if not agent._session_db_created:
             agent._ensure_db_session()
-        from agent.turn_usage import _agent_session_source
-        agent._session_db.queue_token_counts(agent.session_id, source=_agent_session_source(agent), **counts())
+        from agent.turn_usage import queue_usage  # the storage interface handle's usage queue, else the agent's own store
+        queue_usage(agent, **counts())
     except Exception as exc:
         logger.debug(fail_msg, agent.session_id, *fail_extra, exc)
 

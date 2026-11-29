@@ -19,6 +19,7 @@ import dataclasses
 import inspect
 import logging
 import threading
+from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Optional
 
 from agent.agent_runtime import AgentRuntime, Fate, Release, retired_view
@@ -177,16 +178,11 @@ def native_compaction_boundaries(agent: Any) -> Optional[tuple[int, str]]:
 
 class _ReadOnlyBindings:
     """A session store that answers binding reads only: a status read can never patch a native binding."""
-    __slots__ = ("_db",)
+    __slots__ = ("sessions", "lineage")
 
     def __init__(self, db: Any) -> None:
-        self._db = db
-
-    def get_session_model_config_value(self, session_id: str, key: str) -> Any:
-        return self._db.get_session_model_config_value(session_id, key)
-
-    def get_compression_lineage(self, session_id: str) -> list[str]:
-        return self._db.get_compression_lineage(session_id)
+        self.sessions = SimpleNamespace(get_model_config_value=db.sessions.get_model_config_value)
+        self.lineage = SimpleNamespace(lineage=db.lineage.lineage)
 
 
 class _StatusSubject:
@@ -429,17 +425,18 @@ class NativeHost:
 
     # -- the durable native binding (this session row's model_config) -------------------------------------------
     def _db(self) -> Any:
-        return getattr(self._agent, "_session_db", None) if self.session_id else None
+        from agent.runtime_host_helpers import agent_store
+        return agent_store(self._agent) if self.session_id else None
 
     def binding_get(self, key: str) -> Any:
         db = self._db()
-        return db.get_session_model_config_value(self.session_id, key) if db is not None else None
+        return db.sessions.get_model_config_value(self.session_id, key) if db is not None else None
 
     def binding_patch(self, values: dict[str, Any]) -> None:
         db = self._db()
         if db is not None:
             from agent.native_compaction_total import with_retired_native_session
-            _call_guarded(db.patch_session_model_config, "%s binding persistence failed", self._runtime.name,
+            _call_guarded(db.sessions.patch_model_config, "%s binding persistence failed", self._runtime.name,
                           args=(self.session_id, with_retired_native_session(self, db, values)))
 
     def transcript_head(self) -> Optional[int]:

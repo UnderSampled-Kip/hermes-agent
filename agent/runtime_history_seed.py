@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List
 
 from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
+from persistence.conversation.messages import ConversationRequest, TranscriptRead
 
 logger = logging.getLogger(__name__)
 
@@ -64,8 +65,13 @@ def _render_row(msg: dict[str, Any]) -> str:
 def transcript_head(db: Any, session_id: str | None) -> int | None:
     """Newest active row id of the session transcript: the cursor a native binding is stamped with once the
     turn's rows are durable. None when the store cannot report it (worker stores), which reads as a legacy binding."""
-    revision = getattr(db, "conversation_revision", None)
-    return (revision(session_id)[2] or None) if callable(revision) and session_id else None
+    return (db.messages.conversation_revision(session_id).max_active_id or None) if session_id else None
+
+
+def _rows_after(db: Any, session_id: str, after_id: int | None = None) -> list[dict[str, Any]]:
+    """The active transcript rows of ``session_id`` as stored row dicts, after ``after_id`` when given."""
+    request = TranscriptRead(after_id=after_id) if after_id is not None else TranscriptRead()
+    return [row.as_wire_row() for row in db.messages.read_transcript(session_id, request)]
 
 
 def binding_is_stale(db: Any, session_id: str, checkpoint: Any, refused_through: Any = None) -> bool:
@@ -81,12 +87,12 @@ def binding_is_stale(db: Any, session_id: str, checkpoint: Any, refused_through:
     binding was found fresh, so it never covers another runtime's turn."""
     if not isinstance(checkpoint, int) or isinstance(checkpoint, bool):
         return False
-    if db.get_message_role(session_id, checkpoint) is None:
+    if db.messages.message_role(session_id, checkpoint) is None:
         return True
     after, refused = checkpoint, isinstance(refused_through, int) and not isinstance(refused_through, bool)
     if refused:
         after = max(checkpoint, refused_through)
-    tail = [row for row in db.get_messages(session_id, after_id=after)
+    tail = [row for row in _rows_after(db, session_id, after)
             if row.get("role") in {"user", "assistant", "tool"}]
     if refused and tail and tail[0].get("display_kind") == FAILED_TURN_DISPLAY_KIND:
         tail = tail[1:]  # the boundary row that closed the refused turn itself
@@ -137,7 +143,8 @@ def _omitted_boundary(db: Any, session_id: str, delivered: list[str]) -> tuple[i
     with the stored transcript; a transcript that disagrees (unsaved rows, an ancestor lineage in memory)
     yields no boundary rather than a guessed one."""
     try:
-        stored = db.get_messages_as_conversation(session_id, include_row_ids=True)
+        stored = [m.as_openai_message() for m in db.messages.read_conversation(
+            session_id, ConversationRequest(include_row_ids=True))]
     except Exception:
         logger.debug("history seed: cannot read %s to bound the omission", session_id, exc_info=True)
         return None
@@ -182,6 +189,9 @@ def build_history_seed(messages: list[dict[str, Any]] | None, agent: Any, names:
     session_id = getattr(agent, "session_id", None)
     tool = recall_wire_name(agent, names)
     db = agent._get_session_db_for_recall() if tool and session_id else None
+    if db is not None:  # a SessionDB stand-in forwards to the agent's storage interface handle
+        from agent.runtime_host_helpers import agent_store
+        db = agent_store(agent) or db
     found = _omitted_boundary(db, session_id, rendered[first:]) if db is not None else None
     notice = _partial_notice(session_id, tool, found[1] if found else None, found[0] if found else None)
     return HistorySeed(f"{_HEADER}\n\n{notice}\n\n{body}", found[0] if found else None)
@@ -240,7 +250,7 @@ def seed_through(db: Any, session_id: str | None) -> int | None:
     last row a seed built now can carry, and so the boundary below which a fresh native session holds this
     conversation only through its seed. None when the store cannot say."""
     try:
-        rows = [r for r in db.get_messages(session_id) if r.get("role") in {"user", "assistant", "tool"}]
+        rows = [r for r in _rows_after(db, session_id) if r.get("role") in {"user", "assistant", "tool"}]
     except Exception:
         logger.debug("history seed: cannot read %s for its seed boundary", session_id, exc_info=True)
         return None
