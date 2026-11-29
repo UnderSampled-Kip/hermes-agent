@@ -581,22 +581,6 @@ class MatrixRTCService:
                 return call
         return None
 
-    def note_room_message(self, room_id: str, *, author: str, text: str) -> None:
-        """An admitted text message in a live call's own backing room (either direction): room-scoped ambient
-        context for the call's voice session, tagged with role and author. Never mic input, never a tool result,
-        never spoken on its own. Only the call room itself counts: in a DM-backed call that is the DM; a separate
-        DM is never injected into a call in another room. Authors added to the room during the session (eligible
-        or not) are not forwarded; prior members and Kip are."""
-        call = self.calls.get(room_id)
-        if call is None or call.state not in {"calling", "active"} or not call.consumer or not text:
-            return
-        prior = call.prior_members or set()
-        if author != self.me[0] and author not in prior:
-            return
-        self._spawn(call, self._send_consumer(call, {
-            "type": "room_context", "role": "assistant" if author == self.me[0] else "user", "author": author,
-            "room": room_id, "text": text[:4000]}))
-
     def note_reply(self, request_id: str, text: str) -> bool:
         """The handed-off request's turn sent (or edited) its answer: the voice may speak it. True when the request
         is pending on a live call (the answer reaches the voice), False when there is no such call."""
@@ -619,8 +603,7 @@ class MatrixRTCService:
                 return
             kind = message.get("type")
             if kind == "delegate" and isinstance(message.get("text"), str) and message["text"].strip():
-                await self._handoff(call, message["text"][:4000], str(message.get("context") or "")[:6000],
-                                    str(message.get("id") or "")[:200])
+                await self._handoff(call, message["text"][:4000], str(message.get("id") or "")[:200])
             elif kind == "hangup":
                 await self._end(call, str(message.get("reason") or "consumer ended the call")[:200])
                 return
@@ -631,17 +614,15 @@ class MatrixRTCService:
         if call.state != "ended" and consumer is call.consumer:
             await self._end(call, "consumer exited")
 
-    async def _handoff(self, call: Call, text: str, context: str, delegation_id: str = "") -> None:
+    async def _handoff(self, call: Call, text: str, delegation_id: str = "") -> None:
         """Delegated work goes to the call's backing room's normal text session, whatever the headcount: a group
         room's session for a group-backed call, the DM for a DM-backed one. Group-call speech is unattributed and
         is admitted as the call itself (never as the controller), only while room authorization holds for every
         eligible participant. The voice layer never approves or operates anything; the room session does the work
         under its normal dispatch and approval cards, and only its request-correlated answer comes back."""
-        if not self.dispatch_authorized(call.room_id):
-            await self._send_consumer(call, {"type": "reply", "final": False, "request": delegation_id, "text": (
-                "I can only pass requests to Kip while everyone on the call is someone Kip takes requests from in "
-                "this room.")})
-            await self._send_consumer(call, {"type": "turn_done", "ok": False, "request": delegation_id})
+        if not self.dispatch_authorized(call.room_id):  # not everyone on the call is someone Kip takes requests from
+            await self._send_consumer(call, {"type": "turn_done", "ok": False, "request": delegation_id,
+                                             "error": "not_authorized"})
             return
         users = sorted({m.user_id for m in self._participants(call)})
         # Attributed only in the call room's own 1:1 DM with only its owner on the call.
@@ -650,15 +631,13 @@ class MatrixRTCService:
         request_id = f"rtc-{uuid.uuid4().hex}"
         call.pending[request_id], call.delegations = delegation_id, call.delegations + 1
         try:
-            await self.host._rtc_deliver_voice_request(call.room_id, call.controller, text, context,
-                                                       call_room=call.room_id, participants=users,
+            await self.host._rtc_deliver_voice_request(call.room_id, call.controller, text,
                                                        request_id=request_id, attributed=attributed)
         except Exception as exc:
             call.pending.pop(request_id, None)
             logger.warning("Matrix RTC: voice request delivery failed: %s", _safe(exc))
-            await self._send_consumer(call, {"type": "reply", "text": "I couldn't pass that to Hermes.",
-                                             "request": delegation_id})
-            await self._send_consumer(call, {"type": "turn_done", "ok": False, "request": delegation_id})
+            await self._send_consumer(call, {"type": "turn_done", "ok": False, "request": delegation_id,
+                                             "error": "not_delivered"})
 
     # ── internals ──────────────────────────────────────────────────────────────────────────────
     def _check_live(self, call: Call) -> None:
