@@ -34,6 +34,7 @@ class PostTarget:
     metadata: Optional[dict] = None
     live: Any = None
     notice_key: str = ""
+    requester_user_id: Optional[str] = None
 
 
 def _err(code: str, detail: str = "") -> dict:
@@ -111,7 +112,7 @@ def resolve(runner, *, session_key: str, route, plugin_home, plugin_id: str):
         logger.debug("plugin_message: no thread metadata for %s", source.platform.value, exc_info=True)
         metadata = None
     return PostTarget(platform=source.platform.value, chat_id=str(source.chat_id), adapter=adapter,
-                      metadata=metadata), None
+                      metadata=metadata, requester_user_id=getattr(source, "user_id", None)), None
 
 
 def _publish_local(target: PostTarget, text: str) -> dict:
@@ -172,3 +173,59 @@ async def edit(target: PostTarget, message_id: Optional[str], text: str, *, plug
                 plugin_id, target.platform, target.chat_id, result.get("ok"), result.get("edited", False),
                 result.get("message_id"), "" if result.get("ok") else f" error={result.get('error')}")
     return result
+
+
+async def present_approval(target: PostTarget, *, owner_session_key: str, approval_session_key: str,
+                           request_id: str, annotation: str, fallback_text: str, plugin_id: str) -> dict:
+    """Present one exact broker-pending approval through a native adapter prompt where supported.
+
+    The broker remains authoritative, and its route/request id are passed unchanged so the native reaction/button
+    resolves exactly this operation. Unsupported surfaces alone receive the existing typed-text presentation.
+    Only the conversation's own route or a ``<owner_session_key>#...`` sub-route of it may be shown here: a card
+    for another conversation's request would let this chat's user answer it.
+    """
+    if not owner_session_key or not (approval_session_key == owner_session_key
+                                     or approval_session_key.startswith(owner_session_key + "#")):
+        return _err("foreign_route", "the approval does not belong to this conversation")
+    from tools.approval import list_gateway_approvals
+    pending = next((item for item in list_gateway_approvals(approval_session_key)
+                    if str(item.get("request_id") or "") == request_id), None)
+    if pending is None:
+        return _err("not_pending", "the approval is no longer pending")
+    adapter = target.adapter
+    try:
+        native = bool(adapter and callable(getattr(adapter, "send_exec_approval", None))
+                      and type(adapter).supports_exec_approval_buttons())
+    except (AttributeError, TypeError):
+        native = False
+    if not native:
+        result = await post(target, fallback_text, plugin_id=plugin_id)
+        return {**result, "status": "fallback" if result.get("ok") else "failed"}
+
+    try:
+        # Use GatewayRunner's command redactor: a child command may contain credentials even when its reason is safe.
+        from gateway.run import _redact_approval_command
+        from gateway.relay.egress import declined_send
+        command = _redact_approval_command(str(pending.get("command") or ""))
+        description = str(annotation or pending.get("description") or "")
+        metadata = {**(target.metadata or {}), "_interim_send": True}
+        if target.requester_user_id:
+            metadata["requester_user_id"] = str(target.requester_user_id)
+        if approval_session_key != owner_session_key:
+            # Typed /approve answers this chat's own queue, never a sub-route: the card must not offer it.
+            metadata["_approval_no_typed_reply"] = True
+        sent = await adapter.send_exec_approval(
+            chat_id=target.chat_id, command=command, session_key=approval_session_key,
+            description=description, metadata=metadata, request_id=request_id,
+            allow_permanent=False, allow_session=False)
+    except Exception as exc:
+        logger.warning("plugin_message plugin=%s op=approval native send raised", plugin_id, exc_info=True)
+        return _err("send_failed", str(exc)[:512])
+    if getattr(sent, "success", False):
+        return {"ok": True, "status": "sent", "message_id": getattr(sent, "message_id", None)}
+    raw = getattr(sent, "raw_response", None)
+    if isinstance(raw, dict) and raw.get("ambiguous"):
+        return {"ok": True, "status": "ambiguous", "error": str(getattr(sent, "error", "") or "")[:512]}
+    if declined_send(sent):
+        return _err("declined", str(getattr(sent, "error", "") or "connector declined approval card")[:512])
+    return _err("send_failed", str(getattr(sent, "error", "") or "approval card send failed")[:512])

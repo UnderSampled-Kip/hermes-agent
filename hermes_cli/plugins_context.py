@@ -470,6 +470,18 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         from hermes_cli.plugin_messages import apost
         return await apost(self, text)
 
+    def present_approval(self, request_id: str, approval_session_key: str, *, annotation: str = "",
+                         fallback_text: str = "") -> dict[str, Any]:
+        """Present one already-pending gateway approval in the caller's conversation.
+
+        The host resolves the parent conversation from the bound session, looks up *request_id* only on
+        *approval_session_key*, and uses the adapter's native approval surface when available. This never
+        creates, resolves, or scopes an approval itself; text is only used by unsupported surfaces.
+        """
+        from hermes_cli.plugin_messages import present_approval
+        return present_approval(self, request_id, approval_session_key, annotation=annotation,
+                                fallback_text=fallback_text)
+
     def ask_choice(self, question: str, choices: list) -> Optional[str]:
         """From a sync slash-command handler: ask its user to pick one of *choices* (``str`` or
         ``{value, label?, description?}``); the value, or None if unanswerable: ``plugin_choices.py``."""

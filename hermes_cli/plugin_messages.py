@@ -193,3 +193,41 @@ def post(ctx: Any, text: str) -> PluginMessage:
     if handle._target is None and not handle.pending:
         handle.result = result
     return handle
+
+
+def present_approval(ctx: Any, request_id: str, approval_session_key: str, *, annotation: str = "",
+                     fallback_text: str = "") -> dict[str, Any]:
+    """Present one already-pending approval to the session bound at this plugin call site.
+
+    The broker route is supplied by host-owned plugin state (never model arguments); the parent delivery route is
+    read from this context and resolved with the same profile/session ownership checks as ``post``.
+    """
+    from gateway.session_context import bound_session_key
+    from gateway.plugin_messages import bound_route
+    session_key, route = bound_session_key(), bound_route()
+    if not session_key:
+        return _err("no_conversation", _NO_SESSION)
+    runner, _loop = _gateway_loop()
+    if runner is None:
+        return _err("gateway_unavailable", "no live gateway is running in this process")
+    result: dict[str, Any] = {"ok": False, "status": "timeout", "error": "timeout"}
+
+    async def _present() -> dict[str, Any]:
+        from gateway import plugin_messages
+        target, refusal = await asyncio.to_thread(
+            plugin_messages.resolve, runner, session_key=session_key, route=route,
+            plugin_home=ctx._manager.home_path, plugin_id=ctx.plugin_id)
+        if target is None:
+            return refusal or _err("no_conversation")
+        return await plugin_messages.present_approval(
+            target, owner_session_key=session_key, approval_session_key=str(approval_session_key or ""),
+            request_id=str(request_id),
+            annotation=str(annotation or ""), fallback_text=str(fallback_text or ""), plugin_id=ctx.plugin_id)
+
+    handle = PluginMessage(ctx.plugin_id, None, result)
+    result = _run_on_gateway_loop(_present(), handle)
+    if result.get("error") == "timeout":
+        # The gateway coroutine is still running and the adapter may have accepted the card. Do not retry or
+        # fall back to text: a second send could create a duplicate live prompt.
+        return {"ok": True, "status": "ambiguous", "error": "send outcome is still pending"}
+    return result

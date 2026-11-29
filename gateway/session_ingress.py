@@ -364,17 +364,22 @@ async def execute_admission(authority, ref, row):
     handed = False
     try:
         async with _admission_scope(authority, ref, home, row, event, captured):
-            if is_api:
-                # Committed media resolves under the owning profile's home, like admission did.
-                prepared = prepare_api_execution(authority, ref, row['payload'])
-                api_execution.set(prepared)
-                if isinstance(event.text, list):
-                    # The durable transcript keeps the committed media references (the same
-                    # ``[Image attached ...]`` hints native transports persist), not only the caption.
-                    event.text = '\n'.join(part['text'] for part in prepared['content'] if part.get('type') == 'text')
-                event.allow_gateway_control = False
-                event.internal = True  # trust comes from the private binding and preclaim, never client JSON
-            response = await authority.runner._handle_message(event)
+            # The FIFO drain may have inherited identity from the producer that scheduled it
+            # (including a delegated child plugin callback). At execution, the admission's
+            # owner is authoritative; do not let producer context decide who can review it.
+            from agent.delegation_context import owner_session_context
+            with owner_session_context(authority.physical_target(ref), session_key=live.route):
+                if is_api:
+                    # Committed media resolves under the owning profile's home, like admission did.
+                    prepared = prepare_api_execution(authority, ref, row['payload'])
+                    api_execution.set(prepared)
+                    if isinstance(event.text, list):
+                        # The durable transcript keeps the committed media references (the same
+                        # ``[Image attached ...]`` hints native transports persist), not only the caption.
+                        event.text = '\n'.join(part['text'] for part in prepared['content'] if part.get('type') == 'text')
+                    event.allow_gateway_control = False
+                    event.internal = True  # trust comes from the private binding and preclaim, never client JSON
+                response = await authority.runner._handle_message(event)
             result = captured.get('terminal_result', captured.get('result'))
             if result is None:
                 # No TurnRunner result means the handler answered without executing the turn.

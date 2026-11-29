@@ -40,6 +40,34 @@ def delegated_child_context(session_id: str | None = None) -> Iterator[None]:
         _DELEGATED_CHILD_CONTEXT.reset(token)
 
 
+@contextmanager
+def owner_session_context(session_id: str | None = None, *, session_key: str = "") -> Iterator[None]:
+    """Establish the authoritative owner turn at a host-owned execution boundary.
+
+    FIFO drains can be created by a child-originated callback, so their task context may
+    carry the child's marker and approval route. The host admission, not that producer
+    context, owns the turn being executed. Override only this task's identity and restore
+    every token on exit; the child callback's own context remains untouched.
+    """
+    child_token = _DELEGATED_CHILD_CONTEXT.set(False)
+    from tools.approval_context import (
+        bind_approval_route, reset_approval_route, reset_current_session_key,
+        set_current_session_key,
+    )
+
+    key_token = set_current_session_key(session_key)
+    route_token = bind_approval_route("")
+    try:
+        from gateway.session_context import scoped_current_session_id
+
+        with scoped_current_session_id(session_id):
+            yield
+    finally:
+        reset_approval_route(route_token)
+        reset_current_session_key(key_token)
+        _DELEGATED_CHILD_CONTEXT.reset(child_token)
+
+
 def is_delegated_child_context() -> bool:
     """Return True while code is running for a delegate_task child."""
     return bool(_DELEGATED_CHILD_CONTEXT.get())

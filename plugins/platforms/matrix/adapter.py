@@ -288,6 +288,7 @@ class _MatrixApprovalPrompt:
     expires_at: float | None = None
     request_id: str | None = None  # the tools.approval request this prompt answers
     offered: tuple[str, ...] = ()  # choices the card seeded; a Deny-only card offers only "deny"
+    choices: frozenset[str] | None = None
     bot_reaction_events: dict[str, str] = field(default_factory=dict, init=False)  # emoji -> event_id
 
 
@@ -1536,8 +1537,9 @@ class MatrixAdapter(BasePlatformAdapter):
         tier = "once"
         if not prompt.smart_denied:
             tier = "always" if "always" in choices else ("session" if "session" in choices else "once")
+        typed = (prompt.metadata or {}).get("_approval_no_typed_reply") is not True
         # A Deny-only card (command not shown in full) must not tell the user how to approve it.
-        hint = f"{t(self._EA_TYPED_HINT_KEYS[tier])}\n\n" if "once" in choices else ""
+        hint = f"{t(self._EA_TYPED_HINT_KEYS[tier])}\n\n" if "once" in choices and typed else ""
         text = (
             f"{prompt.text}\n\n{hint}"
             f"{t('platform.matrix.approval.legend_intro')}\n" + "\n".join(t(self._EA_LEGEND_KEYS[c]) for c in choices))
@@ -1545,13 +1547,13 @@ class MatrixAdapter(BasePlatformAdapter):
         session_key, chat_id = prompt.session_key, prompt.chat_id
 
         def _make(message_id, requester, expires_at):
-            old_event = self._approval_prompt_by_session.get(session_key)
-            if old_event:
-                self._approval_prompts_by_event.pop(old_event, None)
+            # Keep every request-addressable card: replacing a previous card made a later queued approval
+            # appear to be a response to whichever request happened to be first in the queue.
             self._approval_prompt_by_session[session_key] = message_id
             return _MatrixApprovalPrompt(
                 session_key=session_key, chat_id=chat_id, message_id=message_id, requester_user_id=requester,
-                expires_at=expires_at, request_id=prompt.request_id, offered=tuple(choices))
+                expires_at=expires_at, request_id=prompt.request_id, offered=tuple(choices),
+                choices=frozenset(prompt.choices))
         return await self._send_reaction_prompt(
             chat_id, text, prompt.metadata, _make, self._approval_prompts_by_event, reactions, "approval")
 
@@ -2398,10 +2400,14 @@ class MatrixAdapter(BasePlatformAdapter):
 
     async def _handle_approval_reaction(self, room_id: str, reacts_to: str, key: str, sender: str) -> bool:
         """Resolve a pending exec-approval prompt from a reaction. True if it was the target."""
+        prompt = self._approval_prompts_by_event.get(reacts_to)
+        offered = getattr(prompt, "choices", None) if prompt else None
+        choices = ({emoji: choice for emoji, choice in self._approval_reaction_map.items() if choice in offered}
+                   if offered is not None else self._approval_reaction_map)
         handled, prompt, choice = await self._claim_reaction_prompt(
             self._approval_prompts_by_event, room_id, reacts_to, key, sender, "approval",
             t("platform.matrix.approval.invalid_reaction"), self._expire_matrix_approval_prompt,
-            choices=self._approval_reaction_map)
+            choices=choices)
         if choice is None:
             return handled
         if prompt.offered and choice not in prompt.offered:  # a hand-added ✅ on a Deny-only card: keep it live
@@ -2418,7 +2424,8 @@ class MatrixAdapter(BasePlatformAdapter):
             if count:
                 prompt.resolved = True
                 self._approval_prompts_by_event.pop(reacts_to, None)
-                self._approval_prompt_by_session.pop(prompt.session_key, None)
+                if self._approval_prompt_by_session.get(prompt.session_key) == reacts_to:
+                    self._approval_prompt_by_session.pop(prompt.session_key, None)
                 logger.info("Matrix reaction resolved %d approval(s) for session %s (choice=%s, user=%s)",
                             count, prompt.session_key, choice, sender)
                 await self._redact_bot_approval_reactions(room_id, prompt)
@@ -2503,7 +2510,8 @@ class MatrixAdapter(BasePlatformAdapter):
     async def _expire_matrix_approval_prompt(self, room_id: str, target_event_id: str, prompt: Any) -> None:
         prompt.resolved = True
         self._approval_prompts_by_event.pop(target_event_id, None)
-        self._approval_prompt_by_session.pop(prompt.session_key, None)
+        if self._approval_prompt_by_session.get(prompt.session_key) == target_event_id:
+            self._approval_prompt_by_session.pop(prompt.session_key, None)
         await self._redact_bot_approval_reactions(room_id, prompt)
         await self._send_invalid_reaction_feedback(
             room_id, target_event_id,
