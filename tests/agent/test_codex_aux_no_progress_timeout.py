@@ -295,7 +295,7 @@ def test_deadline_hit_is_not_judged_by_the_error_the_stream_then_raised():
 
     with (
         patch("agent.auxiliary_client._AUX_STREAM_NO_PROGRESS_TIMEOUT_SECONDS", 0.1),
-        patch("agent.codex_runtime._consume_codex_event_stream", _consume_then_401),
+        patch("agent.responses_stream._consume_codex_event_stream", _consume_then_401),
         pytest.raises(TimeoutError) as caught,
     ):
         _make_adapter(iter(())).create(messages=[{"role": "user", "content": "summarize"}], timeout=300)

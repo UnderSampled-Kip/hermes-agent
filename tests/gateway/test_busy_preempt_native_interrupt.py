@@ -3,7 +3,7 @@
 A busy preempt can land while a native turn is still starting, before its session exists: the runtime never sees the
 interrupt, finishes normally and leaves the soft "user sent a new message" flag on the cached agent, where the message's
 own generation must not read it as a stop. Real pieces: the session authority's FIFO drain and adoption, the gateway busy interrupt, the
-AIAgent.run_conversation dispatch and lease admission against a real SessionDB; only the native session is a stub.
+AIAgent.run_conversation dispatch and lease admission against a real store; only the native session is a stub.
 """
 import asyncio
 from types import SimpleNamespace
@@ -52,7 +52,7 @@ def _agent(db, api_mode):
     from run_agent import AIAgent
     agent = AIAgent(api_key="stub", base_url="https://stub.invalid", provider="openai", api_mode=api_mode, model="m1",
                     quiet_mode=True, skip_context_files=True, skip_memory=True, enabled_toolsets=[],
-                    session_db=db, session_id="s")
+                    session_db=db, persistence=db, session_id="s")
     agent._spawn_background_review = lambda **kw: None
     return agent
 
@@ -95,7 +95,7 @@ async def test_busy_preempt_before_the_native_session_exists_does_not_cancel_the
             await asyncio.wait_for(authority.sessions["s"].task, 10)
             if "user" in results:
                 break
-        stored = db.get_messages_as_conversation("s")
+        stored = [m.as_openai_message() for m in db.messages.read_conversation("s")]
     agent.close()
 
     assert results["delegation-complete"]["final_response"] == "answered: delegation-complete"

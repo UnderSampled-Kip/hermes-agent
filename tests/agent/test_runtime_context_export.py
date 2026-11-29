@@ -5,6 +5,7 @@ import json
 import pytest
 
 from agent import agent_runtime
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from agent.runtime_context import (
     ContextExport,
     ContextExportError,
@@ -22,33 +23,43 @@ CALL = [{"id": "c1", "type": "function", "function": {"name": "read_file", "argu
 
 @pytest.fixture
 def db(tmp_path):
-    from hermes_state import SessionDB
-    store = SessionDB(db_path=tmp_path / "state.db")
-    store.create_session(SID, source="cli", model="old-model")
+    from persistence_assembly import open_persistence, profile_scope
+    store = open_persistence(profile_scope(home=tmp_path))
+    seed_session(store, SID, "cli", model="old-model")
     yield store
     store.close()
 
 
+def _append(db, role, content, **fields):
+    seed_messages(db, SID, {"role": role, "content": content, **fields})
+
+
+def _snapshot(db):
+    """Everything an export could change: the session row, every stored row and the conversation revision."""
+    return (db.sessions.get(SID).model_config_json, [r.as_wire_row() for r in db.messages.read_transcript(SID)],
+            db.messages.conversation_revision(SID))
+
+
 def _compacted_conversation(db, later=0):
     """A Hermes-compacted conversation: summary, retained rows, a tool exchange, ``later`` turns, an unanswered request."""
-    db.append_message(SID, "user", "Earlier work was compacted: deployment is prepared, not activated.",
-                      _compressed_summary=True)
-    db.append_message(SID, "user", "Keep the existing session.")
-    db.append_message(SID, "assistant", None, tool_calls=CALL)
-    db.append_message(SID, "tool", "exact evidence " * 400, tool_call_id="c1", tool_name="read_file")
-    db.append_message(SID, "assistant", "The evidence is read.")
+    _append(db, "user", "Earlier work was compacted: deployment is prepared, not activated.",
+            _compressed_summary=True)
+    _append(db, "user", "Keep the existing session.")
+    _append(db, "assistant", None, tool_calls=CALL)
+    _append(db, "tool", "exact evidence " * 400, tool_call_id="c1", tool_name="read_file")
+    _append(db, "assistant", "The evidence is read.")
     for i in range(later):
-        db.append_message(SID, "user" if i % 2 == 0 else "assistant", f"later turn {i} " + "x" * 400)
-    db.append_message(SID, "user", "Now summarize the state.")
+        _append(db, "user" if i % 2 == 0 else "assistant", f"later turn {i} " + "x" * 400)
+    _append(db, "user", "Now summarize the state.")
 
 
 def _rows(db):
-    return [(m.get("_row_id"), m.get("role"), m.get("content")) for m in db.get_resume_conversations(SID)[0]]
+    return [(m.get("_row_id"), m.get("role"), m.get("content")) for m in (m.as_openai_message() for m in db.messages.read_resume_conversations(SID).model)]
 
 
 def test_hermes_export_is_its_active_summary_and_tail_and_changes_nothing(db):
     _compacted_conversation(db)
-    before, revision = db.export_session(SID), db.conversation_revision(SID)
+    before = _snapshot(db)
     export = export_session_context(db, SID)
     assert (export.runtime, export.fidelity) == ("default", "native_readable")
     assert export.messages[0]["_kind"] == "summary" and "not activated" in export.messages[0]["content"]
@@ -57,7 +68,7 @@ def test_hermes_export_is_its_active_summary_and_tail_and_changes_nothing(db):
     assert export.current_request["content"] == "Now summarize the state."
     assert all(m.get("content") != "Now summarize the state." for m in export.messages)
     export.messages[3]["content"] = "changed export"
-    assert db.export_session(SID) == before and db.conversation_revision(SID) == revision
+    assert _snapshot(db) == before
     assert export_session_context(db, SID).messages[3]["content"] == "exact evidence " * 400
 
 
@@ -92,34 +103,34 @@ def recorded(monkeypatch):
 
 
 def test_source_is_the_runtime_with_the_newest_live_checkpoint_and_later_turns_replay_once(db, recorded):
-    db.append_message(SID, "user", "seen natively")
-    db.append_message(SID, "assistant", "native reply")
+    _append(db, "user", "seen natively")
+    _append(db, "assistant", "native reply")
     checkpoint = _rows(db)[-1][0]
-    db.append_message(SID, "user", "asked on another runtime")
-    db.append_message(SID, "assistant", "answered on another runtime")
-    db.append_message(SID, "user", "current request")
+    _append(db, "user", "asked on another runtime")
+    _append(db, "assistant", "answered on another runtime")
+    _append(db, "user", "current request")
     # The profile default and the recorded route never pick the source; the checkpoint does.
-    db.patch_session_model_config(SID, {"recorded_checkpoint": checkpoint,
+    db.sessions.patch_model_config(SID, {"recorded_checkpoint": checkpoint,
                                         "gateway_runtime": {"provider": "openai", "api_mode": "chat_completions"}})
-    before = db.export_session(SID)
+    before = _snapshot(db)
     export = export_session_context(db, SID, allow_model=False)
     assert export.runtime == "recorded_native" and recorded.calls == [False]
     assert [m["content"] for m in export.messages] == [
         "native summary", "native answer", "asked on another runtime", "answered on another runtime"]
     assert [m.get("_kind") for m in export.messages[2:]] == ["host_turn", "host_turn"]
     assert export.current_request["content"] == "current request"
-    assert db.export_session(SID) == before
+    assert _snapshot(db) == before
     # A checkpoint Hermes compaction or a rewind removed is no evidence of native context: Hermes is the source.
-    db.patch_session_model_config(SID, {"recorded_checkpoint": 10_000})
+    db.sessions.patch_model_config(SID, {"recorded_checkpoint": 10_000})
     assert export_session_context(db, SID).runtime == "default"
     with pytest.raises(ContextExportError):
         export_session_context(db, SID, runtime="nonexistent")
 
 
 def test_unloaded_generation_is_refused_and_not_entered(db, recorded):
-    db.append_message(SID, "user", "x")
-    db.append_message(SID, "assistant", "y")
-    db.patch_session_model_config(SID, {"recorded_checkpoint": _rows(db)[-1][0]})
+    _append(db, "user", "x")
+    _append(db, "assistant", "y")
+    db.sessions.patch_model_config(SID, {"recorded_checkpoint": _rows(db)[-1][0]})
     assert export_session_context(db, SID).runtime == "recorded_native"
     recorded.calls.clear()
     agent_runtime._retired.add(recorded)
@@ -195,14 +206,14 @@ def test_what_a_destination_received_is_carried_exactly_by_its_own_export(db):
 def test_cli_prints_the_export_read_only(db, capsys):
     from hermes_cli.sessions_cmd import _cmd_context
     _compacted_conversation(db)
-    before = db.export_session(SID)
+    before = _snapshot(db)
     args = argparse.Namespace(session_id=SID[:6], runtime=None, no_model=True, json=True)
-    assert _cmd_context(db, args) == 0
+    assert _cmd_context(args, persistence=db) == 0
     printed = json.loads(capsys.readouterr().out)
     assert printed["runtime"] == "default" and printed["fidelity"] == "native_readable"
     assert printed["current_request"]["content"] == "Now summarize the state."
-    assert db.export_session(SID) == before
+    assert _snapshot(db) == before
     args.json = False
-    assert _cmd_context(db, args) == 0
+    assert _cmd_context(args, persistence=db) == 0
     text = capsys.readouterr().out
     assert "[CONTEXT SUMMARY]" in text and "[CURRENT REQUEST — unanswered]\nNow summarize the state." in text

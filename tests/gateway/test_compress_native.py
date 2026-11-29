@@ -161,7 +161,9 @@ def _compress(host):
 
 
 def _stop(host, key=KEY):
-    return host._handle_stop_command(SimpleNamespace(source=SimpleNamespace(platform=None, key=key)))
+    event = SimpleNamespace(source=SimpleNamespace(platform=None, key=key), accept_interrupt=lambda: None,
+                            _stop_revoked_confirm_keys=set())
+    return host._handle_stop_command(event)
 
 
 async def _until(event):

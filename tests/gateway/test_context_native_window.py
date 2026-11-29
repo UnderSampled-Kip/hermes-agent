@@ -41,7 +41,7 @@ def runtime(monkeypatch):
 
 def _bindings(bound):
     db = MagicMock()
-    db.get_session_model_config_value.side_effect = lambda sid, key: "thread-1" if bound and sid == "sess" else None
+    db.sessions.get_model_config_value.side_effect = lambda sid, key: "thread-1" if bound and sid == "sess" else None
     return db
 
 
