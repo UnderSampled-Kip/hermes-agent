@@ -299,8 +299,8 @@ def execute_background(agent, names: dict[str, str], effective_task_id: str, wir
 
     Registry dispatch only: through the same ``handle_function_call`` (hooks, approvals keyed by the lease's route)
     as a live turn, but with no transcript commit, no turn iteration budget and no agent-bound executor, since there
-    is no live turn to own those. Tools that need one are refused (``NEEDS_LIVE_TURN``), not run. ``direct`` as for
-    ``execute``."""
+    is no live turn to own those. Tools that need one are refused (``NEEDS_LIVE_TURN``), not run; ``delegate_task`` is
+    agent-bound but needs no turn. ``direct`` as for ``execute``."""
     name = authorized_name(agent, names, wire_name, direct=direct)
     if name is None:
         return ToolOutcome(NOT_ENABLED)
@@ -310,9 +310,13 @@ def execute_background(agent, names: dict[str, str], effective_task_id: str, wir
         return ToolOutcome(NO_IDENTITY)
     if direct and (listed := _listed_directly(names, name, arguments)):
         return ToolOutcome(LISTED_DIRECTLY, content=listed)
+    if name == "delegate_task":  # a controller's verb needs the agent, never a turn: it can dispatch from any turn
+        from agent.display import _detect_tool_failure
+        content = agent._dispatch_delegate_task(arguments)
+        return ToolOutcome(content=content, failed=bool(_detect_tool_failure(name, content)[0]))
     from agent.inline_tool_executors import INLINE_TOOL_EXECUTORS
     memory_manager = getattr(agent, "_memory_manager", None)
-    if (name in INLINE_TOOL_EXECUTORS or name == "delegate_task"
+    if (name in INLINE_TOOL_EXECUTORS
             or name in (getattr(agent, "_context_engine_tool_names", None) or ())
             or (memory_manager and memory_manager.has_tool(name))):
         return ToolOutcome(NEEDS_LIVE_TURN, content=name)

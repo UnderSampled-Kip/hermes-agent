@@ -487,6 +487,7 @@ def _dispatch_background(batch: _Batch) -> str:
     of one call shares ONE pool slot (``slot_key``), so grouping never changes capacity accounting. Falls back to
     running synchronously (with an explanatory ``note``) when the session cannot receive detached completions or the
     async pool is at capacity."""
+    from tools.delegate_worker import worker_id_of
     wake_sid = _resolve_async_wake_sid(
         batch.origin_wake_sid, batch.origin_session_history_delivery,
         oneshot_session=getattr(batch.parent_agent, "_oneshot_session", None) is True,  # agent_is_oneshot's pin
@@ -500,10 +501,12 @@ def _dispatch_background(batch: _Batch) -> str:
     routing = dict(
         session_key=session_key, origin_ui_session_id=origin_ui_session_id, origin_session_id=wake_sid,
         parent_session_id=getattr(parent_agent, "session_id", None), max_async_children=_get_max_async_children(),
+        controller_worker=worker_id_of(parent_agent),
     )
     from tools.delegate_mail import open_mailbox
     for _, _, child in batch.children:
-        open_mailbox(child, routing)
+        if worker_id_of(child):  # an internal caller's child is watched by a person: its model is not woken
+            open_mailbox(child, routing)
 
     units = [replace(unit, refused=[]) for unit in _units_of(batch)]
     dispatched: list[tuple[_Batch, str]] = []

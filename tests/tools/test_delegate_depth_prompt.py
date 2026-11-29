@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -21,6 +22,7 @@ def test_dispatched_child_prompt_matches_depth_capability(
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     parent = MagicMock()
     parent._delegate_depth = parent_depth
+    parent.session_id = "parent-session"
     parent._active_children = []
     parent._active_children_lock = threading.Lock()
     parent._session_db = None
@@ -55,6 +57,9 @@ def test_dispatched_child_prompt_matches_depth_capability(
         patch("run_agent.AIAgent", return_value=child) as agent_class,
     ):
         result = json.loads(registry.get_entry("delegate_task").handler(args, parent_agent=parent))
+        deadline = time.time() + 10  # the model never joins: a child at any depth runs in the background
+        while not child.run_conversation.called and time.time() < deadline:
+            time.sleep(0.01)
 
     child.run_conversation.assert_called_once()
     assert "error" not in result
