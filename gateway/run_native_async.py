@@ -86,9 +86,12 @@ async def _deliver_group(runner: Any, group: list[dict]) -> Optional[bool]:
 
 
 async def close_released_and_flush(runner: Any) -> None:
-    """Graceful stop: what released sessions still ran reports itself stopped, and the window's mail goes out with it."""
+    """Graceful stop: what released sessions still ran ends, the next boot reports that (``process_stopping``), and the
+    window's mail goes out."""
     from agent.agent_runtime import close_released_runtimes
+    from tools.delegate_worker import process_stopping
     from tools.process_registry import process_registry
+    process_stopping()
     await asyncio.to_thread(close_released_runtimes)
     queued, mail = process_registry.completion_queue, []
     for evt in [queued.get_nowait() for _ in range(queued.qsize())]:

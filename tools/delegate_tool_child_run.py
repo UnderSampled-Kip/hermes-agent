@@ -1191,15 +1191,16 @@ class _ChildRun:
                      "output_tail": redact_child_text(_output_tail(s, len(s.output_buffer)), force=False)[-600:]} for s in unread]
 
     def close_child(self) -> None:
-        """A final releases the child's runtime: its native work runs on, holding no worker, and the child closes with
-        it. Without a final (stopped, failed) the child closes now, which ends that work and reports it stopped."""
-        from agent.agent_runtime import SessionRef, release
+        """A final releases the child's runtime: its native work runs on, holding no worker thread, and the child parks
+        until that work ends. Without a final (stopped, failed) the child closes now, which ends that work and reports
+        it stopped."""
+        from tools.delegate_worker import park
         child = self.child
 
         def close() -> None:
             _close_child(child, "Failed to close child agent after delegation")
         if self.final_out:
-            release(child, report_to=SessionRef(self.parent_agent), on_closed=close)
+            park(child, self.parent_agent, close)
         else:
             close()
 

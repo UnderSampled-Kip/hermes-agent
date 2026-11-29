@@ -1,15 +1,17 @@
 """Workers: every delegated child is a resumable conversation with a model route.
 
-There are no modes. A spawn opens a worker, its turn runs through the ordinary batch path, and when the turn ends the
-child is closed and the worker is ``idle``: no process, no thread, no timer. A one-shot is a worker nobody continues.
-``action='message'`` steers a running worker, or runs an idle one's next turn on a child rebuilt from this row, its own
-session and its native binding, so the same native conversation carries on with only the new message.
+There are no modes. A spawn opens a worker, its turn runs through the ordinary batch path, and a final parks it: the row is
+``draining`` and the child stays live while its work runs, closes when that ends, and the worker is ``idle``: no process,
+no thread, no timer. A one-shot is a worker nobody continues. ``action='message'`` steers a running worker, runs a draining
+one's next turn on the same live child, or an idle one's on a child rebuilt from this row, its own session and its native
+binding, so the same native conversation carries on with only the new message.
 
 The conversation lives in the child's ``sessions`` row; ``delegation_workers`` holds what it takes to rebuild and
 address it, never a credential: the route is resolved again from live config, and a route that no longer reaches the
 endpoint the conversation ran on refuses the turn. Results and signals travel the async-delegation ledger, so a wake
 has one delivery path, with its claim, acknowledgement and restart replay. States: ``running`` (a turn owned by a live
-process), ``idle``, ``closed``. A turn a dead process owned ends ``idle`` with outcome ``lost``, never ``completed``.
+process), ``draining``, ``idle``, ``closed``. A turn a dead process owned ends ``idle`` with outcome ``lost``, never
+``completed``; a dead process's draining work is named to the controller and to the next turn.
 """
 
 from __future__ import annotations
@@ -19,9 +21,9 @@ import logging
 import os
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from persistence.sqlite.conversation._store.sql_common import _non_continuation_child_sql, _sql_session_last_active
 from tools.registry import tool_error
@@ -50,6 +52,7 @@ _RESUME_NOTES = {
     "lost": "[host note: your previous turn was lost when its process ended; check what it actually did before relying on it.]",
     "interrupted": "[host note: your previous turn was interrupted before it finished.]",
     "failed": "[host note: your previous turn failed: {error}]",
+    "pending_work": "[host note: your background work stopped when its process ended: {pending}.]",
 }
 
 
@@ -72,7 +75,8 @@ class Worker:
         goal = str(self.spec.get("goal") or "")
         return {"subagent_id": self.worker_id, "state": self.state, "turn": self.turn, "outcome": self.outcome,
                 "goal": goal[:120], "route": self.spec.get("route_label"), "summary": self.summary,
-                "transcript": self.transcript, "mail": self.mail[-5:]}
+                "transcript": self.transcript, "mail": self.mail[-5:],
+                **({"pending": self.spec.get("pending") or []} if self.state == "draining" else {})}
 
 
 _COLUMNS = ("worker_id, owner_session_id, session_id, state, turn, outcome, summary, transcript, spec_json, mail_json, "
@@ -189,11 +193,70 @@ def open_workers(children: list[tuple], parent_agent: Any) -> None:
 
 def _prune() -> None:
     cutoff = time.time() - _RETENTION_SECONDS
-    _write("DELETE FROM delegation_workers WHERE state != 'running' AND updated_at < ?", (cutoff,))
+    _write("DELETE FROM delegation_workers WHERE state NOT IN ('running', 'draining') AND updated_at < ?", (cutoff,))
 
 
 def _outcome(entry: dict[str, Any]) -> str:
     return {"completed": "final", "interrupted": "interrupted"}.get(entry.get("status"), "failed")
+
+
+@dataclass(eq=False)
+class _Parked:
+    """A worker whose final went out and whose child stays live. Holds the child: nothing else may, once it left the
+    registry."""
+    child: Any
+    parent_agent: Any
+    close: Callable[[], None]
+    session_closed: bool = False
+    closing: bool = False
+
+
+_parked: dict[str, _Parked] = {}  # worker id -> its parked child; the lock also spans the row's state change
+_parked_lock = threading.RLock()
+_stopping = False
+
+
+def process_stopping() -> None:
+    """A graceful stop ends what draining workers run, and nobody can be told now. Their rows stay as they are, so the
+    next boot reports that work as it would after a crash."""
+    global _stopping
+    _stopping = True
+
+
+def park(child: Any, parent_agent: Any, close: Callable[[], None]) -> None:
+    """The final went out. Never blocks: with nothing running the child closes now, otherwise when its work ends. A
+    silence is reported to the controller, in its turn or through its mailbox."""
+    from agent.agent_runtime import SessionRef, release
+    from tools.delegate_mail import post
+    report_to = SessionRef(parent_agent, start_turn=lambda text, _external: post(child, text, about="silent"))
+    worker_id = worker_id_of(child)
+    if worker_id is None:
+        release(child, report_to=report_to, on_closed=close)
+        return
+    entry = _Parked(child, parent_agent, close)
+    with _parked_lock:
+        _parked[worker_id] = entry
+
+    def session_closed() -> None:
+        entry.session_closed = True
+        _close_if_done(worker_id, entry)
+    release(child, report_to=report_to, on_closed=session_closed)
+
+
+def _close_if_done(worker_id: str, entry: _Parked) -> None:
+    """Close the child and only then free the row: only now may a reply start the next writer."""
+    with _parked_lock:
+        if _parked.get(worker_id) is not entry or not entry.session_closed or entry.closing:
+            return
+        entry.closing = True
+    entry.child._delegate_closed = True
+    entry.close()
+    with _parked_lock:
+        del _parked[worker_id]
+        if _stopping:
+            return
+        _write("UPDATE delegation_workers SET state='idle', owner_pid=NULL, owner_started_at=NULL, updated_at=? "
+               "WHERE worker_id=? AND state='draining'", (time.time(), worker_id))
 
 
 def _settled_mail(mail: list[dict[str, Any]], turn: int, missed: Any) -> list[dict[str, Any]]:
@@ -228,29 +291,34 @@ def settle_worker(child: Any, entry: dict[str, Any]) -> None:
 
 
 def _record_settled(child: Any, entry: dict[str, Any]) -> None:
+    from agent.agent_runtime import pending_runtime_work
     worker_id = child._delegate_worker_id
     summary = str(entry.get("summary") or entry.get("error") or "")
-    with _DB_LOCK, _transaction() as conn:
+    with _parked_lock, _DB_LOCK, _transaction() as conn:
+        settled = "draining" if worker_id in _parked else "idle"
         row = conn.execute("SELECT spec_json, mail_json, turn FROM delegation_workers WHERE worker_id=?", (worker_id,)).fetchone()
         if row is None:
             return
         spec, mail, turn = json.loads(row[0]), json.loads(row[1]), row[2]
-        spec.update(error=str(entry.get("error") or "")[:300],
+        spec.update(error=str(entry.get("error") or "")[:300], pending=list(pending_runtime_work(child)),
+                    mail_route=getattr(child, "_delegate_mail_route", None),
                     cwd=getattr(child, "_delegate_last_cwd", None) or spec.get("cwd"),
                     worktree=(entry.get("worktree") or {}).get("path") or None)
         conn.execute(
-            "UPDATE delegation_workers SET state=CASE state WHEN 'closed' THEN 'closed' ELSE 'idle' END, outcome=?, summary=?, "
-            "spec_json=?, mail_json=?, transcript=COALESCE(?, transcript), owner_pid=NULL, owner_started_at=NULL, updated_at=? "
+            "UPDATE delegation_workers SET state=CASE state WHEN 'closed' THEN 'closed' ELSE ? END, outcome=?, summary=?, "
+            "spec_json=?, mail_json=?, transcript=COALESCE(?, transcript), updated_at=? "
             "WHERE worker_id=? AND turn=?",  # a turn long since reported lost never overwrites the one after it
-            (_outcome(entry), summary[:_SUMMARY_CHARS], json.dumps(spec),
+            (settled, _outcome(entry), summary[:_SUMMARY_CHARS], json.dumps(spec),
              json.dumps(_settled_mail(mail, turn, entry.get("missed_steer"))),
              getattr(child, "_live_transcript_path", None), time.time(), worker_id, child._delegate_worker_turn))
 
 
 def reconcile_workers(alive: Any) -> int:
-    """A ``running`` worker whose owner process is gone: its turn is lost, its conversation is not. Called from the
-    ledger's recovery, under no lock."""
-    rows = _read(f"SELECT {_COLUMNS} FROM delegation_workers WHERE state='running'", ())
+    """A ``running`` worker whose owner process is gone: its turn is lost, its conversation is not. A ``draining`` one's
+    final stands, but its work died with that process, and nobody else can tell its controller. Called from the ledger's
+    recovery, under no lock."""
+    from tools.delegate_mail import post_on
+    rows = _read(f"SELECT {_COLUMNS} FROM delegation_workers WHERE state IN ('running', 'draining')", ())
     lost = 0
     for worker in map(_worker, rows):
         if alive(worker.owner_pid, worker.owner_started_at):
@@ -258,29 +326,48 @@ def reconcile_workers(alive: Any) -> int:
         for item in worker.mail:
             if item["fate"] == "queued":
                 item["fate"] = "missed"
-        lost += _write(
-            "UPDATE delegation_workers SET state='idle', outcome='lost', mail_json=?, owner_pid=NULL, owner_started_at=NULL, "
-            "updated_at=? WHERE worker_id=? AND state='running' AND turn=?",
-            (json.dumps(worker.mail), time.time(), worker.worker_id, worker.turn))
+        pending = worker.spec.get("pending") or []
+        outcome = "lost" if worker.state == "running" else "pending_work" if pending else worker.outcome
+        changed = _write(
+            "UPDATE delegation_workers SET state='idle', outcome=?, mail_json=?, owner_pid=NULL, owner_started_at=NULL, "
+            "updated_at=? WHERE worker_id=? AND state=? AND turn=?",
+            (outcome, json.dumps(worker.mail), time.time(), worker.worker_id, worker.state, worker.turn))
+        lost += changed
+        if changed and worker.state == "draining" and pending:
+            post_on(worker.spec.get("mail_route"), worker.worker_id,
+                    f"Its background work stopped when its process ended: {', '.join(pending)}.", "lost")
     return lost
 
 
-def _claim(worker: Worker, mail: list[dict[str, Any]]) -> bool:
-    """Exactly one caller, in any process, starts the next turn: the row is the writer lock of the native session."""
+def _claim(worker: Worker, mail: list[dict[str, Any]]) -> tuple[bool, Optional[_Parked]]:
+    """Exactly one caller, in any process, starts the next turn: the row is the writer lock of the native session. The
+    winner of a draining worker also takes its live child, so nothing can rebuild a second writer beside it."""
     pid, started = _process_stamp()
-    return _write(
-        "UPDATE delegation_workers SET state='running', turn=turn+1, mail_json=?, owner_pid=?, owner_started_at=?, updated_at=? "
-        "WHERE worker_id=? AND state='idle' AND turn=?",
-        (json.dumps(mail), pid, started, time.time(), worker.worker_id, worker.turn)) == 1
+    with _parked_lock:
+        entry = _parked.get(worker.worker_id)
+        if entry is not None and entry.closing:
+            return False, None
+        won = _write(
+            "UPDATE delegation_workers SET state='running', turn=turn+1, mail_json=?, owner_pid=?, owner_started_at=?, updated_at=? "
+            "WHERE worker_id=? AND state=? AND turn=?",
+            (json.dumps(mail), pid, started, time.time(), worker.worker_id, worker.state, worker.turn)) == 1
+        if won and entry is not None:
+            del _parked[worker.worker_id]
+    return won, entry if won else None
 
 
-def _release(worker: Worker, mail: list[dict[str, Any]]) -> None:
+def _release(worker: Worker, mail: list[dict[str, Any]], entry: Optional[_Parked]) -> None:
     """Refused before anything ran: the worker is exactly as it was, and the message is reported missed."""
     for item in mail:
         if item["fate"] == "queued" and item["turn"] > worker.turn:
             item["fate"] = "missed"
-    _write("UPDATE delegation_workers SET state='idle', turn=?, mail_json=?, owner_pid=NULL, owner_started_at=NULL, updated_at=? "
-           "WHERE worker_id=?", (worker.turn, json.dumps(mail), time.time(), worker.worker_id))
+    with _parked_lock:
+        if entry is not None:
+            _parked[worker.worker_id] = entry
+        _write("UPDATE delegation_workers SET state=?, turn=?, mail_json=?, updated_at=? WHERE worker_id=?",
+               (worker.state, worker.turn, json.dumps(mail), time.time(), worker.worker_id))
+    if entry is not None:
+        _close_if_done(worker.worker_id, entry)
 
 
 def _mail_item(turn: int, text: str, fate: str) -> dict[str, Any]:
@@ -334,7 +421,8 @@ def _resume_message(worker: Worker, text: str) -> str:
     note = _RESUME_NOTES.get(worker.outcome or "")
     if note is None:
         return text
-    return note.format(error=worker.spec.get("error") or "unknown") + "\n\n" + text
+    return note.format(error=worker.spec.get("error") or "unknown",
+                       pending=", ".join(worker.spec.get("pending") or []) or "unknown") + "\n\n" + text
 
 
 def _resolve_route(spec: dict[str, Any], parent_agent: Any) -> tuple[Any, Optional[str]]:
@@ -357,6 +445,28 @@ def _compression_tip(session_id: str) -> Optional[str]:
         tip = _walk_compression_chain(session_id, lambda current: conn.execute(_NEXT_SEGMENT_SQL, (current,)).fetchone())[-1]
         row = conn.execute("SELECT end_reason FROM sessions WHERE id = ?", (tip,)).fetchone()
         return None if row is None or row["end_reason"] == "compression" else tip
+
+
+def _continue_live(worker: Worker, entry: _Parked, text: str, parent_agent: Any, background: bool) -> str:
+    """The next turn on the child that is still here, and its session if that is still open: the turn takes it back from
+    its release. The batch it last ran on keeps its origin and its live transcript."""
+    from hermes_state_registry import acquire, release_or_close
+    from tools.delegate_tool_child_run import _attach_child
+    from tools.delegate_tool_dispatch import _run_batch
+    child, batch = entry.child, entry.child._delegate_batch
+    db = acquire(parent_agent._session_db.db_path)
+    try:
+        child._delegate_history = db.get_messages_as_conversation(str(child.session_id), repair_alternation=True)
+    finally:
+        release_or_close(db)
+    child._delegate_worker_turn = worker.turn + 1
+    task = {"goal": _resume_message(worker, text)}
+    index = next(i for i, _task, built in batch.children if built is child)
+    _attach_child(parent_agent, child)
+    return _run_batch(replace(
+        batch, task_list=[task], children=[(0, task, child)], parent_agent=parent_agent, live_deleg_id=None,
+        live_writers=batch.live_writers[index:index + 1], live_paths=batch.live_paths[index:index + 1],
+        group=None, unit_id=None, refused=[], overall_start=time.monotonic()), background)
 
 
 def _start_turn(worker: Worker, text: str, parent_agent: Any, background: bool) -> tuple[Optional[str], Optional[str]]:
@@ -427,15 +537,20 @@ def _redirected(worker_id: str, text: str) -> Optional[str]:
     return "queued" if _steer_pending(agent) else "delivered"
 
 
+def _missed(worker: Worker, text: str, note: str) -> dict[str, Any]:
+    _write("UPDATE delegation_workers SET mail_json=? WHERE worker_id=?",
+           (json.dumps(_append_mail(worker, _mail_item(worker.turn, text, "missed"))), worker.worker_id))
+    return {"subagent_id": worker.worker_id, "fate": "missed", "turn": worker.turn, "note": note}
+
+
 def _steer_running(worker: Worker, text: str, redirect: bool) -> dict[str, Any]:
     from tools.delegate_tool_registry import _steer_fate
     fate = (_redirected(worker.worker_id, text) if redirect else None) or _steer_fate(worker.worker_id, text)
-    item = _mail_item(worker.turn, text, fate or "missed")
-    _write("UPDATE delegation_workers SET mail_json=? WHERE worker_id=?",
-           (json.dumps(_append_mail(worker, item)), worker.worker_id))
     if fate is None:
-        return {"subagent_id": worker.worker_id, "fate": "missed", "turn": worker.turn,
-                "note": "This turn cannot take a message right now (starting or finishing); resend after its result arrives."}
+        return _missed(worker, text, "This turn cannot take a message right now (starting or finishing); resend after its "
+                       "result arrives.")
+    _write("UPDATE delegation_workers SET mail_json=? WHERE worker_id=?",
+           (json.dumps(_append_mail(worker, _mail_item(worker.turn, text, fate))), worker.worker_id))
     note = ("Its running turn took the message." if fate == "delivered" else
             "Held for its next tool boundary; if the turn ends first, the result reports it as missed_steer.")
     return {"subagent_id": worker.worker_id, "fate": fate, "turn": worker.turn, "note": note}
@@ -459,22 +574,48 @@ def _message(worker_id: str, text: Optional[str], parent_agent: Any, background:
                           "`delegation.pause` RPC before retrying.")
     item = {**_mail_item(worker.turn + 1, text, "queued"), "resume": True}
     mail = _append_mail(worker, item)
-    if not _claim(worker, mail):
+    won, entry = _claim(worker, mail)
+    if not won:
+        if get_worker(worker_id).state == "draining":  # its child is closing: a moment later it is idle
+            return json.dumps(_missed(worker, text, "It is closing right now; resend in a moment."), ensure_ascii=False)
         # Another reply won: this one is an ordinary message to a running worker.
         return _message(worker_id, text, parent_agent, background, redirect)
     refusal = None
     try:
-        result, refusal = _start_turn(worker, text, parent_agent, background)
+        if entry is not None:
+            result = _continue_live(worker, entry, text, parent_agent, background)
+        else:
+            result, refusal = _start_turn(worker, text, parent_agent, background)
     except Exception as exc:
         logger.warning("delegate_task message to %s failed before dispatch", worker_id, exc_info=True)
         result, refusal = None, f"Could not resume worker '{worker_id}': {exc}"
     if result is None:
-        _release(worker, mail)
+        _release(worker, mail, entry)
         return tool_error(f"{refusal} The message was NOT delivered; the worker is unchanged.")
     payload = json.loads(result)
     return json.dumps({**payload, "subagent_id": worker_id, "turn": worker.turn + 1, "fate": "queued", "started_turn": True,
                        "note": "This starts its next turn, on its own conversation; the result re-enters like any other."},
                       ensure_ascii=False)
+
+
+def _stop_parked(worker_id: str) -> bool:
+    """End what a draining worker still runs. Its work reports itself stopped, and the child then closes as usual."""
+    from agent.agent_runtime import stop_released
+    with _parked_lock:
+        entry = _parked.get(worker_id)
+    if entry is None:
+        return False
+    stop_released(entry.child)
+    return True
+
+
+def _stop(worker_id: str, parent_agent: Any) -> str:
+    worker = _ownable(worker_id, parent_agent) if _tracked(parent_agent) else None
+    if worker is None or worker.state != "draining":
+        from tools.delegate_tool_registry import _handle_control_action
+        return _handle_control_action("stop", worker_id, None, parent_agent)
+    _stop_parked(worker_id)
+    return json.dumps({"subagent_id": worker_id, "state": get_worker(worker_id).state, "status": "stopped"})
 
 
 def _close(worker_id: str, parent_agent: Any) -> str:
@@ -485,6 +626,7 @@ def _close(worker_id: str, parent_agent: Any) -> str:
     if worker.state == "running":
         from tools.delegate_tool_registry import interrupt_subagent
         interrupt_subagent(worker_id)
+    _stop_parked(worker_id)
     return json.dumps({"subagent_id": worker_id, "state": "closed"})
 
 
@@ -496,4 +638,6 @@ def worker_action(action: str, subagent_id: Optional[str], message: Optional[str
         return tool_error(f"action='{action}' requires subagent_id (from the spawn response or action='list').")
     if action == "close":
         return _close(sid, parent_agent)
+    if action == "stop":
+        return _stop(sid, parent_agent)
     return _message(sid, message, parent_agent, background, redirect)

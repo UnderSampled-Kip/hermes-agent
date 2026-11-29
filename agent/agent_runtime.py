@@ -494,15 +494,27 @@ def released_runtime_count() -> int:
         return len(_released)
 
 
-def close_released_runtimes() -> None:
-    """Shutdown: end what every released session still runs (each reports it stopped), and finish those releases."""
-    with _lifecycle_lock:
-        held_now = list(_released.values())
+def _stop_released(held_now: list[_Released]) -> None:
     for held in held_now:
         held.runtime.close_session(held.agent)
         held.closed.set()
     for held in held_now:
         held.watcher.join(5.0)
+
+
+def close_released_runtimes() -> None:
+    """Shutdown: end what every released session still runs (each reports it stopped), and finish those releases."""
+    with _lifecycle_lock:
+        held_now = list(_released.values())
+    _stop_released(held_now)
+
+
+def stop_released(agent: Any) -> None:
+    """End what this agent's released session still runs (it reports it stopped), and finish that release."""
+    with _lifecycle_lock:
+        held = _released.get(id(agent))
+    if held is not None:
+        _stop_released([held])
 
 
 def close_runtime_sessions(agent: Any) -> None:

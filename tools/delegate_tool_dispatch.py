@@ -69,6 +69,7 @@ class _Batch:
     def run_child(self, i: int, task: dict[str, Any], child: Any) -> dict[str, Any]:
         from tools.delegate_tool import _run_single_child
         from tools.delegate_worker import settle_worker
+        child._delegate_batch = self  # a worker that parks takes its next turn on this same batch's terms
         try:
             entry = _run_single_child(task_index=i, goal=task["goal"], child=child, parent_agent=self.parent_agent, **self.owner_kwargs())
         except BaseException as exc:

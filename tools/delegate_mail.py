@@ -21,6 +21,24 @@ def open_mailbox(child: Any, routing: dict[str, Any]) -> None:
     child.show_commentary = True  # the user's display choice: a controller reads what was paid for
     child.interim_assistant_callback = lambda text, already_streamed=False: post(child, text)
     child._native_background_publish = lambda payload: post(child, payload.get("text"), about=_about(payload))
+    child._native_background_lease_factory = lambda: WorkerLease(child)
+
+
+class WorkerLease:
+    """A worker's native background work outlives the turn that launched it. Its asks keep the answer that turn had, the
+    worker's own approval policy, for as long as the worker is open; a session lease would need a surface a worker has
+    none of. Refused once the worker closed, never borrowed from whoever is current."""
+    timeout_s = None
+
+    def __init__(self, child: Any):
+        self.child, self.route = child, f"worker:{getattr(child, '_subagent_id', None)}"
+        self.revoked = False
+
+    def valid(self) -> bool:
+        return not self.revoked and not getattr(self.child, "_delegate_closed", False)
+
+    def revoke(self) -> None:
+        self.revoked = True
 
 
 def _about(payload: dict[str, Any]) -> str:
@@ -30,13 +48,15 @@ def _about(payload: dict[str, Any]) -> str:
 
 def post(child: Any, text: Optional[str], *, about: str = "") -> bool:
     """Queue ``text`` for this worker's controller; False when it has none."""
+    return post_on(getattr(child, "_delegate_mail_route", None), getattr(child, "_subagent_id", None), text, about)
+
+
+def post_on(route: Optional[dict[str, Any]], worker: Optional[str], text: Optional[str], about: str = "") -> bool:
     from tools.delegation_redaction import redact_child_text
     from tools.process_registry import process_registry
-    route = getattr(child, "_delegate_mail_route", None)
     text = redact_child_text(str(text or ""), force=False)
     if route is None or not text.strip():
         return False
-    worker = getattr(child, "_subagent_id", None)
     header = " — ".join(filter(None, (f"WORKER {worker}", about)))
     process_registry.completion_queue.put({
         "type": "worker_message", "event_id": uuid.uuid4().hex, "worker": worker, "text": f"[{header}]\n{text}", **route})

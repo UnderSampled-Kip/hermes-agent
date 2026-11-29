@@ -9,11 +9,40 @@ from unittest.mock import patch
 
 import pytest
 
+import agent.agent_runtime as agent_runtime
 import tools.async_delegation as ledger
 import tools.delegate_tool_registry as registry
+import tools.delegate_worker as workers
 from tools.delegate_tool import delegate_task
 from tools.process_registry import process_registry
 from tools.process_registry_notifications import format_process_notification
+
+
+class ScriptedRuntime(agent_runtime.AgentRuntime):
+    """A native runtime's lifecycle reduced to what delegation may rely on: ``send``, ``pending_work``, ``release``."""
+    name = api_mode = "scripted"
+    session_attr = "_scripted_session"
+    post_final_work = "runtime"
+
+    def eligible(self, provider, requested_provider=""):
+        return True
+
+    def pending_work(self, agent):
+        return tuple(agent.pending)
+
+    def idle_seconds(self, agent):
+        return agent.silent_for
+
+    def release(self, agent, on_closed):
+        agent.on_closed = on_closed
+
+    def close_session(self, agent):
+        agent.stopped.extend(agent.pending)
+        agent.pending.clear()
+        agent._scripted_session = None
+        if agent.on_closed is not None:
+            agent.on_closed, on_closed = None, agent.on_closed
+            on_closed()
 
 
 class ScriptedAgent:
@@ -35,6 +64,7 @@ class ScriptedAgent:
         self._parent_session_id, self._interrupt_requested, self._pending_steer = kw.get("parent_session_id"), False, None
         self.api_calls, self.closed, self.steers, self.last_activity = 0, False, [], time.time()
         self.interim_assistant_callback, self._native_background_publish = None, None
+        self._scripted_session, self.pending, self.stopped, self.on_closed, self.silent_for = object(), [], [], None, 0.0
         self.db.create_session(self.session_id, "subagent", model=self.model, parent_session_id=self._parent_session_id)
         world.built.append(self)
 
@@ -64,7 +94,22 @@ class ScriptedAgent:
     def close(self):
         self.closed = True
 
+    def work_ends(self):
+        """What a session does when its last background task ends: it closes itself and tells its release."""
+        self.pending.clear()
+        self._scripted_session = None
+        self.on_closed()
+
     def run_conversation(self, user_message, task_id=None, stream_callback=None, conversation_history=None):
+        world = self.world
+        self._scripted_session = self._scripted_session or object()
+        assert agent_runtime.begin_runtime_turn(self, agent_runtime.get_runtime("scripted")), "a second writer"
+        try:
+            return self._scripted_turn(user_message, task_id, conversation_history)
+        finally:
+            agent_runtime.end_runtime_turn(self)
+
+    def _scripted_turn(self, user_message, task_id, conversation_history):
         world = self.world
         world.turns.append(types.SimpleNamespace(child=self, message=user_message, history=conversation_history,
                                                  task_id=task_id, cwd=getattr(self, "session_cwd", None)))
@@ -134,6 +179,15 @@ class World:
         """The next turn-ending wake's single entry."""
         return next(e for e in self.events() if "results" in e)["results"][0]
 
+    def said(self):
+        """The next worker messages: an earlier test's late event can sit ahead of them in this shared queue."""
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            mail = [e for e in self.events() if e.get("type") == "worker_message"]
+            if mail:
+                return mail
+        return []
+
     def worker(self, sid):
         return next(w for w in self.act("list")["workers"] if w["subagent_id"] == sid)
 
@@ -143,6 +197,10 @@ class World:
         with registry._active_subagents_lock:
             registry._active_subagents.clear()
             registry._recent_subagents.clear()
+        workers._parked.clear()
+        workers._stopping = False
+        with agent_runtime._lifecycle_lock:
+            agent_runtime._released.clear()
         self.parent = Parent(self.db, self.parent.session_id)
 
 
@@ -158,6 +216,7 @@ def shared_db(tmp_path_factory):
 
 @pytest.fixture
 def one(shared_db, monkeypatch):
+    monkeypatch.setitem(agent_runtime._REGISTRY, "scripted", ScriptedRuntime())
     home = shared_db.db_path.parent
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(ledger, "_db_path", lambda: shared_db.db_path)
@@ -490,6 +549,124 @@ def test_a_child_joined_in_the_tool_call_has_no_mailbox(one):
     with patch("tools.delegate_tool_dispatch._resolve_async_wake_sid", return_value=None):
         one.spawn(lambda child, _m: child.interim_assistant_callback and child.interim_assistant_callback("hi") or "done")
     assert _mail(one.events(block=False)) == []
+
+
+# -- a final releases: the worker parks until its work ends ---------------------------------------------------------------
+
+def _with_work(task="task-1"):
+    return lambda child, _message: child.pending.append(task) or "done, work still running"
+
+
+def _state(one, sid, wanted):
+    deadline = time.time() + 5
+    while workers.get_worker(sid).state != wanted and time.time() < deadline:
+        time.sleep(0.01)
+    return workers.get_worker(sid).state
+
+
+def test_a_final_parks_a_worker_with_work_running_and_it_closes_when_the_work_ends(one):
+    sid = one.spawn(_with_work())["subagent_ids"][0]
+    assert one.result()["summary"] == "done, work still running"
+    child = one.built[0]
+    view = one.worker(sid)
+    assert view["state"] == "draining" and view["pending"] == ["task-1"] and not child.closed
+    child.work_ends()
+    assert _state(one, sid, "idle") == "idle"
+    assert child.closed and child.stopped == []
+
+
+def test_a_final_with_nothing_running_closes_at_once(one):
+    sid = one.spawn("done")["subagent_ids"][0]
+    one.result()
+    assert one.worker(sid)["state"] == "idle" and one.built[0].closed
+
+
+def test_a_message_to_a_draining_worker_reaches_the_live_child_never_a_second_writer(one):
+    sid = one.spawn(_with_work())["subagent_ids"][0]
+    one.result()
+    reply = one.message(sid, "and then?", "carried on")
+    assert reply["started_turn"] is True and reply["turn"] == 2
+    assert one.result()["summary"] == "carried on"
+    assert len(one.built) == 1 and one.turns[-1].child is one.built[0]
+    assert not one.built[0].closed and _state(one, sid, "draining") == "draining"
+    one.built[0].work_ends()
+
+
+def test_a_worker_that_went_back_to_work_parks_again_and_still_closes(one):
+    sid = one.spawn(_with_work())["subagent_ids"][0]
+    one.result()
+    one.message(sid, "more", _with_work("task-2"))
+    one.result()
+    child = one.built[0]
+    assert child.pending == ["task-1", "task-2"] and _state(one, sid, "draining") == "draining"
+    child.work_ends()
+    assert _state(one, sid, "idle") == "idle" and child.closed
+
+
+def test_stop_reaches_a_draining_worker_and_it_stays_resumable(one):
+    sid = one.spawn(_with_work())["subagent_ids"][0]
+    one.result()
+    assert one.act("stop", sid)["state"] == "idle"
+    assert one.built[0].stopped == ["task-1"] and one.built[0].closed
+    one.message(sid, "again", "resumed")
+    assert one.result()["summary"] == "resumed"
+
+
+def test_close_ends_a_draining_worker_for_good(one):
+    sid = one.spawn(_with_work())["subagent_ids"][0]
+    one.result()
+    one.act("close", sid)
+    assert one.built[0].stopped == ["task-1"] and workers.get_worker(sid).state == "closed"
+    assert "closed" in one.act("message", sid, "again")["error"]
+
+
+def test_a_silent_worker_is_reported_to_an_idle_controller_and_nothing_is_stopped(one, monkeypatch):
+    monkeypatch.setattr(agent_runtime, "INACTIVITY_REPORT_S", 0.05)
+    sid = one.spawn(lambda child, _m: setattr(child, "silent_for", 60.0) or child.pending.append("t") or "done")["subagent_ids"][0]
+    said = [e for e in one.events() if e.get("type") == "worker_message"]
+    deadline = time.time() + 5
+    while not said and time.time() < deadline:
+        said = _mail(one.events())
+    assert sid in said[0]["text"] and "silent" in said[0]["text"]
+    assert workers.get_worker(sid).state == "draining" and one.built[0].stopped == []
+    one.built[0].work_ends()
+
+
+def test_a_draining_worker_whose_process_died_tells_its_controller_and_its_next_turn(one):
+    sid = one.spawn(_with_work())["subagent_ids"][0]
+    one.result()
+    one.restart()
+    workers.reconcile_workers(lambda _pid, _started: False)
+    told = _mail(one.events())
+    assert "task-1" in told[0]["text"] and sid in told[0]["text"]
+    assert one.worker(sid)["state"] == "idle" and one.worker(sid)["outcome"] == "pending_work"
+    one.message(sid, "where were we", "back")
+    one.result()
+    assert "task-1" in one.turns[-1].message and one.turns[-1].message.endswith("where were we")
+
+
+def test_a_graceful_stop_reports_draining_work_as_a_crash_does(one):
+    """Nobody can be told while a gateway stops, so the row stays for the next boot, which can."""
+    sid = one.spawn(_with_work())["subagent_ids"][0]
+    one.result()
+    workers.process_stopping()
+    agent_runtime.close_released_runtimes()
+    assert one.built[0].closed and workers.get_worker(sid).state == "draining"
+    one.restart()
+    workers.reconcile_workers(lambda _pid, _started: False)
+    assert "task-1" in one.said()[0]["text"]
+    assert one.worker(sid)["outcome"] == "pending_work"
+
+
+def test_a_parked_workers_background_work_keeps_a_lease_until_the_worker_closes(one):
+    sid = one.spawn(_with_work())["subagent_ids"][0]
+    one.result()
+    child = one.built[0]
+    lease = child._native_background_lease_factory()
+    assert lease.valid() and sid in lease.route
+    child.work_ends()
+    assert _state(one, sid, "idle") == "idle"
+    assert not lease.valid()
 
 
 def test_the_durable_table_exists_on_a_fresh_database(tmp_path):
