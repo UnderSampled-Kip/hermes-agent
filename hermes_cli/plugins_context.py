@@ -842,9 +842,27 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
     def register_middleware(self, kind: str, callback: Callable) -> PluginRegistration:
         """Register behavior-changing middleware (request kinds rewrite the payload, execution kinds
         wrap the callback). Unknown kinds warn but are stored."""
+        from hermes_cli.middleware import TURN_OUTPUT_ROUTE_MIDDLEWARE
+        if kind == TURN_OUTPUT_ROUTE_MIDDLEWARE:
+            callback = self._turn_output_route_gate(callback)
         return self._track_callback(
             "middleware", kind, callback, self._manager._middleware, _facade().VALID_MIDDLEWARE
         )
+
+    def _turn_output_route_gate(self, callback: Callable) -> Callable:
+        """Re-check ``gateway.turn_output_route`` on every resolution, so revoking the grant takes
+        effect without a reload; an ungranted plugin's resolver is simply never consulted."""
+        from functools import wraps
+        from hermes_cli.plugin_capabilities import TURN_OUTPUT_ROUTE_CAPABILITY, plugin_capability_granted
+        plugin_id = self.plugin_id
+
+        @wraps(callback)
+        def gated(**kwargs: Any) -> Any:
+            if not plugin_capability_granted(plugin_id, TURN_OUTPUT_ROUTE_CAPABILITY):
+                return None
+            return callback(**kwargs)
+
+        return gated
 
     def register_session_env(self, names, resolver: Callable[[str], Any]) -> PluginRegistration:
         """Each session's tool subprocesses get ``resolver(session_id)``'s ``names``, resolved at spawn."""

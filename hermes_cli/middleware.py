@@ -20,9 +20,13 @@ TOOL_REQUEST_MIDDLEWARE = "tool_request"
 TOOL_EXECUTION_MIDDLEWARE = "tool_execution"
 LLM_REQUEST_MIDDLEWARE = "llm_request"
 LLM_EXECUTION_MIDDLEWARE = "llm_execution"
+# Once per gateway turn: a plugin holding ``gateway.turn_output_route`` may return a
+# ``gateway.turn_output_route.TurnOutputRoute`` that takes this turn's completed commentary messages.
+TURN_OUTPUT_ROUTE_MIDDLEWARE = "turn_output_route"
 
 VALID_MIDDLEWARE: set[str] = {
     TOOL_REQUEST_MIDDLEWARE, TOOL_EXECUTION_MIDDLEWARE, LLM_REQUEST_MIDDLEWARE, LLM_EXECUTION_MIDDLEWARE,
+    TURN_OUTPUT_ROUTE_MIDDLEWARE,
 }
 
 

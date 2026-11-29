@@ -331,7 +331,21 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # delivery, or a final that arrives as commentary (codex app-server) suppresses the reply.
         want_interim_messages = (bool(ctx.interim_assistant_messages_enabled) and not ctx.scheduled_heartbeat
                                  and not held and not _finite_viewer_turn())
-        if want_stream_deltas or want_interim_messages:
+        # A plugin-bound conversation (``gateway.turn_output_route``) diverts its completed commentary away from
+        # the origin chat. Resolved once, from the turn's explicit identity, before any platform preview can open:
+        # the incremental preview would show commentary token by token before it is known to be commentary, so
+        # the platform stream consumer is not built at all and the final reply takes the ordinary delivery path.
+        routed = None
+        if not held and not ctx.scheduled_heartbeat and not _finite_viewer_turn():
+            from gateway.turn_output_route import resolve_turn_output_route
+            routed = resolve_turn_output_route(
+                session_key=getattr(ctx, "session_key", None), session_id=getattr(ctx, "session_id", None),
+                platform=str(platform_key),
+                chat_id=getattr(ctx.source, "chat_id", None), thread_id=getattr(ctx.source, "thread_id", None),
+                display_kind=getattr(ctx, "persist_user_display_kind", None))
+        if routed is not None:
+            want_stream_deltas, want_interim_messages = False, True
+        if (want_stream_deltas or want_interim_messages) and routed is None:
             try:
                 from gateway.stream_consumer import GatewayStreamConsumer
                 adapter = self._runner._delivery_adapter_for(ctx.source)
@@ -397,6 +411,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             if not ctx._run_still_current():
                 return
             if _interim_silence_suppressed(ctx, text, already_streamed, stream_consumer):
+                return
+            if routed is not None:
+                # Completed commentary is one routed message whether or not live observers saw it stream.
+                routed.deliver(text)
                 return
             unseen = False
             if local_viewer_route and not already_streamed and str(text or "").strip():

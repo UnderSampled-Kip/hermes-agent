@@ -53,6 +53,7 @@ Supported middleware kinds:
 | `tool_request` | `tool_name`, `args`, `original_args` | `{"args": {...}}` | Replace effective tool args before hooks, guardrails, approvals, and execution. |
 | `llm_execution` | `request`, `original_request`, `next_call` | Any provider response | Wrap or replace the actual provider call. |
 | `tool_execution` | `tool_name`, `args`, `original_args`, `next_call` | Any tool result | Wrap or replace the actual tool call. |
+| `turn_output_route` | `session_key`, `session_id`, `platform`, `chat_id`, `thread_id`, `display_kind` | `gateway.turn_output_route.TurnOutputRoute` or `None` | Gateway only, once per turn: divert the turn's completed commentary messages to a destination the plugin owns. Needs the `gateway.turn_output_route` capability; in-process plugins only. |
 
 Request middleware can return optional trace fields:
 
@@ -255,6 +256,35 @@ NeMo Relay execution middleware is installed through Relay's discovered user
 and system configuration, or through an explicit `plugins.toml` selected with
 `HERMES_NEMO_RELAY_PLUGINS_TOML`; see
 [Relay shared metrics](relay-shared-metrics.md).
+
+### Turn Output Route Middleware
+
+A gateway turn's *commentary* is the assistant text that accompanies tool calls; its *final reply* is the
+text that ends the turn. By default both go to the conversation's own chat. A plugin that holds the
+`gateway.turn_output_route` capability can bind a conversation to another destination for commentary only:
+
+```python
+from gateway.turn_output_route import TurnOutputRoute
+
+def register(ctx):
+    ctx.register_middleware("turn_output_route", resolve)
+
+def resolve(*, session_key, **facts):
+    destination = my_binding_for(session_key)          # an explicit association the plugin owns
+    if destination is None:
+        return None                                    # the turn is untouched
+    return TurnOutputRoute(route_id=f"mine:{destination}", commentary=lambda seg: post(destination, seg))
+```
+
+The gateway asks once at the start of the turn, from the turn's session identity (never from reply text).
+For a routed turn it does not build the platform's incremental preview, so commentary cannot appear in the
+origin chat before it is known to be commentary; `commentary(segment)` then runs on the agent thread once per
+completed commentary message (`segment.key` is stable per turn and segment, for idempotent sinks) and returns
+a truthy value when the destination committed it. A sink that raises or returns falsy has its segment logged
+and dropped; it is never sent to the origin chat instead. The final reply, the silence-marker rule for
+internal-only turns and turn terminal events are unchanged. The grant is re-checked on every turn, so
+revoking it takes effect without a reload. Scheduled heartbeats and finite (`-z`, `chat -q`) viewer turns are
+never routed.
 
 ## Safety Notes
 
