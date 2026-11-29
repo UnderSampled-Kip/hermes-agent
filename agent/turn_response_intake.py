@@ -69,6 +69,7 @@ def _fire_post_api_request_hook(
     effective_task_id: Any, turn_id: Any,
 ) -> None:
     from agent.conversation_loop import _moa_reference_metrics_for_hook
+    from agent.credential_identity import agent_credential as _agent_credential
 
     if getattr(agent, "_loop_aux_task", None):  # a plugin session fork (begin_loop_aux_attempt)
         from agent.auxiliary_hooks import end_loop_aux_attempt
@@ -89,6 +90,8 @@ def _fire_post_api_request_hook(
                 provider=agent.provider,
                 base_url=agent.base_url,
                 api_mode=agent.api_mode,
+                # Non-secret pool identity of the credential this call went out on (None: not attributable).
+                credential=_agent_credential(agent),
                 api_call_count=api_call_count,
                 api_duration=api_duration,
                 started_at=api_start_time,
