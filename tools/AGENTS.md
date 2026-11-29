@@ -145,16 +145,20 @@ it is never the first signal a live parent receives.
 
 ## Delegation (`tools/delegate_tool.py`)
 
-Spawns a subagent with isolated context + terminal session. A top-level model call returns a delegation id and
-re-enters the result via the async-delegation completion queue where the session can receive it and does not join
-inline (`delegation.gateway_mode`); elsewhere, or while the background pool is full, the parent waits for the
-summary (a model-sent `background` arg is ignored; direct Python callers default to synchronous). Shapes: single
-(`goal` + optional `context`, `toolsets`) or batch (`tasks: [...]`, concurrency capped by
-`delegation.max_concurrent_children`, default 10). A background batch returns as ONE
-completion by default; with `delegation.independent_completions` it is split into completion **units**
+Spawns a subagent with isolated context + terminal session; the parent waits for the summary unless
+`background=true`, which returns a delegation id and re-enters the result via the async-delegation
+completion queue. The model-facing path is always background, at every depth. Shapes: single (`goal` +
+optional `context`, `toolsets`) or batch (`tasks: [...]`, concurrency capped by
+`delegation.max_concurrent_children`, default 10). A background batch is split into completion **units**
 (`delegate_tool_dispatch._units_of`): tasks sharing a `group` join and report together; each ungrouped
-task reports alone as it finishes. That variant's schema marks `group` required per task (`_build_dynamic_schema_overrides`)
-so the model states the delivery choice in every call; the handler never enforces it. Units of one call share ONE pool slot (`slot_key` in
+task reports alone as it finishes (`delegation.independent_completions: false` makes it ONE completion). That variant's
+schema marks `group` required per task (`_build_dynamic_schema_overrides`) so the model states the delivery choice in
+every call; the handler never enforces it.
+Every child is a **worker** (`tools/delegate_worker.py`, row in `delegation_workers`): `running`, `draining`
+(final out, child live while its work runs), `idle`, `closed`. Delegation code uses only `send`,
+`pending_work` and `release`, never a runtime's name. Upward mail is `tools/delegate_mail.py`: `worker_message`
+events on the completion queue, delivered on each surface's tick, and `flush_worker_events` for a controller that
+is itself a worker. Units of one call share ONE pool slot (`slot_key` in
 `async_delegation._dispatch`) — never count units against capacity; the executor is sized by live UNITS
 and the stall clock arms when the runner starts, so a queued unit is never judged stalled. Roles: `leaf` (default;
 no `delegate_task`, `clarify`, `memory`, `send_message`, `cronjob`; keeps `execute_code`) and

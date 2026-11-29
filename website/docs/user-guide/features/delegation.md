@@ -8,7 +8,7 @@ description: "Spawn isolated child agents for parallel workstreams with delegate
 
 The `delegate_task` tool spawns child AIAgent instances with isolated context, inherited tool access, and their own terminal sessions. Each child gets a fresh conversation and works independently — only its final summary enters the parent's context.
 
-Top-level model calls run in the background wherever the session can receive a later message. Hermes returns a handle immediately so the conversation can continue, then posts the result back as a new message. One-shot runs, cron jobs, Kanban workers, stateless API requests and [inline gateway chats](#messaging-chats-without-interim-messages) wait for their children inside the call, as does a call made while the background pool is full. An orchestrator subagent waits for its own workers so it can synthesize their results before returning.
+Top-level model calls run in the background wherever the session can receive a later message. Hermes returns a handle immediately so the conversation can continue, then posts the result back as a new message. One-shot runs, cron jobs, Kanban workers, stateless API requests and [inline gateway chats](#messaging-chats-without-interim-messages) wait for their children inside the call, as does a call made while the background pool is full. An orchestrator subagent works the same way: its workers run in the background and their results wake it.
 
 ## Completion delivery
 
@@ -191,11 +191,11 @@ delegate_task(
 
 ## Batch Mode Details
 
-When a top-level agent provides a `tasks` array in a session that can receive a later message, Hermes returns one background handle and runs the subagents in parallel. By default the call returns **one** consolidated message once every task has finished. Results are delivered only between the parent's turns: the parent should finish anything that does not depend on the children, then end its turn rather than polling transcripts, artifacts, or CI while it waits.
+When an agent provides a `tasks` array in a session that can receive a later message, Hermes returns one background handle and runs the subagents in parallel. Each task's commentary and result reach the parent as they happen, joining its turn if one is running and waking it if not: the parent should finish anything that does not depend on the children, then end its turn rather than polling transcripts, artifacts, or CI while it waits.
 
-### Independent completions (opt-in)
+### Independent completions
 
-Set `delegation.independent_completions: true` to have results land **per completion unit** as each finishes instead. The model-facing `group` field and grouping guidance are only advertised when this option is enabled. Start a new session after changing it so the tool schema can reflect the setting without changing an existing conversation's cached prefix. Old calls containing `group` remain accepted; with the option off, the whole call still returns together.
+Results land **per completion unit** as each finishes. Set `delegation.independent_completions: false` to have the whole call return as one message instead. The model-facing `group` field and grouping guidance are only advertised while this option is on. Start a new session after changing it so the tool schema can reflect the setting without changing an existing conversation's cached prefix. Old calls containing `group` remain accepted; with the option off, the whole call returns together.
 
 When independent completions are enabled:
 
@@ -204,7 +204,7 @@ When independent completions are enabled:
 - A task gets its own `group` only when the parent will act on that result as soon as it lands. Each such result re-enters alone and costs the parent a turn.
 - Different groups report independently and can share one call. A task that arrives without a `group` (an older transcript, a model that ignores `required`) is still accepted and reports alone, as before.
 
-This is off by default because every unit is a new turn for the orchestrator: a 10-task call becomes up to 10 wake-ups, which fragmented long campaigns. Grouping controls **result delivery, not execution order**: all tasks still run in parallel. If task B needs task A's output to do its work, dispatch A first, then dispatch B with that output after A returns.
+Every unit is a new turn for the orchestrator: a 15-task call becomes up to 15 wake-ups. Use `group` to join tasks whose results only make sense together.
 
 ```json
 {"tasks": [
@@ -222,8 +222,6 @@ The dispatch handle lists each unit (`units[].delegation_id`, `group`, `task_ind
 - **Progress display:** In CLI mode, a tree-view shows tool calls from each subagent in real-time with per-task completion lines. In gateway mode, progress is batched and relayed to the parent's progress callback. CLI and TUI completion notices use task-first titles such as `Subagent Task Completed: Review changes`; multi-task groups use the group name and task count. Unsuccessful or incomplete work gets a corresponding status label. These compact notices do not replace the full results delivered to the parent agent.
 - **Result ordering:** Within a unit, results are sorted by task index to match input order regardless of completion order; `TASK i/N` labels index the whole call
 - **Cancellation:** Follow-up messages and stopping the current turn (Ctrl+C, Esc, the Desktop/TUI Stop button, an ACP cancel) do not cancel a top-level background batch. The `/stop` command (gateway or CLI) or closing/resetting the owning session ends its background children and every synchronous descendant beneath them; each stopped child still returns as a completion with `status="interrupted"` and its partial output
-
-Synchronous single-task delegation from an orchestrator runs directly without thread pool overhead.
 
 ### Durable background completions
 
@@ -536,23 +534,37 @@ A delegation the stall monitor has flagged shows as
 children show their quiet time so you can tell "slow" from "stuck" at a
 glance.
 
+## Workers
+
+Every subagent is a **worker**: a resumable conversation with a model route. There are no modes. A one-shot is a worker nobody continues, and the same rules apply at every level, so a worker controls its own background workers exactly as its parent controls it.
+
+- **Upward, a worker's commentary and final reach its controller.** They wait only for the delivery tick (2 seconds on the gateway), then go verbatim whether the controller is busy or not, joining its running turn or waking it. Finals keep durable rows; commentary stays in memory, so a crash can lose up to that tick. A question is simply a final, and a person at the root gets ordinary output.
+- **Downward, the controller's calls reach the worker as user messages.** `action="message"` steers a running worker, or starts the next turn of a finished one.
+- **A final releases the worker but does not close it.** It stays **draining** while its background work runs (a native task, its own workers), then closes and is **idle**: no process, thread or timer. It costs nothing, and it survives a gateway restart. A session silent for 30 minutes is reported to its controller, and nothing is stopped.
+- **A reply reaches the same conversation.** A draining worker takes it on its live child. An idle one is rebuilt on its own native session (Claude Code session, Codex thread) or Hermes transcript, with only the new message and from its latest compression segment.
+- **A restart is reported, never replayed.** A turn a dead process was running is **lost**, never completed, and draining work is named to the controller and to the worker's next turn. The conversation can still be resumed.
+
+A child joined inside its parent's tool call (a finite one-shot session, or a full pool) has no mailbox: its final is that call's result.
+
 ## Steering a Running Subagent
 
 Interrupting a child throws away its in-flight work; often you just want to redirect it.
 
 ### From the parent agent (model-facing)
 
-The parent agent orchestrates its own running children with the same `delegate_task` tool it spawned them with — no separate control tool:
+The parent agent orchestrates its own workers with the same `delegate_task` tool it spawned them with — no separate control tool:
 
 ```json
 {"action": "list"}
-{"action": "steer", "subagent_id": "sa-0-1a2b3c4d", "message": "focus on pricing instead"}
-{"action": "stop",  "subagent_id": "sa-0-1a2b3c4d"}
+{"action": "message", "subagent_id": "sa-0-1a2b3c4d", "message": "focus on pricing instead"}
+{"action": "stop",    "subagent_id": "sa-0-1a2b3c4d"}
+{"action": "close",   "subagent_id": "sa-0-1a2b3c4d"}
 ```
 
-- **`list`** returns the conversation's live children: `subagent_id`, goal, status, `running_seconds`, `accepting_steer`, and the live transcript path. Ids also come back in the spawn dispatch response as `subagent_ids`.
-- **`steer`** queues a course correction into a running child without stopping it (delivery semantics below).
-- **`stop`** ends a child early at its next iteration boundary; the partial result still re-enters the conversation as a normal completion message.
+- **`list`** returns the conversation's live children (`subagent_id`, goal, status, `running_seconds`, `accepting_steer`, live transcript path) and its workers, each with its state, last message fates and transcript. Ids also come back in the spawn dispatch response as `subagent_ids`.
+- **`message`** steers a running worker without stopping it (delivery semantics below), or starts a finished one's next turn, and reports the fate: `delivered`, `queued` or `missed`. `redirect=true` also cuts the model request in flight. `steer` and `continue` are other names for it.
+- **`stop`** ends a worker's turn at its next iteration boundary, or a draining worker's background work, and the workers it controls; it stays resumable. The partial result still re-enters the conversation as a normal completion message.
+- **`close`** does the same and retires the worker for good.
 
 Control actions run synchronously in-turn (never backgrounded), are scoped to the caller's own spawn tree — a conversation can never see or control another session's children — and never consume the per-turn subagent spawn cap, so `stop` keeps working even after the cap is hit.
 
@@ -812,7 +824,7 @@ error.
 delegation:
   max_iterations: 250                       # Max turns per child (default: 250)
   # max_concurrent_children: 10             # Parallel children per batch (default: 10)
-  # independent_completions: false          # true = each task/group returns as it finishes (default: one message per call)
+  # independent_completions: true           # false = a call returns as one message when all finish (default: independent completions)
   # gateway_mode: auto                      # auto | inline | background (see Messaging chats without interim messages)
   # worktree_isolation: false               # Give each child its own git worktree (see Worktree Isolation above)
   # max_spawn_depth: 1                      # Tree depth (floor 1, no ceiling, default 1 = flat). Raise to 2 to allow orchestrator children to spawn leaves; 3+ for deeper trees.
