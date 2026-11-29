@@ -10,7 +10,11 @@ Measured behaviour: ``PHONIC-RESEARCH.md`` §10.
   delegation    the inline ``custom_websocket`` tool ``ask_kip``: async with ``wait_for_response`` (the voice keeps the
                 caller company and speaks the result when it lands), timeout at Phonic's 180 s ceiling, because a
                 result after the timeout is rejected.
-  commentary    ``tool_call_output`` (read and paraphrased by the voice).
+  commentary    ``tool_call_output`` (read and paraphrased by the voice). Phonic voices it on its own (measured
+                0.24-0.66 s after it lands); when the voice has not started within ``RESULT_GRACE_S`` and the caller
+                is not saying words, a bare ``generate_reply`` asks for the reply. On the 2026-11-25 call three
+                results sat unspoken until the caller spoke: Phonic had left the voice's pre-tool line open (0 ms
+                or held until the caller's next words) and delivered nothing while it waited.
   thinking      ``add_system_message`` (silent, does not interrupt). It does not reach a pending tool call's reply,
                 so delegation progress is Unsupported.
   notify        ``add_system_message``, then a bare ``generate_reply`` once neither side is speaking: the voice
@@ -19,11 +23,13 @@ Measured behaviour: ``PHONIC-RESEARCH.md`` §10.
   transcripts   caller: the word-by-word ``input_text`` between ``user_started_speaking`` and
                 ``user_finished_speaking``; voice: ``audio_chunk.text`` from ``assistant_started_speaking`` to
                 ``assistant_finished_speaking``, or ``interrupted_response.text`` (what was actually spoken).
-  opener        Phonic stays silent until something lets it speak. ``opener="poke"`` sets Phonic's own no-input
-                poke with model-written text (the agent knows the caller went quiet, and waits while it speaks);
-                ``"welcome"`` lets it generate a welcome at the start; ``"none"`` waits for the caller.
-  2 h cap       Phonic ends a conversation at ``max_conversation_duration_sec`` (7200, close code 4505): the call
-                ends with the structured reason ``voice_duration_cap``.
+  opener        with a suggested opening Phonic writes its own welcome (``generate_welcome_message``); mid-call
+                silence gets one model-written poke after ``MIDCALL_POKE_S`` (a poke always speaks; measured).
+  settings      the unified ``model`` / ``voice`` / ``speed`` become ``model`` / ``voice_id`` / ``audio_speed``;
+                ``rtc_voice_providers.phonic.extra_session`` passes straight into ``config`` (``voice_backend``: which
+                fields are ours, the defaults, and the refusal of a passthrough key that names one of ours).
+  2 h cap       Phonic ends a conversation at its ``max_conversation_duration_sec`` (default 7200, close code 4505):
+                the call ends with the structured reason ``voice_duration_cap``.
 """
 
 from __future__ import annotations
@@ -41,13 +47,15 @@ from .voice_backend import Unsupported, startup_text
 logger = logging.getLogger(__name__)
 
 STS_URL = "wss://api.phonic.ai/v1/sts/ws"
+VOICES_URL = "https://api.phonic.ai/v1/voices"
 FRAME_BYTES = 960  # 20 ms of 24 kHz mono PCM16, Phonic's batch size
 FRAME_S = 0.02
 MAX_BUFFER = FRAME_BYTES * 200  # 4 s of caller audio waiting to go up (said while the session opened)
 CATCH_UP = 3  # frames a tick while behind real time
+RESULT_GRACE_S = 1.5  # a delegation result Phonic has not started voicing by now is asked for (it normally takes <0.7 s)
+WORDS_RECENT_S = 0.8  # the caller said a word this recently: they are talking, and Phonic answers after them
 KIP_TOOL = "ask_kip"
 TOOL_TIMEOUT_MS = 180_000  # Phonic's ceiling
-MAX_CALL_S = 7200
 CLOSE_DURATION_CAP = 4505
 MIDCALL_POKE_S = 45  # Phonic allows 1-120 s, one value for the whole call
 SILENCE = bytes(FRAME_BYTES)
@@ -62,14 +70,34 @@ def _api_key() -> str:
     return get_secret_str("PHONIC_API_KEY")
 
 
+def voice_catalog() -> tuple[str, str, Callable[[], list[str]]]:
+    """Phonic's voice list (``GET /v1/voices``): (its URL, the key it is read with, a fetch returning the voice ids,
+    or [] when it cannot be read). Phonic has no models endpoint (``/v1/models`` is 404), so models are listed in
+    ``voice_backend.PROVIDERS``."""
+    import urllib.request
+    key = _api_key()
+
+    def fetch() -> list[str]:
+        request = urllib.request.Request(VOICES_URL, headers={"Authorization": f"Bearer {key}"})
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                voices = json.load(response).get("voices") or []
+        except Exception as exc:
+            logger.info("Phonic voices not read (%s)", type(exc).__name__)
+            return []
+        return [str(v["id"]) for v in voices if isinstance(v, dict) and v.get("id")]
+    return (VOICES_URL, key, fetch) if key else ("", "", lambda: [])
+
+
 def kip_tool() -> dict:
     return {
         "type": "custom_websocket",
         "tool_schema": {"type": "function", "function": {
             "name": KIP_TOOL, "strict": True,
-            "description": "Your own deeper memory and tools: hang up this call, search the web, send texts, read "
-                           "texts and mark them read, look at this machine, recall memory and past work. Use it for "
-                           "anything beyond small talk; what you find comes back as this tool's result.",
+            "description": "Do it yourself, beyond this conversation: hang up this call, search the web, send "
+                           "texts, read texts and mark them read, look at this machine, recall your memory and past "
+                           "work. Use it for anything beyond small talk. The result is what you did or found: tell it "
+                           "as your own, in the first person ('I sent you…').",
             "parameters": {"type": "object", "additionalProperties": False, "required": ["request"],
                            "properties": {"request": {"type": "string",
                                                       "description": "What to do or find out, in the caller's words."}}}}},
@@ -80,33 +108,30 @@ def kip_tool() -> dict:
     }
 
 
-# Interruption and turn-taking as the ``kip`` agent on Alex's Phonic account has them (read-only): a slower
-# interruption response (three words to cut in) and light backchannel. Its welcome is not interruptible; ours is,
-# because a caller who speaks first must never be talked over.
-KIP_AGENT_TURN_TAKING = {"turn_taking": "standard", "min_words_to_interrupt": 3, "enable_assistant_backchannel": True,
-                         "assistant_backchannel_aggressiveness": 0.1}
-
-
 # Phonic's own way to stay quiet: the model calls it instead of speaking (``assistant_chose_not_to_respond``);
 # ``respond_after_sec`` None means it then stays silent until the caller speaks.
 STAY_QUIET_TOOL = {"type": "built_in", "name": "choose_not_to_respond", "tool_config": {"respond_after_sec": None}}
 
 
-def config_message(*, model: str, voice: str, speed: float, instructions: str, startup: str, opening: str,
-                   poke_s: Optional[int] = None) -> dict:
-    """The conversation's ``config``: everything Phonic needs at the start (no prose of ours beyond the instructions)."""
+def config_message(*, model: str, voice: str, instructions: str, startup: str, opening: str,
+                   speed: Optional[float] = None, poke_s: Optional[int] = None,
+                   extra_session: Optional[dict] = None) -> dict:
+    """The conversation's ``config``: the fields this design owns (``voice_backend.PROVIDERS["phonic"]["owned"]``),
+    then the passthrough ``extra_session`` as given (already checked: none of it is ours). Nothing else is set, so
+    Phonic applies its own defaults (e.g. its 2 h ``max_conversation_duration_sec``)."""
     message: dict[str, Any] = {
-        "type": "config", "model": model, "voice_id": voice, "audio_speed": speed,
+        "type": "config", "model": model, **({"voice_id": voice} if voice else {}),  # no voice: Phonic's default
         "system_prompt": f"{instructions}\n\n{startup}" if startup else instructions,
         "input_format": "pcm_24000", "output_format": "pcm_24000",
         "generate_welcome_message": opening == "welcome",
         # Mid-call silence: Phonic's poke always speaks (measured: it never ended in choose_not_to_respond), so it is
         # long; the model writes it from the conversation so far.
         "no_input_poke_sec": poke_s or MIDCALL_POKE_S, "generate_no_input_poke_text": True,
-        "max_conversation_duration_sec": MAX_CALL_S,
         "tools": [kip_tool(), STAY_QUIET_TOOL],
-        **KIP_AGENT_TURN_TAKING,
     }
+    if speed is not None:
+        message["audio_speed"] = speed
+    message.update(extra_session or {})
     return message
 
 
@@ -128,11 +153,12 @@ class PhonicVoice:
 
     MEDIA = "pcm"
 
-    def __init__(self, *, model: str = "phonic-1.1", voice: str = "stella", speed: float = 1.2, opener: str = "welcome",
-                 poke_s: Optional[int] = None,
+    def __init__(self, *, model: str = "phonic-1.1", voice: str = "", speed: Optional[float] = None,
+                 extra_session: Optional[dict] = None, opener: str = "welcome", poke_s: Optional[int] = None,
                  connect: Callable[[str, dict], Awaitable[Any]] = _aiohttp_connect,
                  api_key: Callable[[], str] = _api_key):
-        self.model, self.voice, self.speed, self.opener, self.poke_s = model, voice, float(speed), opener, poke_s
+        self.model, self.voice, self.speed, self.opener, self.poke_s = model, voice, speed, opener, poke_s
+        self.extra_session = dict(extra_session or {})
         self._connect, self._api_key = connect, api_key
         self._ws: Any = None
         self._events: asyncio.Queue = asyncio.Queue()
@@ -144,6 +170,8 @@ class PhonicVoice:
         self._reply_due = 0.0  # when the caller stopped (or a result went back) and the voice's answer is still to come
         self._voice_heard = 0.0  # when the voice's last non-silent audio went by (Phonic does not mark every utterance)
         self._wake_pending = False
+        self._result_due = 0.0  # when a delegation result went back and the voice has not started voicing it
+        self._words_heard = 0.0  # when the caller's last transcribed word arrived
         self._said: list[str] = []
         self._n = 0
         self.conversation_id = ""
@@ -157,6 +185,7 @@ class PhonicVoice:
         except Exception as exc:
             raise PhonicError(f"STS socket not opened ({type(exc).__name__})") from None
         await self._send(config_message(model=self.model, voice=self.voice, speed=self.speed, poke_s=self.poke_s,
+                                        extra_session=self.extra_session,
                                         instructions=instructions,
                                         startup=startup_text(memory, opening),
                                         opening=self.opener if opening else "none"))
@@ -219,6 +248,10 @@ class PhonicVoice:
         if self._heard_done and kind not in {"input_text", "audio_chunk"}:  # last words can trail the finish
             self._heard_done = False
             self._transcript("user", self._heard)
+        if kind in _LOGGED:
+            logger.info("Matrix RTC: Phonic %s%s", kind, _detail(message))
+        if kind == "assistant_started_speaking":
+            self._result_due = 0.0  # the voice took the floor: a pending result is being (or will be) voiced
         if kind in _SPEAKING:
             who, on = _SPEAKING[kind]
             setattr(self, who, on)
@@ -240,6 +273,7 @@ class PhonicVoice:
                 self._emit({"type": "audio", "pcm": pcm})
         elif kind == "input_text" and message.get("text"):
             self._heard.append(message["text"])
+            self._words_heard = time.monotonic()
         elif kind == "user_finished_speaking":
             self._heard_done = True
         elif kind == "assistant_finished_speaking":
@@ -277,6 +311,7 @@ class PhonicVoice:
                     return  # the socket is closing; the reader reports it
             tick += FRAME_S
             self._wake_if_quiet()  # a reply grace that ran out
+            self._ask_for_result()
             await asyncio.sleep(max(0.0, tick - loop.time()))
 
     async def events(self) -> AsyncIterator[dict]:
@@ -288,7 +323,20 @@ class PhonicVoice:
 
     async def commentary(self, delegation_id: str, text: str) -> None:
         await self._send({"type": "tool_call_output", "tool_call_id": delegation_id, "output": text})
-        self._reply_due = time.monotonic()  # the voice is about to speak the result
+        logger.info("Matrix RTC: Phonic tool_call_output sent (%d chars)", len(text))
+        self._reply_due = self._result_due = time.monotonic()  # the voice is about to speak the result
+
+    def _ask_for_result(self) -> None:
+        """A result Phonic has not started voicing ``RESULT_GRACE_S`` after it landed, while neither the caller (words)
+        nor the voice (audio) is talking: ask for the reply (Phonic's own ``generate_reply``; the result is already in
+        its context). Speech is judged from words and audio, not Phonic's speaking flags, which may be what is stuck."""
+        now = time.monotonic()
+        if (self._result_due and now - self._result_due >= RESULT_GRACE_S and now - self._words_heard >= WORDS_RECENT_S
+                and now - self._voice_heard >= VOICE_TAIL_S and self._ws is not None):
+            self._result_due = 0.0
+            logger.info("Matrix RTC: Phonic had not voiced the delegation result after %.1f s; asking for the reply",
+                        RESULT_GRACE_S)
+            asyncio.ensure_future(self._send({"type": "generate_reply"}))
 
     async def thinking(self, text: str, delegation_id: Optional[str] = None) -> None:
         if delegation_id is not None:
@@ -328,6 +376,22 @@ class PhonicVoice:
             if session is not None:
                 with contextlib.suppress(Exception):
                     await session.close()
+
+
+# Phonic's turn and tool events, logged so a live call's timeline can be read back (no audio, no text bodies).
+_LOGGED = {"user_started_speaking", "user_finished_speaking", "assistant_started_speaking", "assistant_finished_speaking",
+           "interrupted_response", "assistant_chose_not_to_respond", "tool_call", "tool_call_output_processed",
+           "tool_call_interrupted", "conversation_created"}
+
+
+def _detail(message: dict) -> str:
+    if message.get("type") == "tool_call":
+        return f" {message.get('tool_name')} {str(message.get('tool_call_id') or '')[-8:]}"
+    if message.get("type") == "tool_call_output_processed":
+        return f" timed_out={message.get('timed_out')}"
+    if message.get("type") == "conversation_created":
+        return f" {message.get('conversation_id')}"
+    return ""
 
 
 # The voice's answer to the caller is over (or it chose not to give one).

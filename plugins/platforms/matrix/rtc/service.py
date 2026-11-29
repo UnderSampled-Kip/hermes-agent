@@ -35,9 +35,16 @@ BRIEF_TIMEOUT_S = 20.0
 # delegating reaches its own deeper memory and tools, never someone else.
 VOICE_PERSONA = ("You are Kip, Alex's assistant, on a voice call. You are one assistant: besides this conversation "
                  "you have a deeper memory, files, tools and past work, which you reach with your delegation tool "
-                 "(ask_kip). That is you checking, never someone else: do not speak of a 'real Kip' or an 'other Kip'. "
-                 "When what you looked up comes back, tell the caller the key takeaway briefly; do not read out lists, "
-                 "code or long text. Keep replies short and natural for speech.")
+                 "(ask_kip). What you do through it is your own doing: say it in the first person, as 'I'll check', "
+                 "'I found', 'I sent you the link'. Never put it on something else: no 'my tools picked', 'my deeper "
+                 "memory says', 'the real Kip' or 'the other Kip'. Keep replies short and natural for speech.")
+# Handing off and coming back (the 2026-11-25 call: dead air while ask_kip ran, results told only when prompted).
+DELEGATION_RULE = ("When you hand something to ask_kip, first say a few words so the line is not silent, like 'One sec, "
+                   "I'll check.' When its result comes back, tell the caller right away, without waiting to be asked: "
+                   "the whole meaning of it, briefly, in your own words; do not read out lists, code or long text.")
+# A clear go-ahead is acted on (the 2026-11-25 call: "Sure" after "say the word and I'll hang up" did nothing).
+GO_AHEAD_RULE = ("When you have offered to do something and the caller gives a clear go-ahead ('sure', 'yes', 'go "
+                 "ahead', 'do it'), do it right away; do not ask again. To hang up, hand it to ask_kip at once.")
 CAPABILITIES = ("What you can do through ask_kip, so never refuse these: hang up this call; search the web; send texts; "
                 "read texts and mark them read; look at this machine (files, disk, running programs); remember things "
                 "and look up your memory and past work. Hand anything beyond small talk to ask_kip.")
@@ -49,8 +56,9 @@ TEXT_RULE = ("When a text arrives during the call, respond to it: act on it, ans
 # The voice's standing rule for the start of a call (session instructions; the brief itself is startup data).
 CALL_START_RULE = ("When a call starts: if your startup data has a suggested opening and the line is quiet, open the "
                    "call with it in your own words; if the caller speaks first, answer them naturally instead.")
-QUIET_RULE = ("When the line goes quiet, decide whether anything needs saying. If nothing does, staying quiet is the "
-              "right choice: say nothing and wait for the caller.")
+QUIET_RULE = ("When the line goes quiet, decide whether anything needs saying. A result from ask_kip or a text that "
+              "arrived always does. If nothing does, staying quiet is the right choice: say nothing and wait for the "
+              "caller.")
 MAX_MEMORY_CHARS = 6000
 MAX_OPENING_CHARS = 1000
 JOINED = frozenset({"joining", "calling", "active"})
@@ -91,12 +99,12 @@ class RTCConfig:
     # Media keys are exchanged only with devices at least this trusted (mautrix TrustState). Element devices are
     # cross-signed by their user, so "cross_signed_tofu" accepts them once the user's master key was seen.
     min_device_trust: str = "cross_signed_tofu"
-    # The voice model's connection (``voice_backend``): provider, model and voice (``/voice model``); the session is
-    # held here and the consumer carries media only. Empty model or voice: the provider's default.
+    # The voice model's connection (``voice_backend``): provider, model and voice as the gateway started (each call
+    # reads ``voice_choice.settings`` fresh); the session is held here and the consumer carries media only. Empty
+    # model or voice: the provider's default.
     voice_backend: str = "phonic"
     voice_model: str = ""
     voice: str = ""
-    voice_speed: float = 0.0  # 0: the provider's default
     # A plain text up to this long reaches the call's voice whole; longer texts, images and files only as a notification.
     text_inline_chars: int = 400
 
@@ -133,7 +141,6 @@ class RTCConfig:
                                      or "phonic").strip().lower(),
                    voice_model=str(get("MATRIX_RTC_VOICE_MODEL", "rtc_voice_model", "") or "").strip(),
                    voice=str(get("MATRIX_RTC_VOICE", "rtc_voice", "") or "").strip(),
-                   voice_speed=float(get("MATRIX_RTC_VOICE_SPEED", "rtc_voice_speed", 0) or 0),
                    text_inline_chars=int(get("MATRIX_RTC_TEXT_INLINE_CHARS", "rtc_text_inline_chars", 400) or 400))
 
 
@@ -172,6 +179,7 @@ class Call:
     voice: str = "off"  # off | on: whether the current consumer was sent "connect"
     connected: bool = False  # the voice ran at some point: the call holds the room's texts and wakes Kip at its end
     direct: Any = None  # the voice model's session (``voice_backend``), held here once the consumer's offer is answered
+    voice_choice: Optional[dict] = None  # the voice this call uses (``voice_choice.settings``), read when it starts
     # Kip's call-start brief: what the voice should know for this call, and a suggested opening. Both are startup
     # data for the voice, which decides itself when and how to open. Explicit only (``matrix_call`` start/answer).
     memory: str = ""
@@ -782,21 +790,26 @@ class MatrixRTCService:
         """Open the voice model's session (``voice_backend``) for the consumer's offer (an SDP offer for a webrtc
         backend, none for a pcm one), with Kip's brief as its startup data; answer the consumer, and run the session's
         events here: delegations become the room session's turns, transcripts its rows, pcm audio the consumer's."""
-        try:
-            direct = self._direct_factory() if self._direct_factory is not None else self._voice_backend()
-        except Exception as exc:
-            logger.warning("Matrix RTC: no voice backend %r: %s", self.config.voice_backend, _safe(exc))
-            await self._send_consumer(call, {"type": "answer", "error": "voice session not opened"})
-            return
-        try:
-            answer = await direct.open(self._voice_instructions(), memory=call.memory, opening=call.opening,
-                                       offer_sdp=offer_sdp)
-        except Exception as exc:
-            logger.warning("Matrix RTC: voice session for %s not opened: %s", call.call_id, _safe(exc))
-            with contextlib.suppress(Exception):
-                await direct.close()
-            await self._send_consumer(call, {"type": "answer", "error": "voice session not opened"})
-            return
+        if call.voice_choice is None and self._direct_factory is None:
+            call.voice_choice = await self._voice_choice(call)
+        scope = getattr(self.host, "_rtc_profile_scope", None)
+        async with (scope(call.room_id) if scope is not None else contextlib.nullcontext()):
+            # In the room's profile scope: an incoming call reaches here from the sync loop, with no turn's scope.
+            try:
+                direct = self._direct_factory() if self._direct_factory is not None else self._voice_backend(call)
+            except Exception as exc:
+                logger.warning("Matrix RTC: no voice backend %r: %s", (call.voice_choice or {}).get("provider"), _safe(exc))
+                await self._send_consumer(call, {"type": "answer", "error": "voice session not opened"})
+                return
+            try:
+                answer = await direct.open(self._voice_instructions(), memory=call.memory, opening=call.opening,
+                                           offer_sdp=offer_sdp)
+            except Exception as exc:
+                logger.warning("Matrix RTC: voice session for %s not opened: %s", call.call_id, _safe(exc))
+                with contextlib.suppress(Exception):
+                    await direct.close()
+                await self._send_consumer(call, {"type": "answer", "error": "voice session not opened"})
+                return
         if consumer is not call.consumer or call.state not in {"calling", "active"}:
             await direct.close()
             return
@@ -804,20 +817,28 @@ class MatrixRTCService:
         await self._send_consumer(call, {"type": "answer", "sdp": answer})
         self._spawn(call, self._direct_events(call, direct))
 
-    def _voice_backend(self) -> Any:
-        """The voice chosen now (``/voice-model`` saves it to config; read fresh at each call)."""
-        from . import voice_backend
+    async def _voice_choice(self, call: Call) -> dict:
+        """The voice this call uses: the room session's ``/voice-model`` choice, else config (``voice_choice``), read
+        in the room's profile scope (its config.yaml)."""
         from .voice_choice import settings
-        now = settings(self.config)
-        return voice_backend.create(now["provider"], model=now["model"], voice=now["voice"], speed=now["speed"])
+        session_key = getattr(self.host, "_rtc_session_key", None)
+        scope = getattr(self.host, "_rtc_profile_scope", None)
+        async with (scope(call.room_id) if scope is not None else contextlib.nullcontext()):
+            key = await session_key(call.room_id) if session_key is not None else ""
+            return settings(self.config, session_key=key)
 
-    def _voice_media(self) -> str:
+    def _voice_backend(self, call: Call) -> Any:
+        from . import voice_backend
+        now = call.voice_choice or {}
+        return voice_backend.create(now["provider"], model=now["model"], voice=now["voice"], speed=now.get("speed"),
+                                    extra=now.get("extra_session"))
+
+    def _voice_media(self, call: Call) -> str:
         if self._direct_factory is not None:
             return str(getattr(self._direct_factory, "MEDIA", "webrtc"))
         from . import voice_backend
-        from .voice_choice import settings
         try:
-            return voice_backend.media(settings(self.config)["provider"])
+            return voice_backend.media((call.voice_choice or {}).get("provider", ""))
         except KeyError:  # an unknown provider: the voice session refuses to open, and the call says so
             return "webrtc"
 
@@ -984,6 +1005,7 @@ class MatrixRTCService:
                 return
             call.consumer = consumer
             self._spawn(call, self._consume(call, consumer))
+        call.voice_choice = await self._voice_choice(call)
         livekit_url, jwt = await self._voice_token(call)
         if call.state not in {"calling", "active"} or len(call.own_key) != p.MEDIA_KEY_BYTES:
             return
@@ -995,7 +1017,7 @@ class MatrixRTCService:
             "own_key": {"index": call.own_index, "key": _b64(call.own_key)},
             "remote_keys": [{"identity": ident, "index": i, "key": _b64(k)}
                             for ident, ks in call.remote_keys.items() for i, k in ks.items()],
-            "peer": call.controller, "direction": call.direction, "media": self._voice_media()})
+            "peer": call.controller, "direction": call.direction, "media": self._voice_media(call)})
         await self._push_members(call)
 
     async def _voice_stop(self, call: Call) -> None:
@@ -1185,7 +1207,8 @@ class MatrixRTCService:
         """The voice layer's persona/delegation policy (non-secret); Hermes itself answers delegations. The standing
         call-start rule says how to use a suggested opening in the startup data; the voice keeps the turn-taking."""
         persona = os.environ.get("MATRIX_RTC_VOICE_INSTRUCTIONS", "").strip()[:8000] or VOICE_PERSONA
-        return "\n\n".join((persona, CAPABILITIES, TEXT_RULE, CALL_START_RULE, QUIET_RULE))
+        return "\n\n".join((persona, CAPABILITIES, DELEGATION_RULE, GO_AHEAD_RULE, TEXT_RULE, CALL_START_RULE,
+                            QUIET_RULE))
 
     async def _launch_consumer(self, call: Call) -> ConsumerSession:
         if self._consumer_factory is not None:

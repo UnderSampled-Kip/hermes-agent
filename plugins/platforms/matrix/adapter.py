@@ -31,7 +31,7 @@ import asyncio
 import array
 import inspect
 import json
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 import logging
 import mimetypes
 import os
@@ -378,7 +378,7 @@ def _merge_sticky_events(sync_data: dict[str, Any]) -> None:
 
 _RTC_REQUEST_PREFIX = "rtc-"  # message id of a handed-off voice request; its turn's answer replies to it
 _RTC_SPOKEN_PREFIX = "rtc-spoken:"  # synthetic id of a voice answer that was spoken, not posted
-_RTC_RING_PREFIX = "rtc-ring-"  # message id of a ring's wake turn; like a spoken request's, its answer is never posted
+_RTC_RING_PREFIX = "rtc-ring-"  # message id of a ring's wake turn; its answer is never posted
 _CALL_COMMAND = re.compile(r"^[!/]call(?:\s+(accept|answer|hangup|end|decline|start|status))?$", re.I)
 _E2EE_INSTALL_HINT = "Install with: pip install 'mautrix[encryption]' asyncpg aiosqlite  (requires libolm C library)"
 
@@ -1299,11 +1299,11 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             return SendResult(success=True)
         voice_request = reply_to if isinstance(reply_to, str) and reply_to.startswith(_RTC_REQUEST_PREFIX) else None
         if voice_request:
-            # A spoken request's answer is the voice's only: it is never posted, even when its call has ended.
+            # A spoken request's answer is the voice's while its call waits for it. When none does (the call ended
+            # mid-turn), the turn's last answer is posted to the room when the turn finishes (``on_processing_complete``).
             spoken = self._rtc_note_answer(voice_request, content)
             if spoken is None:
-                logger.info("Matrix: answer to spoken request %s not spoken: its call is no longer waiting",
-                            voice_request)
+                self._rtc_hold_unspoken(voice_request, content)
             return SendResult(success=True, message_id=spoken or f"{_RTC_SPOKEN_PREFIX}{voice_request}")
         last_event_id = None
         for chunk in self.truncate_message(
@@ -1394,7 +1394,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
         if str(message_id).startswith(_RTC_SPOKEN_PREFIX):  # a streamed spoken answer: the voice's, never a Matrix edit
             voice_request = getattr(self, "_rtc_answer_events", {}).get(message_id) or message_id[len(_RTC_SPOKEN_PREFIX):]
-            self._rtc_note_answer(voice_request, content, message_id=message_id)
+            if self._rtc_note_answer(voice_request, content, message_id=message_id) is None:
+                self._rtc_hold_unspoken(voice_request, content)
             return SendResult(success=True, message_id=message_id)
         formatted = self.format_message(content)
         new_content = self._build_text_message_content(formatted)
@@ -2362,6 +2363,31 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
     async def _rtc_record_utterance(self, room_id: str, call_id: str, role: str, text: str, utterance_id: str) -> None:
         await self._rtc_rooms.record(room_id, call_id, role, text, utterance_id)
 
+    async def _rtc_session_key(self, room_id: str) -> str:
+        """The room session's key, as its turns use it (``/voice-model``'s session choice is keyed by it)."""
+        key_for = getattr(self.gateway_runner, "_session_key_for_source", None)
+        return str(key_for(await self._rtc_room_source(room_id)) or "") if callable(key_for) else ""
+
+    @asynccontextmanager
+    async def _rtc_profile_scope(self, room_id: str):
+        """The room's profile scope (home, config, secrets) for call work that runs outside any turn: an incoming
+        call is answered from the sync loop, where no turn has bound one, and a multiplexed gateway's secret reads fail
+        closed there. Bound per activity, as ``gateway/AGENTS.md`` asks: the routed profile's runtime scope (secrets
+        loaded off the event loop), the launch profile's own scope on a standalone gateway, nothing without a runner."""
+        runner = self.gateway_runner
+        key_for = getattr(runner, "_profile_scope_key_for_source", None)
+        if not callable(key_for):
+            yield
+            return
+        home = key_for(await self._rtc_room_source(room_id))
+        if home is not None:
+            from gateway.run import _async_profile_runtime_scope
+            async with _async_profile_runtime_scope(home):
+                yield
+        else:
+            with runner._standalone_launch_scope():
+                yield
+
     def _rtc_inline_chars(self) -> int:
         return int(getattr(getattr(self._rtc, "config", None), "text_inline_chars", 0) or 400)
 
@@ -2652,11 +2678,28 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             events.pop(next(iter(events)))
         return message_id
 
+    def _rtc_hold_unspoken(self, request_id: str, content: str) -> None:
+        """A spoken request's answer no live call is waiting for: kept (latest wins) until its turn finishes. A ring
+        turn's answer is never posted."""
+        if request_id.startswith(_RTC_RING_PREFIX):
+            logger.info("Matrix: answer to ring turn %s not spoken: its call is no longer waiting", request_id)
+            return
+        logger.info("Matrix: answer to spoken request %s not spoken: its call is no longer waiting; posting it when "
+                    "the turn finishes", request_id)
+        held = self.__dict__.setdefault("_rtc_unspoken", {})
+        held.pop(request_id, None)
+        held[request_id] = content
+        while len(held) > 64:
+            held.pop(next(iter(held)))
+
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         msg_id, room_id = event.message_id, event.source.chat_id
         if self._is_spoken_request(event):
             if self._rtc is not None and msg_id:
                 self._rtc.note_turn_complete(msg_id, outcome == ProcessingOutcome.SUCCESS)
+            unspoken = self.__dict__.get("_rtc_unspoken", {}).pop(msg_id, None)
+            if unspoken:  # the call ended during the turn: its final answer goes to the room instead of nowhere
+                await self.send(room_id, unspoken)
             await self._rtc_rooms.flush(room_id)  # what was said while the turn held the session
             return
         if str(msg_id or "").startswith(_RTC_RING_PREFIX):
@@ -3466,8 +3509,9 @@ def register(ctx) -> None:
     from plugins.platforms.matrix.rtc import voice_choice
     register_tools(ctx)
     ctx.register_command(
-        "voice-model", voice_choice.command, args_hint="[<provider> [<model> [<voice> [<speed>]]]]",
-        description="Choose the call voice: provider, model and voice (applies from the next call)")
+        "voice-model", voice_choice.command,
+        args_hint="[model|reset] [--provider name] [--voice name] [--speed x] [--global|--session] [--refresh]",
+        description="Choose the call voice: provider, model, voice and speed (applies from the next call)")
     ctx.register_platform(
         **SEND_ENTRY_KWARGS,  # send_message target syntax + routing
         name="matrix", label="Matrix", adapter_factory=MatrixAdapter, check_fn=matrix_deps_present,

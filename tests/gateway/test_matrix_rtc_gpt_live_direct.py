@@ -239,8 +239,9 @@ def test_a_chosen_voice_goes_into_the_session_and_none_leaves_the_accounts():
     assert http.posts[0][1]["session"]["audio"]["output"]["voice"] == "cove"
 
 
-def test_the_voice_list_falls_back_to_codexs_built_in_list(monkeypatch):
-    monkeypatch.setattr(d, "_hermes_codex_credentials", lambda: {})
-    listed = d.account_voices()
-    assert listed["selected"] == "" and [v["id"] for v in listed["voices"]] == list(d.V3_VOICES)
-    assert "cove" in d.V3_VOICES and "maple" in d.V3_VOICES and len(d.V3_VOICES) == 26
+def test_the_account_voice_list_is_read_with_hermess_codex_login_and_reads_empty_when_unreachable(monkeypatch):
+    monkeypatch.setattr(d, "_hermes_codex_credentials", lambda: {"api_key": "tok",
+                                                                 "base_url": "http://127.0.0.1:9/backend-api/codex"})
+    url, key, fetch = d.voice_catalog()
+    assert url == "http://127.0.0.1:9/backend-api/settings/voices?voice_mode=wingman" and key == "tok"
+    assert fetch() == []  # nothing listens there: no list, so the cache (or Codex's built-in list) answers

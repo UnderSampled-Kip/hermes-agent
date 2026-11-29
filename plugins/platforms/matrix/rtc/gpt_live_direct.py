@@ -72,17 +72,20 @@ def _content(text: str) -> list[dict]:
     return [{"type": "input_text", "text": text}]
 
 
-# Codex's built-in V3 voice list (openai/codex e8fb104cd6, codex-rs/protocol/src/protocol.rs:377-403), used when the
-# account's own list (``account_voices``) cannot be read.
+# Codex's built-in V3 voice list (openai/codex e8fb104cd6, codex-rs/protocol/src/protocol.rs:377-403): hardcoded, used
+# only when the account's list (``voice_catalog``) cannot be read and nothing is cached.
 V3_VOICES = ("juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol", "cove", "marin", "aube", "bubbie",
              "haetsal", "hanul", "himari", "leher", "miko", "neer", "porto", "rindo", "rio", "rivage", "selva", "sonna",
              "tinta", "viola")
 
 
-def session_json(instructions: str, startup: str = "", model: str = DEFAULT_MODEL, voice: str = "") -> dict:
+def session_json(instructions: str, startup: str = "", model: str = DEFAULT_MODEL, voice: str = "",
+                 extra_session: Optional[dict] = None) -> dict:
     """The V3 session: instructions, client delegation, Kip's brief as a developer-role startup item, and a voice when
-    one was chosen (else the account's)."""
+    one was chosen (else the account's), with the passthrough ``rtc_voice_providers.gpt-live-direct.extra_session``
+    (already checked: none of it is ours)."""
     session: dict[str, Any] = {"model": model, "instructions": instructions, "delegation": {"type": "client"}}
+    session.update(extra_session or {})
     if voice:
         session["audio"] = {"output": {"voice": voice}}
     if startup:
@@ -102,26 +105,32 @@ def _hermes_codex_credentials() -> dict:
     return resolve_codex_runtime_credentials()
 
 
-def account_voices() -> dict:
-    """The ChatGPT account's voices, read-only, as Codex reads them (``GET backend-api/settings/voices``,
-    ``codex-rs/backend-client/src/client.rs:564``): {"selected", "voices": [{id, label}]}. Falls back to ``V3_VOICES``."""
+def voice_catalog() -> tuple[str, str, Callable[[], list[str]]]:
+    """The ChatGPT account's voice list as Codex reads it (``GET backend-api/settings/voices``,
+    ``codex-rs/backend-client/src/client.rs:564``), read-only: (its URL, the login it is read with, a fetch returning
+    the voice ids, or [] when it cannot be read). ``voice_choice`` caches it the way /model caches provider catalogs."""
     import urllib.request
-    fallback = {"selected": "", "voices": [{"id": v, "label": v} for v in V3_VOICES]}
     try:
-        from agent.codex_headers import codex_cloudflare_headers
         creds = _hermes_codex_credentials()
-        token, base = str(creds.get("api_key") or ""), str(creds.get("base_url") or "").rstrip("/")
-        root = base[: base.index("/backend-api")] if "/backend-api" in base else base
-        request = urllib.request.Request(f"{root}/backend-api/settings/voices?voice_mode=wingman", headers={
-            **codex_cloudflare_headers(token, base_url=base), "Authorization": f"Bearer {token}"})
-        with urllib.request.urlopen(request, timeout=15) as response:
-            data = json.load(response)
-        voices = [{"id": str(v["voice"]), "label": str(v.get("name") or v["voice"])}
-                  for v in data.get("voices") or () if isinstance(v, dict) and v.get("voice")]
-        return {"selected": str(data.get("selected") or ""), "voices": voices} if voices else fallback
     except Exception as exc:
-        logger.info("GPT-Live account voices not read (%s); using Codex's built-in list", type(exc).__name__)
-        return fallback
+        logger.info("GPT-Live voices: no openai-codex login (%s)", type(exc).__name__)
+        return "", "", lambda: []
+    token, base = str(creds.get("api_key") or ""), str(creds.get("base_url") or "").rstrip("/")
+    root = base[: base.index("/backend-api")] if "/backend-api" in base else base
+    url = f"{root}/backend-api/settings/voices?voice_mode=wingman"
+
+    def fetch() -> list[str]:
+        from agent.codex_headers import codex_cloudflare_headers
+        request = urllib.request.Request(url, headers={**codex_cloudflare_headers(token, base_url=base),
+                                                       "Authorization": f"Bearer {token}"})
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                data = json.load(response)
+        except Exception as exc:
+            logger.info("GPT-Live account voices not read (%s)", type(exc).__name__)
+            return []
+        return [str(v["voice"]) for v in data.get("voices") or () if isinstance(v, dict) and v.get("voice")]
+    return url, token, fetch
 
 
 def normalize(event: dict) -> Optional[dict]:
@@ -159,9 +168,9 @@ class DirectGptLive:
 
     def __init__(self, *, http_factory: Optional[Callable[[], Any]] = None,
                  credentials: Callable[[], dict] = _hermes_codex_credentials, model: str = DEFAULT_MODEL,
-                 voice: str = ""):
+                 voice: str = "", extra_session: Optional[dict] = None):
         self._http_factory, self._credentials, self.model = http_factory, credentials, model or DEFAULT_MODEL
-        self.voice = voice
+        self.voice, self.extra_session = voice, dict(extra_session or {})
         self._http: Any = None
         self._ws: Any = None
         self._headers: dict[str, str] = {}
@@ -190,7 +199,7 @@ class DirectGptLive:
         self._headers = {**codex_cloudflare_headers(token, base_url=base), "Authorization": f"Bearer {token}",
                          "openai-alpha": "quicksilver=v2", "x-session-id": str(uuid.uuid4())}
         http = await self._client()
-        body = {"sdp": offer_sdp, "session": session_json(instructions, startup, self.model, self.voice)}
+        body = {"sdp": offer_sdp, "session": session_json(instructions, startup, self.model, self.voice, self.extra_session)}
         async with http.post(f"{base}/realtime/calls?intent=quicksilver&architecture=avas", json=body,
                              headers=self._headers) as resp:
             text = await resp.text()
