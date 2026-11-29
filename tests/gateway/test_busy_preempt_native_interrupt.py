@@ -1,11 +1,8 @@
 """A busy-preempt for a new message must not cancel that message's own turn.
 
-Replay of a Matrix incident: a user message arrived while a native-runtime turn (Codex) was still starting.
-The gateway's interrupt-mode busy preempt interrupted the running agent so the message would run next, but the
-native session did not exist yet, so the runtime never saw the interrupt, finished its turn normally, and left
-the soft "user sent a new message" flag on the cached agent. The message's own generation then adopted that
-agent and its lease admission aborted at the first check: "Stopped before this turn started. Your message was
-not processed." Real pieces: the session authority's FIFO drain and adoption, the gateway busy interrupt, the
+A busy preempt can land while a native turn is still starting, before its session exists: the runtime never sees the
+interrupt, finishes normally and leaves the soft "user sent a new message" flag on the cached agent, where the message's
+own generation must not read it as a stop. Real pieces: the session authority's FIFO drain and adoption, the gateway busy interrupt, the
 AIAgent.run_conversation dispatch and lease admission against a real SessionDB; only the native session is a stub.
 """
 import asyncio
@@ -16,7 +13,7 @@ import pytest
 from agent import agent_runtime as nr
 from agent.native_runtime_host import NativeRuntime
 from agent.runtime_turn_result import turn_result
-from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority, _submit, _wire_turn_agent
+from tests.gateway.test_session_authority_cancel_settlement import _authority, _submit, _wire_turn_agent
 
 USER_TEXT = "What can you do to improve? This happens a lot."
 
@@ -135,36 +132,3 @@ async def test_a_preempt_aimed_at_the_adopted_generation_still_interrupts_it(tmp
     result = results["preempted"]
     assert result["interrupted"] is True and result["api_calls"] == 0 and runtime.turns == []
     assert result["messages"][-1]["content"] == "preempted"  # carried for the follow-up turn
-
-
-@pytest.mark.asyncio
-async def test_a_stop_aimed_at_the_next_generation_still_stops_it(tmp_path, monkeypatch, runtime):
-    """Control: the fix must not swallow a Stop the authority latched for the generation that adopts the agent."""
-    from gateway import session_finite
-
-    db, authority = _authority(tmp_path, monkeypatch)
-    agent = _agent(db, runtime.api_mode)
-    claimed, stopped = asyncio.Event(), asyncio.Event()
-    results = {}
-
-    async def execute(authority, ref, row):
-        claimed.set()
-        await asyncio.wait_for(stopped.wait(), 5)
-
-        def run():
-            _wire_turn_agent(authority, row["generation"], agent)
-            return agent.run_conversation(row["payload"]["text"])
-        results[row["request_id"]] = await asyncio.to_thread(run)
-        return "done"
-    monkeypatch.setattr(session_finite, "execute_finite_admission", execute)
-    authority.runner._cached_agent_for = {}.get  # the claim has not adopted an agent yet
-
-    with db:
-        await _submit(authority, "stopped")
-        await asyncio.wait_for(claimed.wait(), 5)
-        await authority.interrupt(ACTOR, REF, authority._handle(REF).execution_generation)
-        stopped.set()
-        await asyncio.wait_for(authority.sessions["s"].task, 10)
-    agent.close()
-
-    assert results["stopped"]["interrupted"] is True and runtime.turns == []

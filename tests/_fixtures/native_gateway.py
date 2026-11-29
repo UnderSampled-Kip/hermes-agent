@@ -60,5 +60,5 @@ class Gateway:
             prompts = (await self.authority.attach(self.actor, self.ref)).prompts
             if len(prompts) >= count:
                 return prompts[-1]
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(0.02)  # health: allow HX013 -- the condition is an async read
         raise AssertionError("no approval prompt was published for the worker")

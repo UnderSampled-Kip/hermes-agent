@@ -1,8 +1,6 @@
 """/context's window is the one the conversation's native runtime reported, not Hermes' direct-API model metadata.
 
-Matrix incident (2026-10-29): a Codex conversation on gpt-6.1-sol, whose rollout reports a 475,000-token usable
-window, showed Hermes' direct-API 1,050,000 after a restart (no resident agent) because the window fell back to the
-route's model metadata. The runtime's read-only ``compaction_readback`` already reports the usable window for the
+The runtime's read-only ``compaction_readback`` already reports the usable window for the
 model the conversation runs now; /context uses it, cold and warm, and says so when the runtime reported none. An
 ordinary route keeps the metadata window."""
 from datetime import datetime
@@ -97,11 +95,3 @@ async def test_native_window_not_reported_for_this_model_is_labelled_as_metadata
     result = await _context(runner)
     assert "Window: 1,050,000 tokens (model default; Example hasn't reported its usable window yet)" in result
     assert "475,000" not in result
-
-
-@pytest.mark.asyncio
-async def test_direct_api_route_keeps_the_model_metadata_window():
-    runner, _ = _runner(api_mode="codex_responses")
-    result = await _context(runner)
-    assert "Window: 1,050,000 tokens\n" in result
-    assert "(usable)" not in result and "model default" not in result

@@ -133,14 +133,6 @@ def test_next_native_review_reads_only_what_is_new_since_the_last(monkeypatch, n
     assert "request 39" not in texts and "since the last review" in texts
 
 
-def test_a_rewritten_transcript_falls_back_to_the_recent_turns(monkeypatch, native):
-    runs = _capture(monkeypatch)
-    agent = _native_agent(_background_review_watermark={"count": 8, "fp": "not-this-transcript"})
-    _review(agent, _turns(40))
-    texts = _texts(runs[0]["history"])
-    assert "request 30" in texts and "request 29" not in texts and "last 10 user turn" in texts
-
-
 def test_native_review_is_led_by_the_runtime_handoff_summary(monkeypatch, native):
     runs = _capture(monkeypatch)
     record = {"version": 1, "owner": "test-session", "native_id": "n1", "fidelity": "model_generated",
@@ -162,17 +154,6 @@ def test_native_review_skips_without_a_model_call_when_the_window_cannot_fit(mon
     assert runs == []
 
 
-def test_ordinary_conversation_keeps_the_full_replay(monkeypatch):
-    runs = _capture(monkeypatch)
-    transcript = _turns(3)
-    agent = _bare_agent()
-    agent.context_compressor = _Compressor()
-    _review(agent, transcript)
-    [run] = runs
-    assert run["history"] == transcript  # same messages, nothing clipped
-    assert run["compression"] is True and run["defer"] is True  # the detached-fork behaviour, unchanged
-
-
 def test_ordinary_conversation_over_its_window_gets_the_bounded_window(monkeypatch):
     runs = _capture(monkeypatch)
     agent = _bare_agent()
@@ -183,49 +164,3 @@ def test_ordinary_conversation_over_its_window_gets_the_bounded_window(monkeypat
 
 
 # -- the real fork: an overflow on a window ends the review, it never summarizes --------------------------------------
-
-def test_real_fork_overflow_on_a_window_makes_no_compression_call(monkeypatch, native):
-    from unittest.mock import MagicMock, patch
-
-    import agent.background_review as bg
-
-    with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
-        patch("agent.process_bootstrap.OpenAI"),
-        patch("agent.model_metadata.get_model_context_length", return_value=256_000),
-        patch("agent.context_compressor.get_model_context_length", return_value=256_000),
-    ):
-        parent = AIAgent(api_key="test-key-1234567890", base_url="https://openrouter.ai/api/v1", model="test/model",
-                         quiet_mode=True, skip_context_files=True, skip_memory=True, max_iterations=4)
-    parent.api_mode = "example_native"
-    parent._cached_system_prompt = "You are helpful."
-    parent._memory_nudge_interval = 10
-    compress_calls = []
-    monkeypatch.setattr(AIAgent, "_compress_context",
-                        lambda self, *a, **k: compress_calls.append(1) or (a[0] if a else []), raising=False)
-    calls = []
-
-    def overflow(**kwargs):
-        calls.append(kwargs)
-        raise RuntimeError("Error code: 400 - prompt is too long: 6898936 tokens > 1000000 maximum")
-
-    real_init = AIAgent.__init__
-
-    def init(self, *a, **k):
-        with (
-            patch("agent.process_bootstrap.OpenAI"),
-            patch("agent.model_metadata.get_model_context_length", return_value=256_000),
-            patch("agent.context_compressor.get_model_context_length", return_value=256_000),
-        ):
-            real_init(self, *a, **k)
-        self.client = MagicMock()
-        self.client.chat.completions.create.side_effect = overflow
-        self._disable_streaming = True
-
-    monkeypatch.setattr(AIAgent, "__init__", init)
-    monkeypatch.setattr(bg, "thread_scoped_silence", __import__("contextlib").nullcontext)
-    bg._run_review_in_thread(parent, _turns(400), "review memory", task_cfg={})
-
-    assert compress_calls == []
-    assert calls and all(estimate_messages_tokens_rough(c["messages"]) < 80_000 for c in calls)

@@ -1,6 +1,6 @@
 """A seeded native session recovers history its seed omitted, through the runtime's REAL bridge.
 
-The cap on the seed (agent/runtime_history_seed.py, upstream e84f0a1c5b) leaves the OLD part of a long Hermes session out
+The cap on the seed (agent/runtime_history_seed.py) leaves the OLD part of a long Hermes session out
 of the external model's context, while Hermes' own live-lineage guards in ``session_search`` treat that same part as
 "already in your context". Here a canonical Hermes transcript holds a fact in an omitted middle portion (outside the 32k
 tail, outside the first-20/last-10 read preview), the runtime's own session constructor builds the seed, and the bridge's

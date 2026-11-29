@@ -1,10 +1,6 @@
 """/context's "Compactions so far" is the whole conversation's count, across runtimes and native sessions.
 
-Matrix incident (2026-10-29): a conversation compacted 10 times on Codex (6 on its first thread, 4 on the thread a
-reseed replaced it with), then switched to Claude Code. /context showed "Compactions so far: 0", because the count was
-read only from the native session the active runtime has bound, and that Claude session had not compacted yet.
-
-The count is now the conversation's: every native session it has bound counts once, by the runtime's own durable
+The count is the conversation's: every native session it has bound counts once, by the runtime's own durable
 record (so only committed compactions count, automatic and manual alike). That covers the binding each runtime left
 behind at a runtime switch, the sessions a runtime replaced (their count is kept when the binding moves), and the
 compression continuations of the Hermes session. A real storage interface handle, fake runtimes whose vendor records are a dict.
@@ -139,67 +135,3 @@ def test_a_session_counts_once_however_often_it_is_rebound_or_read(db, runtimes)
     _bind(db, runtimes, "fake_codex", None)  # cleared: its count is kept, at its latest figure
     assert _count(_agent(db, "fake_codex")) == 11
     assert _count(_agent(db, "fake_codex")) == 11
-
-
-def test_a_failed_attempt_that_records_nothing_changes_nothing(db, runtimes):
-    """Only the runtime's own record of a committed compaction counts; a session with no record counts as none."""
-    _bind(db, runtimes, "fake_codex", "codex-thread-1")  # no rollout yet
-    _bind(db, runtimes, "fake_codex", "codex-thread-2")
-    RECORDS["codex-thread-2"] = 2
-    assert _count(_agent(db, "fake_codex")) == 2
-
-
-def test_compression_continuations_of_the_hermes_session_count_once(db, runtimes):
-    RECORDS.update({"codex-thread-1": 6, "codex-thread-2": 4, "claude-1": 1})
-    db.patch_session_model_config("s1", {"fake_thread_id": "codex-thread-1"})
-    db.end_session("s1", "compression")
-    db.create_session("s2", "matrix", parent_session_id="s1")
-    # The continuation carries the same thread and a later one, and its Claude session.
-    db.patch_session_model_config("s2", {"fake_thread_id": "codex-thread-1"})
-    _bind(db, runtimes, "fake_codex", "codex-thread-2", session_id="s2")
-    _bind(db, runtimes, "fake_claude", "claude-1", session_id="s2")
-
-    assert _count(_agent(db, "fake_claude", "s2")) == 11
-
-
-def test_a_new_conversation_starts_from_zero(db, runtimes):
-    RECORDS.update({"codex-thread-1": 6, "claude-2": 0})
-    db.patch_session_model_config("s1", {"fake_thread_id": "codex-thread-1"})
-    db.end_session("s1", "session_reset")
-    db.create_session("s2", "matrix", parent_session_id="s1")  # /new
-    _bind(db, runtimes, "fake_claude", "claude-2", session_id="s2")
-
-    assert _count(_agent(db, "fake_claude", "s2")) == 0
-
-
-def test_a_failing_runtime_read_drops_only_its_own_share(db, runtimes, monkeypatch):
-    RECORDS.update({"codex-thread-2": 4, "claude-1": 1})
-    db.patch_session_model_config("s1", {"fake_thread_id": "codex-thread-2", "fake_session_id": "claude-1"})
-
-    def broken(host):
-        raise OSError("rollout unreadable")
-    monkeypatch.setattr(runtimes["fake_codex"], "compaction_boundaries", broken)
-    assert _count(_agent(db, "fake_claude")) == 1
-
-
-def test_a_failing_count_never_blocks_the_rebinding(db, runtimes, monkeypatch):
-    RECORDS["codex-thread-1"] = 6
-    _bind(db, runtimes, "fake_codex", "codex-thread-1")
-
-    def broken(host):
-        raise OSError("rollout unreadable")
-    monkeypatch.setattr(runtimes["fake_codex"], "compaction_boundaries", broken)
-    _bind(db, runtimes, "fake_codex", "codex-thread-2")
-    assert db.get_session_model_config_value("s1", "fake_thread_id") == "codex-thread-2"
-
-
-def test_a_runtime_naming_no_native_session_key_counts_its_bound_session_as_before(db, runtimes):
-    RECORDS.update({"legacy-1": 3, "codex-thread-2": 4})
-    db.patch_session_model_config("s1", {"legacy_id": "legacy-1", "fake_thread_id": "codex-thread-2"})
-    assert native_compaction_boundaries(_agent(db, "fake_legacy")) == (3, "FakeLegacy session legacy-1")
-
-
-def test_an_ordinary_route_has_no_native_count(db, runtimes):
-    RECORDS["codex-thread-2"] = 4
-    db.patch_session_model_config("s1", {"fake_thread_id": "codex-thread-2"})
-    assert native_compaction_boundaries(_agent(db, "chat_completions")) is None

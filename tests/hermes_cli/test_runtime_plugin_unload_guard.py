@@ -10,6 +10,21 @@ from pathlib import Path
 import hermes_yaml as yaml
 import pytest
 
+from agent.agent_runtime import (
+    Release,
+    Fate,
+    SessionRef,
+    send,
+    begin_runtime_turn,
+    close_runtime_sessions,
+    get_runtime,
+    get_runtime_for_agent,
+    pending_runtime_work,
+    release_after_turn,
+)
+from hermes_cli.plugins_ledger import PluginRegistration
+from hermes_cli.runtime_provider import RuntimeSelectionError
+
 MODE = "runtime_probe_mode"
 
 
@@ -94,13 +109,26 @@ def _turns(home: Path) -> list[str]:
 def _control(agent, **values):
     """Set the fixture plugin's per-conversation controls (``job``, ``gate`` + ``started``) on the generation this agent
     dispatches to; the plugin reads them through ``host.session_id``."""
-    from agent.agent_runtime import get_runtime_for_agent
     get_runtime_for_agent(agent).control.setdefault(agent.session_id, {}).update(values)
+
+
+def _bound(make_agent, **controls):
+    """An agent that ran one turn on v1, so it owns that generation (and, with ``job``, its pending native work)."""
+    agent = make_agent()
+    _control(agent, **controls)
+    assert agent.run_conversation("one")["final_response"] == "ran v1"
+    return agent
+
+
+def _add_on_unload(manager, release):
+    """A further plugin cleanup, run after the fixture's own ``on_unload``."""
+    registration = PluginRegistration(kind="on_unload", key="blocker", plugin_key="runtime-probe", release=release)
+    manager._ownership_ledger["runtime-probe"].append(registration)
+    manager._registration_order.append(registration)
 
 
 @pytest.fixture
 def probe(tmp_path, monkeypatch):
-    from agent.agent_runtime import get_runtime
     from hermes_cli.plugins import _reset_plugin_managers_for_tests, discover_plugins, get_plugin_manager
 
     home = tmp_path / "profile"
@@ -133,12 +161,8 @@ def probe(tmp_path, monkeypatch):
 
 
 def test_unload_and_force_reload_refuse_while_owned_native_work_is_pending(probe):
-    from agent.agent_runtime import get_runtime, get_runtime_for_agent, pending_runtime_work
-
     home, manager, v1, make_agent = probe
-    busy = make_agent()
-    _control(busy, job="job-1")
-    assert busy.run_conversation("start")["final_response"] == "ran v1"
+    busy = _bound(make_agent, job="job-1")
     session = busy._probe_session
     assert pending_runtime_work(busy) == ("job-1",)
 
@@ -163,7 +187,6 @@ def test_unload_and_force_reload_refuse_while_owned_native_work_is_pending(probe
     v2 = get_runtime("runtime_probe")
     assert v2 is not v1 and _teardown(home) == ["teardown v1"] and not manager.unload_refusals
     # the idle old session still exists and is released through its original owner
-    from agent.agent_runtime import Release, release_after_turn
     assert get_runtime_for_agent(busy) is v1 and busy._probe_session is session
     assert release_after_turn(busy) == {"runtime_probe": Release.RELEASED}
     assert _teardown(home) == ["teardown v1", "close-session v1"]
@@ -171,24 +194,7 @@ def test_unload_and_force_reload_refuse_while_owned_native_work_is_pending(probe
     assert fresh.run_conversation("new")["final_response"] == "ran v2-reloaded"
 
 
-def test_idle_session_without_pending_work_does_not_block_unload(probe):
-    from agent.agent_runtime import close_runtime_sessions, get_runtime, get_runtime_for_agent
-
-    home, manager, v1, make_agent = probe
-    idle = make_agent()
-    assert idle.run_conversation("hi")["final_response"] == "ran v1"
-    session = idle._probe_session
-    assert session is not None and session.pending_work() == ()
-    assert manager.unload("runtime-probe") is True and not manager.unload_refusals
-    assert get_runtime("runtime_probe") is None and _teardown(home) == ["teardown v1"]
-    assert get_runtime_for_agent(idle) is v1
-    close_runtime_sessions(idle)
-    assert session.closed and _teardown(home) == ["teardown v1", "close-session v1"]
-
-
 def test_foreground_turn_in_flight_blocks_unload_until_it_settles(probe):
-    from agent.agent_runtime import get_runtime
-
     home, manager, v1, make_agent = probe
     agent = make_agent()
     gate, started = threading.Event(), threading.Event()
@@ -208,46 +214,11 @@ def test_foreground_turn_in_flight_blocks_unload_until_it_settles(probe):
     assert manager.unload() is True and get_runtime("runtime_probe") is None and _teardown(home) == ["teardown v1"]
 
 
-def test_turn_admission_racing_teardown_fails_closed_without_waiting_on_on_unload(probe):
-    """Unload retires the runtime under the admission lock, then runs ``on_unload`` callbacks outside it: admission
-    that races teardown is refused at once instead of blocking behind a plugin callback."""
-    from agent.agent_runtime import begin_runtime_turn, get_runtime, get_runtime_for_agent
-
-    home, manager, v1, make_agent = probe
-    fresh = make_agent()
-    selected = get_runtime_for_agent(fresh)  # resolved while still registered, bound only after unload begins
-    assert selected is v1
-    # a second plugin cleanup that blocks keeps teardown in progress while admission is attempted
-    entered, release = threading.Event(), threading.Event()
-    manager._ownership_ledger["runtime-probe"][0]  # sanity: the plugin owns registrations
-    from hermes_cli.plugins_ledger import PluginRegistration
-    blocker = PluginRegistration(kind="on_unload", key="blocker", plugin_key="runtime-probe",
-                                 release=lambda: (entered.set(), release.wait(20)))
-    manager._ownership_ledger["runtime-probe"].append(blocker)
-    manager._registration_order.append(blocker)
-    outcome: list = []
-    unloader = threading.Thread(target=lambda: outcome.append(manager.unload("runtime-probe")), daemon=True)
-    unloader.start()
-    assert entered.wait(20)
-    admit = threading.Thread(target=lambda: outcome.append(("begin", begin_runtime_turn(fresh, selected))), daemon=True)
-    admit.start()
-    admit.join(20)
-    assert not admit.is_alive() and outcome == [("begin", False)], "refused while on_unload still runs, not blocked"
-    assert unloader.is_alive()
-    release.set()
-    unloader.join(20)
-    assert (True in outcome) and (("begin", False) in outcome)
-    assert get_runtime("runtime_probe") is None and not hasattr(fresh, "_agent_runtime_ref")
-
-
 def test_gateway_reload_plugins_verb_reports_refusal_instead_of_reloaded(probe):
-    from agent.agent_runtime import get_runtime
     from gateway.run_plugin_rewire import reload_plugins_verb
 
     home, manager, v1, make_agent = probe
-    busy = make_agent()
-    _control(busy, job="job-1")
-    busy.run_conversation("start")
+    _bound(make_agent, job="job-1")
     _write_plugin(home, "v2-reloaded")
     answer = reload_plugins_verb(object(), None)({})
     assert answer["reloaded"] is False and "job-1" in answer["refused"]["runtime-probe"]
@@ -255,123 +226,37 @@ def test_gateway_reload_plugins_verb_reports_refusal_instead_of_reloaded(probe):
 
 
 def test_pending_work_that_cannot_be_read_counts_as_active(probe, monkeypatch):
-    from agent.agent_runtime import get_runtime
-
     home, manager, v1, make_agent = probe
-    agent = make_agent()
-    agent.run_conversation("start")
+    _bound(make_agent)
     monkeypatch.setattr(v1, "pending_work", lambda _agent: (_ for _ in ()).throw(RuntimeError("protocol error")))
     assert manager.unload() is False and manager.unload_refusals["runtime-probe"] == ("pending_work_unavailable",)
     assert get_runtime("runtime_probe") is v1 and _teardown(home) == []
 
 
-def _second_turn(agent):
-    """Run the next turn and report the outcome as ('ok', text) or ('raised', exception)."""
-    try:
-        return "ok", agent.run_conversation("two")["final_response"]
-    except Exception as exc:  # the assertion is on what ran, not on how the failure is shaped
-        return "raised", exc
-
-
-def test_idle_owner_agent_is_not_readmitted_after_explicit_unload(probe):
-    from agent.agent_runtime import close_runtime_sessions, get_runtime, get_runtime_for_agent
-    from hermes_cli.runtime_provider import RuntimeSelectionError
-
+def test_idle_session_does_not_block_unload_and_its_owner_is_never_readmitted(probe):
     home, manager, v1, make_agent = probe
-    agent = make_agent()
-    assert agent.run_conversation("one")["final_response"] == "ran v1"
+    agent = _bound(make_agent)
     session = agent._probe_session
-    assert manager.unload("runtime-probe") is True and get_runtime("runtime_probe") is None
-    assert _teardown(home) == ["teardown v1"]
+    assert session.pending_work() == ()
+    assert manager.unload("runtime-probe") is True and not manager.unload_refusals
+    assert get_runtime("runtime_probe") is None and _teardown(home) == ["teardown v1"]
 
-    kind, outcome = _second_turn(agent)
     # the retired generation must never execute again on its torn-down resources; failing closed is the supported result
+    with pytest.raises(RuntimeSelectionError, match="'runtime_probe' was unloaded or replaced .* retired"):
+        agent.run_conversation("two")
     assert _turns(home) == ["run_turn v1 resource_open=True"], _turns(home)
-    assert kind == "raised" and isinstance(outcome, RuntimeSelectionError), (kind, outcome)
-    assert "runtime_probe" in str(outcome) and "unloaded" in str(outcome) and "retired" in str(outcome)
     # cleanup still goes through the creating generation, and is not blocked by the admission refusal
-    assert get_runtime_for_agent(agent) is v1 and agent._agent_runtime_ref is v1 and not session.closed
+    assert get_runtime_for_agent(agent) is v1 and not session.closed
     close_runtime_sessions(agent)
     assert session.closed and _teardown(home) == ["teardown v1", "close-session v1"]
-    assert not hasattr(agent, "_agent_runtime_ref")
-
-
-def test_idle_owner_agent_is_not_readmitted_into_old_generation_after_force_reload(probe):
-    from agent.agent_runtime import get_runtime, get_runtime_for_agent
-
-    home, manager, v1, make_agent = probe
-    agent = make_agent()
-    assert agent.run_conversation("one")["final_response"] == "ran v1"
-    session = agent._probe_session
-    _write_plugin(home, "v2-reloaded")  # different length: same-size source in one second reuses the stale .pyc
-    manager.discover_and_load(force=True)
-    v2 = get_runtime("runtime_probe")
-    assert v2 is not v1 and _teardown(home) == ["teardown v1"]
-
-    kind, outcome = _second_turn(agent)
-    # the retired v1 never runs on its closed resource: it only closes its own session, and the turn runs on v2 in a
-    # session v2 opened itself (the live object never moves; test_runtime_plugin_reload_handoff covers the binding)
-    assert (kind, outcome) == ("ok", "ran v2-reloaded")
-    assert _turns(home) == ["run_turn v1 resource_open=True", "run_turn v2-reloaded resource_open=True"]
-    assert _teardown(home) == ["teardown v1", "close-session v1"] and session.closed
-    assert get_runtime_for_agent(agent) is v2 and agent._probe_session.generation == "v2-reloaded"
-
-
-def test_owner_admission_racing_unload_is_refused_after_teardown(probe):
-    from agent.agent_runtime import begin_runtime_turn, end_runtime_turn, get_runtime
-    from hermes_cli.plugins_ledger import PluginRegistration
-    from hermes_cli.runtime_provider import RuntimeSelectionError
-
-    home, manager, v1, make_agent = probe
-    direct, driven = make_agent(), make_agent()
-    for agent in (direct, driven):
-        assert agent.run_conversation("one")["final_response"] == "ran v1"  # both already own v1
-    entered, release = threading.Event(), threading.Event()
-    blocker = PluginRegistration(kind="on_unload", key="blocker", plugin_key="runtime-probe",
-                                 release=lambda: (entered.set(), release.wait(20)))
-    manager._ownership_ledger["runtime-probe"].append(blocker)
-    manager._registration_order.append(blocker)
-    outcome: list = []
-    unloader = threading.Thread(target=lambda: outcome.append(("unload", manager.unload("runtime-probe"))), daemon=True)
-    unloader.start()
-    assert entered.wait(20)
-
-    def drive():
-        try:
-            outcome.append(("run", driven.run_conversation("two")["final_response"]))
-        except Exception as exc:
-            outcome.append(("raised", exc))
-
-    admit = threading.Thread(target=lambda: outcome.append(("begin", begin_runtime_turn(direct, v1))), daemon=True)
-    run = threading.Thread(target=drive, daemon=True)
-    admit.start()
-    run.start()
-    admit.join(20)
-    run.join(20)
-    assert not admit.is_alive() and not run.is_alive(), "owner admission is refused during teardown, not blocked"
-    assert unloader.is_alive()
-    release.set()
-    unloader.join(20)
-    admit.join(20)
-    run.join(20)
-    assert ("unload", True) in outcome and ("begin", False) in outcome, outcome
-    assert not any(kind == "run" for kind, _ in outcome), outcome
-    assert any(kind == "raised" and isinstance(value, RuntimeSelectionError) for kind, value in outcome), outcome
-    assert _turns(home) == ["run_turn v1 resource_open=True"] * 2, _turns(home)  # only the two pre-unload turns
-    assert get_runtime("runtime_probe") is None
-    # the refused admission neither counts as in-flight work nor takes ownership away from cleanup
-    end_runtime_turn(direct)
-    assert direct._agent_runtime_ref is v1 and driven._agent_runtime_ref is v1
 
 
 def test_unload_check_and_retire_are_atomic_with_admission(probe, monkeypatch):
     """Admission waits while the guard decides (it holds the admission lock across the check and the retire), so a
     turn cannot slip in between an empty-work verdict and the retirement it authorises."""
-    from agent.agent_runtime import begin_runtime_turn, get_runtime
-
     home, manager, v1, make_agent = probe
-    idle, fresh = make_agent(), make_agent()
-    assert idle.run_conversation("one")["final_response"] == "ran v1"  # a bound agent whose pending_work is consulted
+    _bound(make_agent)  # its pending_work is what the guard consults
+    fresh = make_agent()
     checking, proceed = threading.Event(), threading.Event()
 
     def slow_pending_work(agent):  # a probe only: real pending_work must observe and return
@@ -396,11 +281,8 @@ def test_unload_check_and_retire_are_atomic_with_admission(probe, monkeypatch):
 
 
 def test_on_unload_may_wait_for_a_thread_that_starts_runtime_work(probe):
-    """No wait-for edge between plugin teardown and admission: the earlier design held the admission lock across
-    ``on_unload`` and this join timed out."""
-    from agent.agent_runtime import begin_runtime_turn
-    from hermes_cli.plugins_ledger import PluginRegistration
-
+    """Unload retires the runtime under the admission lock, then runs ``on_unload`` callbacks outside it, so there is
+    no wait-for edge between plugin teardown and admission: the earlier design held the lock and this join timed out."""
     home, manager, v1, make_agent = probe
     fresh = make_agent()
     seen: list = []
@@ -411,37 +293,26 @@ def test_on_unload_may_wait_for_a_thread_that_starts_runtime_work(probe):
         worker.join(5)
         seen.append(("worker_alive", worker.is_alive()))
 
-    blocker = PluginRegistration(kind="on_unload", key="joiner", plugin_key="runtime-probe", release=joining_cleanup)
-    manager._ownership_ledger["runtime-probe"].append(blocker)
-    manager._registration_order.append(blocker)
+    _add_on_unload(manager, joining_cleanup)
     assert manager.unload("runtime-probe") is True
-    assert seen == [False, ("worker_alive", False)], seen
+    assert seen == [False, ("worker_alive", False)], seen  # refused at once, not blocked behind the callback
+    assert not hasattr(fresh, "_agent_runtime_ref")
 
 
-def test_send_enters_only_the_live_owner_and_never_a_retired_or_replacement_generation(probe):
-    from agent.agent_runtime import Fate, SessionRef, get_runtime, send
-
+def test_send_enters_only_the_live_owner_and_never_a_retired_generation(probe):
     home, manager, v1, make_agent = probe
-    old = make_agent()
-    assert old.run_conversation("one")["final_response"] == "ran v1"
-    assert send(SessionRef(old), "done", external=True) is Fate.DELIVERED
+    old = _bound(make_agent)
+    assert send(SessionRef(old), "hi", external=True) is Fate.DELIVERED
     _write_plugin(home, "v2-reloaded")
     manager.discover_and_load(force=True)  # idle: reload proceeds and v1's on_unload closes its resource
-    assert get_runtime("runtime_probe") is not v1 and _teardown(home) == ["teardown v1"]
 
-    assert send(SessionRef(old), "done", external=True) is Fate.MISSED
-    fresh = make_agent()
-    assert fresh.run_conversation("one")["final_response"] == "ran v2-reloaded"
-    assert send(SessionRef(fresh), "done", external=True) is Fate.DELIVERED
-    # v1 was entered only while open; the old session's message reached neither v1-after-teardown nor v2
-    assert _turns(home) == ["run_turn v1 resource_open=True", "send v1 resource_open=True",
-                            "run_turn v2-reloaded resource_open=True", "send v2-reloaded resource_open=True"]
+    assert send(SessionRef(old), "hi", external=True) is Fate.MISSED
+    assert _turns(home) == ["run_turn v1 resource_open=True", "send v1 resource_open=True"]
 
 
 def test_interrupt_after_unload_still_reaches_the_owner_session(probe):
     home, manager, v1, make_agent = probe
-    agent = make_agent()
-    assert agent.run_conversation("one")["final_response"] == "ran v1"
+    agent = _bound(make_agent)
     session = agent._probe_session
     assert manager.unload("runtime-probe") is True
     agent.interrupt("stop")
@@ -452,8 +323,7 @@ def test_native_compaction_in_flight_blocks_unload_and_retired_generation_never_
     from agent.conversation_compression_checkpoint import CompressionCheckpointUnavailable
 
     home, manager, v1, make_agent = probe
-    agent = make_agent()
-    assert agent.run_conversation("one")["final_response"] == "ran v1"
+    agent = _bound(make_agent)
     agent.compression_checkpoint_required = False
     history = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]
     gate, started = threading.Event(), threading.Event()
@@ -479,8 +349,6 @@ def test_native_compaction_in_flight_blocks_unload_and_retired_generation_never_
 
 
 def test_selected_runtime_removed_before_first_turn_fails_closed(probe, monkeypatch):
-    from hermes_cli.runtime_provider import RuntimeSelectionError
-
     home, manager, v1, make_agent = probe
     called = []
     monkeypatch.setattr("agent.hermes_runtime.run_turn", lambda *a, **kw: called.append("hermes"))

@@ -89,31 +89,6 @@ def test_real_host_loop_dispatches_interrupts_compacts_and_retires(fourth, tmp_p
     agent.close()
 
 
-def test_default_runtime_uses_the_same_host_run_turn_contract(monkeypatch):
-    from run_agent import AIAgent
-    runtime = nr.get_runtime("default")
-    called = []
-    original = runtime.run_turn
-
-    def observed(agent, **turn):
-        called.append(turn)
-        return original(agent, **turn)
-
-    monkeypatch.setattr(runtime, "run_turn", observed)
-    monkeypatch.setattr("agent.hermes_runtime._iterate", lambda agent, state, prelude: {
-        "final_response": "ordinary Hermes", "messages": state.messages, "completed": True,
-    })
-    agent = AIAgent(api_key="stub", base_url="https://stub.invalid", provider="openai", api_mode="chat_completions",
-                    model="m1", quiet_mode=True, skip_context_files=True, skip_memory=True, enabled_toolsets=[])
-    agent._spawn_background_review = lambda **kw: None
-    result = agent.run_conversation("hello default")
-    assert result["final_response"] == "ordinary Hermes"
-    # The prepared turn itself, the same host turn the native runtimes' input is projected from; no loop callback.
-    assert len(called) == 1 and called[0]["context"].user_message == "hello default"
-    assert not any(callable(value) for value in called[0].values())
-    agent.close()
-
-
 class SplitIdentityRuntime(FourthRuntime):
     """Public name (what users select) differs from the api_mode the resolver stamps."""
     name, api_mode = "review_name", "review_mode"

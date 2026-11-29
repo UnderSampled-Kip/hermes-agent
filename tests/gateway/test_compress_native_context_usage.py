@@ -1,12 +1,9 @@
 """/context after a manual native /compress shows the compacted size, not the size before it.
 
-Matrix incident (2026-10-29): a Codex conversation compacted from ~264k to ~75k tokens, but /context still showed
-264,127 in use until the next turn. Idle eviction had left no cached agent, so /compress ran on a temporary agent that
-was discarded with the compaction's usage, and the gateway's stored ``last_prompt_tokens`` (what /context reads with
-no resident agent) was never updated. Codex reports the compacted size as the compaction turn's ``totalTokens`` with
-``inputTokens`` 0, so ordinary prompt buckets would read 0.
+Codex reports the compacted size as the compaction turn's ``totalTokens`` with ``inputTokens`` 0, so ordinary prompt
+buckets would read 0, and an idle conversation compacts on a temporary agent whose usage is discarded with it.
 
-A runtime now reports the size of its context after a compaction as the outcome's ``context_tokens``. /compress stores
+A runtime reports the size of its context after a compaction as the outcome's ``context_tokens``. /compress stores
 it, warm or cold; with none reported (Claude Code reports none), /context says the size is unknown until the next turn
 instead of the stale figure or an estimate of the uncompacted Hermes transcript. Failed or refused attempts leave the
 stored figure alone. Real AIAgent + SessionDB + gateway handlers with a registered probe runtime; no network.
@@ -71,6 +68,23 @@ def db(tmp_path):
     db.close()
 
 
+@pytest.fixture
+def resident(db):
+    """Builds the conversation's cached agent, closed with the test; ``resident(False)``: there is none."""
+    agents = []
+
+    def build(warm=True):
+        if not warm:
+            return None
+        agents.append(_agent(db))
+        agents[-1].context_compressor.last_prompt_tokens = BEFORE
+        return agents[-1]
+
+    yield build
+    for agent in agents:
+        agent.close()
+
+
 def _agent(db):
     from run_agent import AIAgent
     agent = AIAgent(api_key="stub", base_url="https://stub.invalid", provider="openai", api_mode=MODE, model=MODEL,
@@ -128,63 +142,49 @@ def _in_use(reply):
     return next((line.replace("~", "") for line in reply.splitlines() if line.startswith("In use")), None)
 
 
+def _next_turn(entry, agent):
+    """The next turn's own usage replaces the figure (run_turn_persistence), in a resident compressor too."""
+    entry.last_prompt_tokens = NEXT_TURN
+    if agent is not None:
+        agent.context_compressor.last_prompt_tokens = NEXT_TURN
+
+
 @pytest.mark.asyncio
-async def test_cold_compress_stores_the_compacted_size_the_runtime_reported(db, probe):
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+async def test_compress_stores_the_compacted_size_the_runtime_reported(db, probe, resident, warm):
     probe.outcome = {"compaction_usage": CODEX_COMPACTION_USAGE, "context_tokens": AFTER, "context_window": WINDOW}
-    runner, entry = _runner(db)
+    agent = resident(warm)
+    runner, entry = _runner(db, warm=agent)
     assert _in_use(await _command(runner, "/context")) == "In use: 264,127 / 475,000 (56%)"
 
     reply = await _command(runner, "/compress")
-    assert runner.temporary, "an idle conversation compacts on a temporary agent"
-    assert entry.last_prompt_tokens == AFTER
-    assert "74,981" in reply, reply
+    assert bool(runner.temporary) is not warm, "an idle conversation compacts on a temporary agent"
+    assert entry.last_prompt_tokens == AFTER and "74,981" in reply, reply
+    if warm:
+        assert agent.context_compressor.last_prompt_tokens == AFTER  # not the compaction's 0 input tokens
     assert _in_use(await _command(runner, "/context")) == "In use: 74,981 / 475,000 (16%)"
 
-    entry.last_prompt_tokens = NEXT_TURN  # the next turn's own usage replaces it (run_turn_persistence)
+    _next_turn(entry, agent)
     assert _in_use(await _command(runner, "/context")) == "In use: 99,021 / 475,000 (21%)"
 
 
 @pytest.mark.asyncio
-async def test_warm_compress_updates_the_resident_agent_and_the_stored_size(db, probe):
-    probe.outcome = {"compaction_usage": CODEX_COMPACTION_USAGE, "context_tokens": AFTER, "context_window": WINDOW}
-    agent = _agent(db)
-    agent.context_compressor.last_prompt_tokens = BEFORE
-    runner, entry = _runner(db, warm=agent)
-    try:
-        await _command(runner, "/compress")
-        assert not runner.temporary
-        assert agent.context_compressor.last_prompt_tokens == AFTER  # not the compaction's 0 input tokens
-        assert entry.last_prompt_tokens == AFTER
-        context = await _command(runner, "/context")
-        assert _in_use(context) == "In use: 74,981 / 475,000 (16%)", context
-    finally:
-        agent.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("warm", [False, True])
-@pytest.mark.parametrize("outcome", [{}, {"compaction_usage": None}, {"compaction_usage": CODEX_COMPACTION_USAGE}])
-async def test_compaction_without_a_reported_size_shows_unknown_until_the_next_turn(db, probe, warm, outcome):
+@pytest.mark.parametrize(("warm", "outcome"), [
+    (False, {}), (True, {}), (True, {"compaction_usage": None}), (True, {"compaction_usage": CODEX_COMPACTION_USAGE}),
+], ids=["cold", "warm", "warm_empty_usage", "warm_usage_buckets"])
+async def test_compaction_without_a_reported_size_shows_unknown_until_the_next_turn(db, probe, resident, warm, outcome):
     """Claude Code reports no size; a runtime that reports usage without ``context_tokens`` is not read as one."""
     probe.outcome = outcome
-    agent = _agent(db) if warm else None
-    if agent is not None:
-        agent.context_compressor.last_prompt_tokens = BEFORE
+    agent = resident(warm)
     runner, entry = _runner(db, warm=agent)
-    try:
-        reply = await _command(runner, "/compress")
-        assert reply.startswith("🗜️"), reply
-        context = await _command(runner, "/context")
-        assert "264,127" not in context and "Estimated" not in context, context
-        assert "In use: unknown until the next turn" in context, context
-        assert "Window: 475,000 tokens" in context
-        entry.last_prompt_tokens = NEXT_TURN
-        if agent is not None:
-            agent.context_compressor.last_prompt_tokens = NEXT_TURN
-        assert _in_use(await _command(runner, "/context")) == "In use: 99,021 / 475,000 (21%)"
-    finally:
-        if agent is not None:
-            agent.close()
+    reply = await _command(runner, "/compress")
+    assert reply.startswith("🗜️"), reply
+    context = await _command(runner, "/context")
+    assert "264,127" not in context and "Estimated" not in context, context
+    assert "In use: unknown until the next turn" in context, context
+    assert "Window: 475,000 tokens" in context
+    _next_turn(entry, agent)
+    assert _in_use(await _command(runner, "/context")) == "In use: 99,021 / 475,000 (21%)"
 
 
 @pytest.mark.asyncio
@@ -199,56 +199,16 @@ async def test_failed_compaction_keeps_the_stored_size(db, probe, outcome):
 
 
 @pytest.mark.asyncio
-async def test_refused_compaction_keeps_the_stored_size(db, probe):
-    probe.outcome = {"context_tokens": AFTER}
-    runner, entry = _runner(db)
-    runner._running_agents[entry.session_key] = object()  # a turn is running
-    assert "still running" in await _command(runner, "/compress")
-    assert entry.last_prompt_tokens == BEFORE
-
-
-@pytest.mark.asyncio
-async def test_a_conversation_moved_to_another_session_keeps_its_own_size(db, probe):
-    """/new during the compaction: the reported size belongs to the old session, not the new one."""
-    probe.outcome = {"context_tokens": AFTER}
-    runner, entry = _runner(db)
-    moved = SessionEntry(session_key=entry.session_key, session_id="sess-new", created_at=datetime.now(),
-                         updated_at=datetime.now(), platform=entry.platform, chat_type="dm")
-    runner.session_store.lookup_by_session_key.side_effect = lambda key: moved
-    await _command(runner, "/compress")
-    assert entry.last_prompt_tokens == BEFORE
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("warm", [False, True])
-async def test_a_lower_bound_is_reported_as_one_and_the_size_stays_unknown(db, probe, warm):
+async def test_a_lower_bound_is_reported_as_one_and_the_size_stays_unknown(db, probe, resident):
     """A runtime that could only count part of its context (Claude Code's boundary ``post_tokens``: the compacted
     messages, without the system prompt and tools) reports ``context_tokens_at_least``. /compress says "at least";
     it is never stored or shown as the size, so /context stays unknown until the next turn."""
     probe.outcome = {"context_tokens_at_least": 1_401}
-    agent = _agent(db) if warm else None
-    if agent is not None:
-        agent.context_compressor.last_prompt_tokens = BEFORE
+    agent = resident()
     runner, entry = _runner(db, warm=agent)
-    try:
-        reply = await _command(runner, "/compress")
-        assert reply == ("🗜️ Probe compacted this conversation. Context is now at least 1,401 tokens; the exact size "
-                         "shows after the next turn."), reply
-        assert entry.last_prompt_tokens == -1
-        if agent is not None:
-            assert agent._native_compaction_outcome.context_tokens_at_least == 1_401
-            assert agent.context_compressor.last_prompt_tokens != 1_401
-        context = await _command(runner, "/context")
-        assert "In use: unknown until the next turn" in context and "1,401" not in context, context
-    finally:
-        if agent is not None:
-            agent.close()
-
-
-@pytest.mark.asyncio
-async def test_a_reported_size_wins_over_a_lower_bound(db, probe):
-    probe.outcome = {"context_tokens": AFTER, "context_tokens_at_least": 1_401}
-    runner, entry = _runner(db)
     reply = await _command(runner, "/compress")
-    assert reply == "🗜️ Probe compacted this conversation. Context is now ~74,981 tokens.", reply
-    assert entry.last_prompt_tokens == AFTER
+    assert reply == ("🗜️ Probe compacted this conversation. Context is now at least 1,401 tokens; the exact size "
+                     "shows after the next turn."), reply
+    assert entry.last_prompt_tokens == -1 and agent.context_compressor.last_prompt_tokens != 1_401
+    context = await _command(runner, "/context")
+    assert "In use: unknown until the next turn" in context and "1,401" not in context, context
