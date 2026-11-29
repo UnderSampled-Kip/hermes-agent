@@ -82,6 +82,7 @@ class ScriptedAgent:
         self._scripted_session, self.pending, self.stopped, self.on_closed, self.silent_for = object(), [], [], None, 0.0
         self.turn_running, self.heard = False, []
         self._session_db, self._active_children, self._active_children_lock = self.db, [], threading.Lock()
+        self._persist_disabled = False
         self.prefill_messages, self.request_overrides, self.api_key, self.disabled_toolsets = None, {}, "k", []
         self.db.create_session(self.session_id, "subagent", model=self.model, parent_session_id=self._parent_session_id)
         world.built.append(self)
@@ -1009,7 +1010,7 @@ def routes(one):
     provider.options = dict(Provider.options)
     with patch("tools.delegate_tool_routes._active_provider", return_value=provider), \
             patch("agent.delegation_registry.configured_backend", return_value=provider.name), \
-            patch("agent.delegation_backends.session_delegation_config", side_effect=lambda c, _p: c):
+            patch("agent.delegation_backends.pinned_backend", return_value=""):
         yield provider
 
 
