@@ -55,11 +55,8 @@ async def subagent_control(connection, ref, params, *, steer):
         from agent.interrupt_compat import request_hard_interrupt
         return {'found': child is not None and bool(request_hard_interrupt(child, f'Interrupted via Desktop ({sub})')),
                 'subagent_id': sub}
-    from agent.subagents import registry
-    with registry._active_subagents_lock:  # linearized with the child's final steer drain
-        record = registry._active_subagents.get(sub)
-        queued = bool(child is not None and record and record.get('agent') is child and record.get('accepting_steer')
-                      and child.steer(params['text']))
+    from agent.subagents.registry import steer_subagent
+    queued = child is not None and steer_subagent(sub, params['text'])
     return {'status': 'queued' if queued else 'rejected', 'subagent_id': sub, 'text': params['text']}
 
 

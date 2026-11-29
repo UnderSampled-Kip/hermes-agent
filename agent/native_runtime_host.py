@@ -10,7 +10,8 @@ agent facade, and it grows only with a consumer.
 The plugin's session object (stored in the ``session_attr`` slot through ``NativeHost.session``) answers ``close()``,
 ``is_closed``, ``pending_work()``, ``request_interrupt()``, ``send(text, *, external=False)``, ``release(on_closed)`` and
 ``idle_seconds()``; the host's lifecycle paths (release, close, unload guard, interrupt, send) use only those, plus the
-optional ``release_native`` primitive.
+optional ``release_native`` primitive. A session that holds accepted text until a boundary of its
+turn also answers ``undelivered_steers()``.
 """
 from __future__ import annotations
 
