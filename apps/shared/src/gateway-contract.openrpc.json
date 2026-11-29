@@ -21616,6 +21616,106 @@
         "title": "GroupsStopResult",
         "type": "object"
       },
+      "GroupsSubscribeParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "room_id": {
+            "title": "Room Id",
+            "type": "string"
+          },
+          "since_seq": {
+            "default": 0,
+            "title": "Since Seq",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "room_id"
+        ],
+        "title": "GroupsSubscribeParams",
+        "type": "object"
+      },
+      "GroupsSubscribeResult": {
+        "additionalProperties": false,
+        "properties": {
+          "room_id": {
+            "title": "Room Id",
+            "type": "string"
+          },
+          "subscribed": {
+            "title": "Subscribed",
+            "type": "boolean"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/RoomEvent"
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "cursor": {
+            "title": "Cursor",
+            "type": "integer"
+          },
+          "latest_seq": {
+            "title": "Latest Seq",
+            "type": "integer"
+          },
+          "authority": {
+            "$ref": "#/components/schemas/RoomAuthority"
+          },
+          "pending_actions": {
+            "default": [],
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Pending Actions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "room_id",
+          "subscribed",
+          "events",
+          "cursor",
+          "latest_seq",
+          "authority"
+        ],
+        "title": "GroupsSubscribeResult",
+        "type": "object"
+      },
+      "GroupsUnsubscribeResult": {
+        "additionalProperties": false,
+        "properties": {
+          "room_id": {
+            "title": "Room Id",
+            "type": "string"
+          },
+          "unsubscribed": {
+            "title": "Unsubscribed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "room_id",
+          "unsubscribed"
+        ],
+        "title": "GroupsUnsubscribeResult",
+        "type": "object"
+      },
       "HandoffFailParams": {
         "additionalProperties": false,
         "properties": {
@@ -36926,6 +37026,33 @@
         "title": "RoomMemberInput",
         "type": "object"
       },
+      "RoomParams": {
+        "additionalProperties": false,
+        "description": "Any method addressed at one hosted room.",
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "room_id": {
+            "title": "Room Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "room_id"
+        ],
+        "title": "RoomParams",
+        "type": "object"
+      },
       "RoomTaskReceipt": {
         "additionalProperties": false,
         "properties": {
@@ -51368,6 +51495,42 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/GroupsRetryResult"
+        }
+      }
+    },
+    {
+      "name": "groups.subscribe",
+      "summary": "Replay the room log after since_seq and push every later committed event of this room to the connection as a groups.event frame ({room_id, event}); overflow ends the subscription with one groups.replay_gap frame. pending_actions lists approvals already waiting; later changes are pushed as groups.pending_action frames ({room_id, member_id, action|null}), live state that is not in the log. Subscriptions live only as long as the connection.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/GroupsSubscribeParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GroupsSubscribeResult"
+        }
+      }
+    },
+    {
+      "name": "groups.unsubscribe",
+      "summary": "Drop this connection's subscription to one room.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/RoomParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GroupsUnsubscribeResult"
         }
       }
     },

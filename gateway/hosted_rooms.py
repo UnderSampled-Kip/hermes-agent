@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 from dataclasses import fields, replace
@@ -863,6 +864,31 @@ def rename_room(
     return store.hosted_rooms.rename_room(placement=placement, room_id=room_id, event_id=event_id, name=name, now=now)
 
 
+_event_listeners: list[Callable[[str, dict[str, Any]], None]] = []
+
+
+def store_key(store: Persistence, placement: HostedPlacement) -> str:
+    """The identity listeners see for the records ``placement`` names in ``store``'s install (a profile's own hosted
+    records, or the install-wide shared ones), so a subscriber matches only events of the store it reads."""
+    return f"{Path(store.scope.profile_dir).resolve()}#{placement}"
+
+
+def add_event_listener(listener: Callable[[str, dict[str, Any]], None]) -> Callable[[], None]:
+    """Register ``listener(store_key, event)`` (:func:`store_key`) for every NEW event after its transaction commits (never for an
+    idempotent repeat). Listeners run on the writer's thread and must not block or raise; a failing listener is
+    logged and skipped. Returns the function that unregisters it."""
+    _event_listeners.append(listener)
+    return lambda: _event_listeners.remove(listener) if listener in _event_listeners else None
+
+
+def _publish_committed(db_path: DbPath, event: dict[str, Any]) -> None:
+    for listener in tuple(_event_listeners):
+        try:
+            listener(str(db_path), event)
+        except Exception:
+            logging.getLogger(__name__).warning("hosted room event listener failed", exc_info=True)
+
+
 def append_event(
     store: Persistence, *, placement: HostedPlacement, room_id: Any, event_id: Any, kind: Any, actor: Any,
     payload: Any, authority_gateway_id: Any = None, authority_epoch: Any = None, now: float | None = None,
@@ -885,11 +911,14 @@ def append_event(
         raise HostedRoomError("payload must be an object")
     _payload_json(payload)
     now = _now(now)
-    return store.hosted_rooms.append_event(
+    event = store.hosted_rooms.append_event(
         placement=placement, room_id=room_id, event_id=event_id, kind=kind, actor=normalized_actor, payload=payload,
         authority_gateway_id=authority_gateway_id, authority_epoch=authority_epoch,
         expected_latest_seq=expected_latest_seq, now=now,
         **({'control_reserve': True} if control_reserve else {}))
+    if not event.get("idempotent"):
+        _publish_committed(store_key(store, placement), event)  # the store's append committed: the event is durable
+    return event
 
 
 def probe_hosted_room(store: Persistence, *, placement: HostedPlacement, room_id: Any) -> bool:

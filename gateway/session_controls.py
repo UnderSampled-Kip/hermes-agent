@@ -1028,6 +1028,8 @@ class AuthorityConnection:
         for sibling in self._siblings.values():
             await sibling.close()
         self._siblings.clear()
+        from gateway.session_group_controls import release_room_subscriptions
+        release_room_subscriptions(self)
         from gateway.session_llm_oneshot import forget
         forget(self)  # nobody is left to read its one-shot replies
         # Deletion may already have evicted a subscribed session; its membership died

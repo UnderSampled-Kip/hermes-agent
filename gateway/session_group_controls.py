@@ -17,6 +17,8 @@ GROUP_METHODS = {
     'groups.list': 'session:read',
     'groups.state': 'session:read',
     'groups.log': 'session:read',
+    'groups.subscribe': 'session:read',
+    'groups.unsubscribe': 'session:read',
     'groups.create': 'session:control',
     'groups.rename': 'session:control',
     'groups.context': 'session:control',
@@ -38,6 +40,8 @@ _FIELDS = {
     'groups.list': {'limit', 'offset', 'include_disbanded'},
     'groups.state': {'room_id', 'include_disbanded'},
     'groups.log': {'room_id', 'since_seq', 'limit', 'include_disbanded'},
+    'groups.subscribe': {'room_id', 'since_seq'},
+    'groups.unsubscribe': {'room_id'},
     'groups.create': {'room_id', 'name', 'members'},
     'groups.rename': {'room_id', 'event_id', 'name'},
     'groups.context': {'room_id', 'event_id', 'purpose', 'notes', 'routing', 'lead_member_id'},
@@ -88,6 +92,8 @@ async def dispatch_group_control(connection, method, params):
         with _profile_runtime_scope(home):
             if method == 'profiles.list':
                 return _profiles(authority, actor, home, supplied, siblings)
+            if method in ('groups.subscribe', 'groups.unsubscribe'):
+                return _subscription(connection, authority, actor, method, supplied)
             try:
                 if method in peers.TARGET_METHODS:
                     return peers.dispatch_target(authority, method, supplied)
@@ -598,3 +604,104 @@ def _discovered_profile_meta(name, meta_path):
         meta = {}
     _PROFILE_META_CACHE[str(meta_path)] = (raw, meta)
     return meta
+
+
+# --- room event subscription -------------------------------------------------------------------
+# A connection that asked for a room receives every NEW committed event of that room as a pushed
+# ``groups.event`` frame, in commit order per room (``hosted_rooms.add_event_listener`` runs after the
+# append transaction closed). ``groups.subscribe`` returns the replay since ``since_seq`` and registers the
+# subscription BEFORE reading it, so nothing committed in between is lost; a frame the replay also carries
+# is a duplicate the client drops by ``seq``. A peer whose bounded backlog overflows is detached and gets one
+# ``groups.replay_gap`` frame: it re-subscribes from its cursor. Nothing is persisted here; a restart ends
+# every subscription (the client reconnects and replays from its saved cursor).
+
+_SUBSCRIPTIONS = {}  # (id(connection), room_id) -> (db_path, FanoutTransport)
+_SUBSCRIPTIONS_LOCK = __import__('threading').Lock()
+_LISTENER_REMOVER = None
+_PENDING_LISTENING = weakref.WeakSet()  # room services with our pending-action listener
+
+
+def _frame(room_id, kind, payload):
+    return {'jsonrpc': '2.0', 'method': 'event',
+            'params': {'type': kind, 'session_id': f'room:{room_id}', 'payload': payload}}
+
+
+def _on_committed_room_event(db_path, event):
+    room_id = event.get('room_id')
+    with _SUBSCRIPTIONS_LOCK:
+        targets = [fan for (_cid, rid), (path, fan) in _SUBSCRIPTIONS.items()
+                   if rid == room_id and path == db_path]
+    for fan in targets:
+        def gap(_transport, room_id=room_id, seq=event.get('seq')):
+            return _frame(room_id, 'groups.replay_gap', {'room_id': room_id, 'latest_seq': seq})
+        fan.write(_frame(room_id, 'groups.event', {'room_id': room_id, 'event': event}), overflow=gap)
+
+
+def _pending_action_listener(db_path):
+    """``HostedRoomService.add_pending_listener`` callback: an approval appearing or clearing is live driver
+    state (not a committed room event), pushed as ``groups.pending_action`` to the room's subscribers."""
+    def on_pending(room_id, member_id, action):
+        with _SUBSCRIPTIONS_LOCK:
+            targets = [fan for (_cid, rid), (path, fan) in _SUBSCRIPTIONS.items()
+                       if rid == room_id and path == db_path]
+        for fan in targets:
+            def gap(_transport, room_id=room_id):
+                return _frame(room_id, 'groups.replay_gap', {'room_id': room_id, 'latest_seq': None})
+            fan.write(_frame(room_id, 'groups.pending_action',
+                             {'room_id': room_id, 'member_id': member_id, 'action': action}), overflow=gap)
+    return on_pending
+
+
+def release_room_subscriptions(connection):
+    """Drop every room subscription of a closing connection."""
+    with _SUBSCRIPTIONS_LOCK:
+        keys = [key for key in _SUBSCRIPTIONS if key[0] == id(connection)]
+        fans = [_SUBSCRIPTIONS.pop(key)[1] for key in keys]
+    for fan in fans:
+        fan.close()
+
+
+def _subscription(connection, authority, actor, method, params):
+    from gateway import hosted_rooms as rooms
+    from tui_gateway.transport import FanoutTransport
+    global _LISTENER_REMOVER
+    room_id = params.get('room_id')
+    service = getattr(authority, 'hosted_room_service', None)
+    authorize = getattr(service, 'authorize_room', None)
+    if service is None or authorize is None:
+        raise AuthorityRefusal('runtime_coordination_required')
+    authorize(actor.subject, room_id)
+    key = (id(connection), room_id)
+    if method == 'groups.unsubscribe':
+        with _SUBSCRIPTIONS_LOCK:
+            entry = _SUBSCRIPTIONS.pop(key, None)
+        if entry is not None:
+            entry[1].close()
+        return {'room_id': room_id, 'unsubscribed': entry is not None}
+    since_seq = params.get('since_seq', 0)
+    db_path = rooms.store_key(service.store, service.placement)
+    with _SUBSCRIPTIONS_LOCK:
+        if _LISTENER_REMOVER is None:
+            _LISTENER_REMOVER = rooms.add_event_listener(_on_committed_room_event)
+        if service not in _PENDING_LISTENING:
+            service.add_pending_listener(_pending_action_listener(db_path))
+            _PENDING_LISTENING.add(service)
+        replaced = _SUBSCRIPTIONS.pop(key, None)
+        fan = FanoutTransport()
+        fan.attach(connection.transport)
+        _SUBSCRIPTIONS[key] = (db_path, fan)
+    if replaced is not None:
+        replaced[1].close()
+    events, cursor = [], since_seq
+    while True:  # replay is bounded per page by the log; keep reading until caught up
+        page = rooms.read_events(service.store, placement=service.placement, room_id=room_id, since_seq=cursor,
+                                 limit=rooms.MAX_LOG_LIMIT)
+        events.extend(page['events'])
+        cursor = page['cursor']
+        if not page['has_more']:
+            break
+    # Live approvals already waiting when the subscriber attached (later changes arrive as frames; the
+    # listener is registered before this read, so a change in between is a duplicate, never a loss).
+    pending = [dict(a) for a in service.status(room_id).get('pending_actions', ()) if a.get('kind') == 'approval']
+    return {'room_id': room_id, 'subscribed': True, 'events': events, 'cursor': cursor,
+            'latest_seq': page['latest_seq'], 'authority': page['authority'], 'pending_actions': pending}

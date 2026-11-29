@@ -120,6 +120,8 @@ def _discussion_limits(root: Path) -> discussion.DiscussionLimits:
         logger.warning("ignoring hosted_rooms.discussion in %s/config.yaml: %s", root, exc)
         return discussion.DiscussionLimits()
 
+logger = logging.getLogger(__name__)
+
 
 def _hosted_room_turn_timeout_seconds() -> float:
     try:
@@ -206,6 +208,7 @@ class HostedRoomService:
         # lock: nothing is called while holding it, so Desktop's room status never waits behind a
         # room's preparation, which holds ``_policy_lock`` across its log and checkpoint work.
         self._state_lock = threading.Lock()
+        self._pending_listeners: list[Callable[[str, str, Mapping[str, Any] | None], None]] = []
         self.policy_checkpoint = HostedRoomPolicyCheckpoint(
             self.store, placement=self.placement,
             # Every Continue grants one more budget, so one discussion's projection holds up to that many.
@@ -616,13 +619,43 @@ class HostedRoomService:
         hosted_room_links.mark_room_link_status(
             self.store, placement=self.placement, room_id=room_id, member_id=member_id, status=status)
 
+    def add_pending_listener(
+        self, listener: Callable[[str, str, Mapping[str, Any] | None], None]) -> Callable[[], None]:
+        """Register ``listener(room_id, member_id, action_or_None)`` for every change of a member's pending
+        action (an approval appearing, or being cleared). It runs on the reporting thread after the change
+        is visible in ``status()``, must not block, and a raising listener is logged and skipped. Pending
+        actions are live driver state, not committed room events: a late subscriber reads ``status()``."""
+        with self._policy_lock:
+            self._pending_listeners.append(listener)
+
+        def remove() -> None:
+            with self._policy_lock:
+                if listener in self._pending_listeners:
+                    self._pending_listeners.remove(listener)
+        return remove
+
+    def _publish_pending_action(
+        self, room_id: str, member_id: str, action: Mapping[str, Any] | None) -> None:
+        with self._policy_lock:
+            listeners = tuple(self._pending_listeners)
+        for listener in listeners:
+            try:
+                listener(room_id, member_id, action)
+            except Exception:
+                logger.warning("hosted room pending-action listener failed", exc_info=True)
+
     def _set_pending_action(
         self, room_id: str, member_id: str, action: Mapping[str, Any] | None) -> None:
         with self._policy_lock, self._state_lock:
             if action is None:
-                self._pending_actions.pop((room_id, member_id), None)
+                changed = self._pending_actions.pop((room_id, member_id), None) is not None
             else:
-                self._pending_actions[(room_id, member_id)] = {**action, "member_id": member_id}
+                stored = {**action, "member_id": member_id}
+                changed = self._pending_actions.get((room_id, member_id)) != stored
+                self._pending_actions[(room_id, member_id)] = stored
+        if changed:
+            self._publish_pending_action(
+                room_id, member_id, None if action is None else {**action, "member_id": member_id})
 
     @contextlib.contextmanager
     def disbanding(self, room_id: str):
@@ -1154,8 +1187,11 @@ class HostedRoomService:
                 route, client, action, task_id=task_id, execution_generation=execution_generation,
                 request_id=requested_approval_id, choice=choice)
             with self._policy_lock, self._state_lock:
-                if matches(self._pending_actions.get(key)):
+                resolved = matches(self._pending_actions.get(key))
+                if resolved:
                     self._pending_actions.pop(key, None)
+        if resolved:
+            self._publish_pending_action(room_id, member_id, None)
         self.runtime.wakeup()
         return result
 

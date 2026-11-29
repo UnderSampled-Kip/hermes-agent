@@ -17,7 +17,8 @@ from .base import JsonValue, Params, Result
 from .common import McpServerStatus, OpenModel, PlanGauge, ProfileParams, ProjectRef, Usage
 from .events import SkinPayload
 from .groups_bot_relay import (
-    GroupsPeerInviteResult, GroupsPeerRegisterResult, GroupsPeerRevokeResult, RoomParams, RoomTaskReceipt,
+    GroupsPeerInviteResult, GroupsPeerRegisterResult, GroupsPeerRevokeResult, RoomAuthority, RoomEvent, RoomParams,
+    RoomTaskReceipt,
 )
 from .prompt_voice import ClarifyLockParams, ClarifyLockResult
 from .registry import canonical_method, canonical_namespace, method
@@ -697,4 +698,39 @@ canonical_method("groups.peer.register", params=CanonicalGroupsPeerRegisterParam
 
 
 # Shared-name overrides load after the authority-only value shapes above.
+
+# ── groups.subscribe / unsubscribe ────────────────────────────────────────────────────────────
+
+
+class GroupsSubscribeParams(RoomParams):
+    since_seq: int = 0
+
+
+class GroupsSubscribeResult(Result):
+    room_id: str
+    subscribed: bool
+    events: list[RoomEvent]
+    cursor: int
+    latest_seq: int
+    authority: RoomAuthority
+    pending_actions: list[dict[str, JsonValue]] = []
+
+
+canonical_method("groups.subscribe", params=GroupsSubscribeParams, result=GroupsSubscribeResult,
+       doc="Replay the room log after since_seq and push every later committed event of this room to the "
+           "connection as a groups.event frame ({room_id, event}); overflow ends the subscription with one "
+           "groups.replay_gap frame. pending_actions lists approvals already waiting; later changes are pushed "
+           "as groups.pending_action frames ({room_id, member_id, action|null}), live state that is not in the "
+           "log. Subscriptions live only as long as the connection.")
+
+
+class GroupsUnsubscribeResult(Result):
+    room_id: str
+    unsubscribed: bool
+
+
+canonical_method("groups.unsubscribe", params=RoomParams, result=GroupsUnsubscribeResult,
+       doc="Drop this connection's subscription to one room.")
+
+
 from . import canonical_sessions, canonical_projections, canonical_stored_reads

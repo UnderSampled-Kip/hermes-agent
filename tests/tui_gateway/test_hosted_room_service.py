@@ -952,6 +952,8 @@ def test_local_pending_approval_requires_exact_task_generation_and_request(
         clock=time.time,
     )
     task = driver.get_task(store, task["identity"], placement="profile")
+    seen = []
+    service.add_pending_listener(lambda room_id, member_id, action: seen.append((room_id, member_id, action)))
     service.runtime._report_pending_action(
         task,
         session_id="ops-session",
@@ -966,6 +968,7 @@ def test_local_pending_approval_requires_exact_task_generation_and_request(
     action = service.status("room-1")["pending_actions"][0]
     assert action["member_id"] == "ops"
     assert action["approval"]["choices"] == ["once", "deny"]
+    assert seen == [("room-1", "ops", action)]
     with pytest.raises(RuntimeError, match="no longer pending"):
         service.approve_room_task(
             "room-1",
@@ -986,6 +989,9 @@ def test_local_pending_approval_requires_exact_task_generation_and_request(
     ) == {"resolved": 1}
     assert rpc.approvals == [("ops-session", "approval-1", "once")]
     assert service.status("room-1")["pending_actions"] == []
+    assert seen[-1] == ("room-1", "ops", None) and len(seen) == 2
+    service._set_pending_action("room-1", "ops", None)  # nothing pending: no duplicate clear
+    assert len(seen) == 2
 
 
 def test_headless_room_publishes_peer_member_reply_without_desktop_transport(
