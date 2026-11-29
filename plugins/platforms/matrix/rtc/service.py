@@ -125,6 +125,7 @@ class Call:
     published: bool = False  # our membership (or its delayed leave) is on the homeserver
     left: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    pending: dict[str, str] = field(default_factory=dict)  # handed-off request id -> the consumer's delegation id
 
     def summary(self) -> dict[str, Any]:
         return {"call_id": self.call_id, "room_id": self.room_id, "peer": self.controller, "state": self.state,
@@ -471,17 +472,28 @@ class MatrixRTCService:
                 room.pop(me, None)
 
     # ── voice ↔ Hermes bridge ──────────────────────────────────────────────────────────────────
-    def note_outbound(self, room_id: str, text: str) -> None:
-        """Tee text Hermes sends to a room with a live call so the voice consumer can speak it."""
-        call = self.calls.get(room_id)
-        if call and call.state in {"calling", "active"} and call.consumer and call.delegations and text:
-            self._spawn(call, self._send_consumer(call, {"type": "reply", "text": text[:8000], "final": False}))
+    def _pending_call(self, request_id: str) -> Optional[Call]:
+        """The live call still waiting for the handed-off request ``request_id``. Correlation is by request, never
+        by room: nothing else the DM says (other conversation, approval cards, background notices) and nothing
+        after the call ended or the request finished can reach the call's audio."""
+        for call in self.calls.values():
+            if request_id in call.pending and call.state in {"calling", "active"} and call.consumer:
+                return call
+        return None
 
-    def note_turn_complete(self, room_id: str, ok: bool) -> None:
-        """A voice request's Hermes turn finished: its last reply is the answer the voice should speak."""
-        call = self.calls.get(room_id)
-        if call and call.state in {"calling", "active"} and call.consumer:
-            self._spawn(call, self._send_consumer(call, {"type": "turn_done", "ok": bool(ok)}))
+    def note_reply(self, request_id: str, text: str) -> None:
+        """The handed-off request's turn sent (or edited) its answer: the voice may speak it."""
+        call = self._pending_call(request_id)
+        if call and text:
+            self._spawn(call, self._send_consumer(call, {"type": "reply", "text": text[:8000], "final": False,
+                                                         "request": call.pending[request_id]}))
+
+    def note_turn_complete(self, request_id: str, ok: bool) -> None:
+        """The handed-off request's turn finished: its last reply is the answer the voice should speak."""
+        call = self._pending_call(request_id)
+        if call:
+            delegation = call.pending.pop(request_id)
+            self._spawn(call, self._send_consumer(call, {"type": "turn_done", "ok": bool(ok), "request": delegation}))
 
     async def _consume(self, call: Call, consumer: ConsumerSession) -> None:
         async for message in consumer.messages():
@@ -489,13 +501,8 @@ class MatrixRTCService:
                 return
             kind = message.get("type")
             if kind == "delegate" and isinstance(message.get("text"), str) and message["text"].strip():
-                call.delegations += 1
-                try:
-                    await self.host._rtc_deliver_voice_request(
-                        call.room_id, call.controller, message["text"][:4000], str(message.get("context") or "")[:6000])
-                except Exception as exc:
-                    logger.warning("Matrix RTC: voice request delivery failed: %s", exc)
-                    await self._send_consumer(call, {"type": "reply", "text": "I couldn't pass that to Hermes."})
+                await self._handoff(call, message["text"][:4000], str(message.get("context") or "")[:6000],
+                                    str(message.get("id") or "")[:200])
             elif kind == "hangup":
                 await self._end(call, str(message.get("reason") or "consumer ended the call")[:200])
                 return
@@ -505,6 +512,35 @@ class MatrixRTCService:
                 logger.info("Matrix RTC: consumer %s for call %s", kind, call.call_id)
         if call.state != "ended" and consumer is call.consumer:
             await self._end(call, "consumer exited")
+
+    async def _handoff(self, call: Call, text: str, context: str, delegation_id: str = "") -> None:
+        """Delegated work goes to the controller's existing DM text session, attributed to this call and its
+        authenticated participants. The voice layer itself never approves or operates anything; the DM session
+        does the work under its normal dispatch, Matrix approval cards and delegate review."""
+        if not any(m.user_id == call.controller for m in self._participants(call)):
+            await self._send_consumer(call, {"type": "reply", "text": (
+                "I can only hand work to Kip's text conversation while the person who brought me in is on the call.")})
+            return
+        try:
+            room = await self.host._rtc_handoff_room(call.controller, call.room_id)
+        except Exception as exc:
+            logger.warning("Matrix RTC: could not resolve the handoff DM: %s", _safe(exc))
+            room = None
+        if not room:
+            await self._send_consumer(call, {"type": "reply", "text": (
+                "I can't hand that to Kip's text conversation: there is no direct chat with the person who "
+                "brought me into this call.")})
+            return
+        participants = sorted({m.user_id for m in self._participants(call)} | {call.controller})
+        request_id = f"rtc-{uuid.uuid4().hex}"
+        call.pending[request_id], call.delegations = delegation_id, call.delegations + 1
+        try:
+            await self.host._rtc_deliver_voice_request(room, call.controller, text, context, call_room=call.room_id,
+                                                       participants=participants, request_id=request_id)
+        except Exception as exc:
+            call.pending.pop(request_id, None)
+            logger.warning("Matrix RTC: voice request delivery failed: %s", _safe(exc))
+            await self._send_consumer(call, {"type": "reply", "text": "I couldn't pass that to Hermes."})
 
     # ── internals ──────────────────────────────────────────────────────────────────────────────
     def _check_live(self, call: Call) -> None:
@@ -585,6 +621,7 @@ class MatrixRTCService:
         if call.state == "ended":
             return
         call.state, call.ended_reason = "ended", reason
+        call.pending.clear()  # answers arriving after hangup are never spoken (not even into a later call)
         logger.info("Matrix RTC: call %s in %s ended (%s)", call.call_id, call.room_id, reason)
         current = asyncio.current_task()
         for task in call.tasks:
