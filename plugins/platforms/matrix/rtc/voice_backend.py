@@ -40,12 +40,13 @@ PROVIDERS: dict[str, dict[str, Any]] = {
     "phonic": {
         "impl": "plugins.platforms.matrix.rtc.phonic:PhonicVoice",
         "models": {"phonic-1.1": "voice agent", "phonic-1": "voice agent"},
-        "default_model": "phonic-1.1", "default_voice": "stella",
+        # The voice and speed of the ``kip`` agent on Alex's Phonic account (read-only), as defaults.
+        "default_model": "phonic-1.1", "default_voice": "stella", "default_speed": 1.2, "options": ("speed",),
     },
     "gpt-live-direct": {
         "impl": "plugins.platforms.matrix.rtc.gpt_live_direct:DirectGptLive",
         "models": {"gpt-live-1.1-codex": "voice model", "gpt-live-1-codex": "voice model"},
-        "default_model": "gpt-live-1.1-codex", "default_voice": "",  # the ChatGPT account's voice setting
+        "default_model": "gpt-live-1.1-codex", "default_voice": "",  # empty: the ChatGPT account's own voice
     },
     "codex-app-server": {"impl": None, "models": {}, "default_model": "", "default_voice": ""},
 }
@@ -85,7 +86,8 @@ def media(name: str) -> str:
     return _impl(name).MEDIA
 
 
-def create(name: str, *, model: str = "", voice: str = "") -> Any:
-    """A new session object of the backend ``name`` (its default model and voice when not given)."""
+def create(name: str, *, model: str = "", voice: str = "", speed: Optional[float] = None) -> Any:
+    """A new session object of the backend ``name`` (its defaults where not given; options it lacks are not passed)."""
     spec = PROVIDERS[name]
-    return _impl(name)(model=model or spec["default_model"], voice=voice or spec["default_voice"])
+    options = {"speed": speed or spec["default_speed"]} if "speed" in spec.get("options", ()) else {}
+    return _impl(name)(model=model or spec["default_model"], voice=voice or spec["default_voice"], **options)

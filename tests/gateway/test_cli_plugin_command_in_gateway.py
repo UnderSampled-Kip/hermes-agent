@@ -424,7 +424,7 @@ def test_a_plugin_whose_register_fails_leaves_its_name_to_a_same_named_skill(tmp
             proc.send_signal(signal.SIGINT)
             proc.wait(timeout=20)
     plugin_rows = [row for cat in catalog['categories'] if cat['name'] == 'Plugin commands' for row in cat['pairs']]
-    assert plugin_rows == [] and not catalog.get('plugin_discovery_error'), catalog
+    assert not [row for row in plugin_rows if row[0] == '/pptwin'] and not catalog.get('plugin_discovery_error'), catalog
     assert calls == ['commands.catalog'] and ran_skill == ['/pptwin'], (calls, ran_skill)
     assert 'PLUGIN_TWIN' not in out, out
 

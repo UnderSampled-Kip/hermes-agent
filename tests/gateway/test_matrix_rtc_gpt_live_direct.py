@@ -223,3 +223,20 @@ def test_phonic_is_the_default_of_two_backends_behind_the_interface():
     assert voice_backend.media("gpt-live-direct") == "webrtc" and voice_backend.media("phonic") == "pcm"
     with pytest.raises(KeyError):
         voice_backend.create("talk")
+
+
+def test_a_chosen_voice_goes_into_the_session_and_none_leaves_the_accounts():
+    """The per-session field Codex sent on this call until e2c31f625a (#63810): session.audio.output.voice."""
+    assert d.session_json("Base.", voice="maple")["audio"] == {"output": {"voice": "maple"}}
+    assert "audio" not in d.session_json("Base.")
+    http = _Http()
+    live = d.DirectGptLive(http_factory=lambda: http, credentials=lambda: dict(CREDS), voice="cove")
+    asyncio.run(live.open("Be brief.", offer_sdp="v=0"))
+    assert http.posts[0][1]["session"]["audio"]["output"]["voice"] == "cove"
+
+
+def test_the_voice_list_falls_back_to_codexs_built_in_list(monkeypatch):
+    monkeypatch.setattr(d, "_hermes_codex_credentials", lambda: {})
+    listed = d.account_voices()
+    assert listed["selected"] == "" and [v["id"] for v in listed["voices"]] == list(d.V3_VOICES)
+    assert "cove" in d.V3_VOICES and "maple" in d.V3_VOICES and len(d.V3_VOICES) == 26
