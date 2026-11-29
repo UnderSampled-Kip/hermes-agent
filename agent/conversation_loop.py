@@ -1574,6 +1574,7 @@ def _run_conversation_turn(
     try:
         native_result = runtime.run_turn(agent, **_native_turn(_ctx), progress=progress)
         if runtime.rate_limit_fallback and _activate_native_fallback(agent, _ctx, native_result):
+            progress.close()  # Native execution ended; its tools and late events do not belong to the fallback.
             # The same user turn continues on ordinary Hermes, keeping the runtime's projected rows and its failed
             # API calls in the turn's accounting.
             return get_runtime(DEFAULT_RUNTIME).run_turn(
