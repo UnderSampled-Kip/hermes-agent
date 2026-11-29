@@ -1,0 +1,703 @@
+"""MatrixRTC call control owned by the Matrix adapter (the single Matrix identity and crypto owner).
+
+The adapter's own mautrix client does everything Matrix-side: call membership state, ring
+notifications, the OpenID token for the SFU authorization service, and Olm-encrypted per-member media
+keys. A voice consumer only ever receives the scoped LiveKit join material and media keys (see
+:mod:`.consumer`). Calls are bound to one room and one authorized caller; nothing is auto-answered
+unless the caller is on the operator's explicit auto-accept list for a DM.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import json
+import logging
+import os
+import secrets
+import shlex
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Optional, Sequence
+from urllib.parse import urlparse
+
+from . import protocol as p
+from .consumer import ConsumerSession, launch_subprocess
+
+logger = logging.getLogger(__name__)
+
+RING_TIMEOUT_S = 60.0
+JOINED = frozenset({"joining", "calling", "active"})
+ALONE_GRACE_S = 8.0
+USE_KEY_DELAY_S = 1.0
+MEMBERSHIP_EXPIRES_MS = 60 * 60 * 1000
+REFRESH_EVERY_S = 20 * 60
+JWT_MIN_TTL_S = 60
+HTTP_TIMEOUT_S = 15
+
+
+class CallError(RuntimeError):
+    """A call action was refused or failed; the message is safe to show the caller."""
+
+
+@dataclass
+class RTCConfig:
+    enabled: bool = False
+    auto_accept_users: frozenset[str] = frozenset()
+    service_url: str = ""  # operator override of SFU discovery
+    consumer_command: tuple[str, ...] = ()
+    consumer_cwd: str = ""
+    ring_timeout_s: float = RING_TIMEOUT_S
+    allow_insecure_loopback: bool = False  # fixtures only: http://127.0.0.1 services
+    mode: str = "auto"  # auto (Matrix 2.0 when the homeserver supports sticky events) | matrix_2_0 | compatibility
+
+    @classmethod
+    def from_env(cls, extra: Optional[dict] = None) -> "RTCConfig":
+        extra = extra or {}
+
+        def get(name: str, key: str, default: Any = "") -> Any:
+            return os.environ.get(name, extra.get(key, default))
+
+        enabled = str(get("MATRIX_RTC", "rtc", "")).strip().lower() in {"1", "true", "yes", "on"}
+        users = get("MATRIX_RTC_AUTO_ACCEPT_USERS", "rtc_auto_accept_users", "")
+        if isinstance(users, str):
+            users = [u.strip() for u in users.split(",")]
+        command = get("MATRIX_RTC_CONSUMER_COMMAND", "rtc_consumer_command", "")
+        if isinstance(command, str):
+            command = shlex.split(command) if command.strip() else []
+        return cls(enabled=enabled, auto_accept_users=frozenset(u for u in users if u),
+                   service_url=str(get("MATRIX_RTC_SERVICE_URL", "rtc_service_url", "")).strip(),
+                   consumer_command=tuple(command), consumer_cwd=str(get("MATRIX_RTC_CONSUMER_CWD", "rtc_consumer_cwd", "")),
+                   ring_timeout_s=float(get("MATRIX_RTC_RING_TIMEOUT", "rtc_ring_timeout", RING_TIMEOUT_S) or RING_TIMEOUT_S),
+                   allow_insecure_loopback=str(get("MATRIX_RTC_ALLOW_LOOPBACK_HTTP", "rtc_allow_loopback_http", "")).lower()
+                   in {"1", "true", "yes"},
+                   mode=str(get("MATRIX_RTC_MODE", "rtc_mode", "auto") or "auto").strip().lower())
+
+
+@dataclass
+class Call:
+    room_id: str
+    peer_user: str  # the authorized caller/callee this call is bound to
+    direction: str  # "incoming" | "outgoing"
+    call_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    state: str = "ringing"  # ringing | joining | calling | active | ended
+    notification_event: str = ""
+    membership_event: str = ""
+    created_ts: int = 0
+    own_index: int = 0
+    own_key: bytes = b""
+    remote_keys: dict[str, dict[int, bytes]] = field(default_factory=dict)  # livekit identity -> index -> key
+    keyed_devices: set[tuple[str, str]] = field(default_factory=set)
+    consumer: Optional[ConsumerSession] = None
+    tasks: list[asyncio.Task] = field(default_factory=list)
+    ended_reason: str = ""
+    jwt_identity: str = ""
+    mode: str = p.MATRIX_2_0
+    member_id: str = ""
+    delay_id: str = ""
+    delegations: int = 0
+    reply_listeners: int = 0
+
+    def summary(self) -> dict[str, Any]:
+        return {"call_id": self.call_id, "room_id": self.room_id, "peer": self.peer_user, "state": self.state,
+                "direction": self.direction, "mode": self.mode, "remote_participants": sorted(self.remote_keys),
+                "consumer_pid": self.consumer.pid if self.consumer else None, "ended_reason": self.ended_reason}
+
+
+ConsumerFactory = Callable[[Call], Awaitable[ConsumerSession]]
+
+
+class MatrixRTCService:
+    """Per-adapter call controller. ``host`` is the MatrixAdapter (duck-typed for tests)."""
+
+    def __init__(self, host: Any, config: RTCConfig, *, consumer_factory: Optional[ConsumerFactory] = None,
+                 http: Any = None):
+        self.host = host
+        self.config = config
+        self._consumer_factory = consumer_factory
+        self._http = http
+        self.calls: dict[str, Call] = {}
+        self.members: dict[str, dict[tuple[str, str], p.Membership]] = {}
+        self._service_url: Optional[str] = None
+        self._lock = asyncio.Lock()
+        self._closing = False
+
+    # ── identity helpers ───────────────────────────────────────────────────────────────────────
+    @property
+    def client(self) -> Any:
+        return self.host._client
+
+    @property
+    def me(self) -> tuple[str, str]:
+        return str(self.client.mxid), str(self.client.device_id)
+
+    def _remote_members(self, room_id: str) -> list[p.Membership]:
+        now = int(time.time() * 1000)
+        me = self.me
+        return [m for k, m in self.members.get(room_id, {}).items() if k != me and m.active(now)]
+
+    # ── inbound Matrix events (registered on the adapter's client) ─────────────────────────────
+    async def on_member_event(self, evt: Any) -> None:
+        """Compatibility-mode membership: a ``org.matrix.msc3401.call.member`` state event."""
+        room_id, sender, state_key = str(evt.room_id), str(evt.sender), str(evt.state_key or "")
+        parsed = p.parse_membership(room_id, sender, state_key, _content_dict(evt), str(getattr(evt, "event_id", "") or ""),
+                                    int(getattr(evt, "timestamp", 0) or 0))
+        await self._membership_changed(room_id, sender, parsed, lambda m: m.mode == p.COMPATIBILITY and m.state_key == state_key)
+
+    async def on_rtc_member_event(self, evt: Any) -> None:
+        """Matrix 2.0 membership: a sticky ``org.matrix.msc4143.rtc.member`` event (decrypted if the room is)."""
+        room_id, sender = str(evt.room_id), str(evt.sender)
+        parsed, member_id = p.parse_rtc_membership(room_id, sender, _content_dict(evt), str(getattr(evt, "event_id", "") or ""),
+                                                   int(getattr(evt, "timestamp", 0) or 0))
+        if parsed is not None and not parsed.active():
+            return  # a sticky event replayed after its lifetime
+        await self._membership_changed(room_id, sender, parsed, lambda m: m.mode == p.MATRIX_2_0 and m.member_id == member_id)
+
+    async def _membership_changed(self, room_id: str, sender: str, parsed: Optional[p.Membership],
+                                  matches_leave: Callable[[p.Membership], bool]) -> None:
+        room = self.members.setdefault(room_id, {})
+        key, gone = None, []
+        if parsed is not None:
+            key = (parsed.user_id, parsed.device_id)
+            previous = room.get(key)
+            if previous is not None and previous.livekit_identity != parsed.livekit_identity:
+                gone.append(previous)  # same device re-joined under a new member id
+            room[key] = parsed
+        else:  # leave: drop the membership this event retracts
+            for k, m in list(room.items()):
+                if m.user_id == sender and matches_leave(m):
+                    key = k
+                    gone.append(room.pop(k))
+        if key is None or key == self.me:
+            return
+        call = self.calls.get(room_id)
+        if call is None or call.state == "ended":
+            return
+        if parsed is not None and parsed.active():
+            if call.state in JOINED:
+                await self._send_key_to(call, parsed)
+                if call.state == "calling" and parsed.user_id == call.peer_user:
+                    call.state = "active"
+                await self._push_members(call)
+        else:
+            for member in gone:
+                call.remote_keys.pop(member.livekit_identity, None)
+            call.keyed_devices.discard(key)
+            if call.state in JOINED:
+                await self._push_members(call)
+                if self._remote_members(room_id):
+                    await self._rotate_own_key(call)
+                else:
+                    self._spawn(call, self._hangup_if_alone(call))
+            elif call.state == "ringing" and key[0] == call.peer_user and not self._remote_members(room_id):
+                await self._end(call, "caller left before answer")
+
+    async def on_notification(self, evt: Any) -> None:
+        room_id, sender = str(evt.room_id), str(evt.sender)
+        content = _content_dict(evt)
+        if sender == self.me[0] or content.get("slot_id", p.SLOT_ID) != p.SLOT_ID or not p.notification_live(content):
+            return
+        if not await self._peer_allowed(room_id, sender):
+            logger.info("Matrix RTC: ignoring call notification from unauthorized %s in %s", sender, room_id)
+            return
+        async with self._lock:
+            existing = self.calls.get(room_id)
+            if existing is not None and existing.state != "ended":
+                return
+            call = Call(room_id=room_id, peer_user=sender, direction="incoming",
+                        notification_event=str(getattr(evt, "event_id", "") or ""))
+            self.calls[room_id] = call
+        logger.info("Matrix RTC: incoming call %s from %s in %s", call.call_id, sender, room_id)
+        self._spawn(call, self._ring_timeout(call))
+        if sender in self.config.auto_accept_users and await self.host._is_dm_room(room_id):
+            try:
+                await self.accept(room_id, requested_by=sender)
+            except CallError as exc:
+                logger.warning("Matrix RTC: auto-accept failed: %s", exc)
+        else:
+            await self._notice(room_id, "📞 Incoming call. Reply `!call accept` to answer or `!call hangup` to decline.")
+
+    async def on_decline(self, evt: Any) -> None:
+        call = self.calls.get(str(evt.room_id))
+        content = _content_dict(evt)
+        rel = content.get("m.relates_to") if isinstance(content.get("m.relates_to"), dict) else {}
+        if (call and call.direction == "outgoing" and call.state == "calling" and str(evt.sender) == call.peer_user
+                and rel.get("event_id") == call.notification_event):
+            await self._end(call, "declined")
+
+    async def on_keys(self, evt: Any) -> None:
+        """A decrypted ``io.element.call.encryption_keys`` to-device event."""
+        sender = str(evt.sender)
+        key = p.parse_keys(sender, _content_dict(evt))
+        if key is None:
+            return
+        call = self.calls.get(key.room_id)
+        if call is None or call.state not in JOINED:
+            return
+        member = self.members.get(key.room_id, {}).get((sender, key.device_id))
+        if member is None or not member.active():
+            logger.warning("Matrix RTC: dropping media key from %s/%s: not a call member", sender, key.device_id)
+            return
+        if member.mode == p.MATRIX_2_0 and key.member_id and key.member_id != member.member_id:
+            logger.warning("Matrix RTC: dropping media key for a stale membership of %s/%s", sender, key.device_id)
+            return
+        sender_key = getattr(evt, "sender_key", None)
+        crypto = getattr(self.client, "crypto", None)
+        device = None
+        if crypto is not None and sender_key:
+            with contextlib.suppress(Exception):
+                device = await crypto.get_or_fetch_device_by_key(sender, sender_key)
+        if device is None or str(device.device_id) != key.device_id:
+            logger.warning("Matrix RTC: dropping media key: Olm sender device does not match claimed %s/%s",
+                           sender, key.device_id)
+            return
+        identity = member.livekit_identity
+        call.remote_keys.setdefault(identity, {})[key.index] = key.key
+        if call.consumer and call.state != "joining":
+            await call.consumer.send({"type": "key", "identity": identity, "index": key.index, "key": _b64(key.key)})
+
+    # ── actions ────────────────────────────────────────────────────────────────────────────────
+    async def start_call(self, room_id: str, *, requested_by: str) -> dict[str, Any]:
+        """Place a call to the authorized ``requested_by`` in ``room_id`` (ring them, then join)."""
+        if not await self._peer_allowed(room_id, requested_by):
+            raise CallError("calls are only placed for authorized users in their DM rooms")
+        async with self._lock:
+            existing = self.calls.get(room_id)
+            if existing is not None and existing.state != "ended":
+                raise CallError(f"a call is already {existing.state} in this room")
+            call = Call(room_id=room_id, peer_user=requested_by, direction="outgoing", state="calling")
+            self.calls[room_id] = call
+        try:
+            await self._join(call)
+            call.notification_event = await self._send_event(
+                room_id, p.NOTIFICATION_EVENT, p.notification_content(call.membership_event, user_ids=(requested_by,)))
+        except Exception as exc:
+            await self._end(call, f"start failed: {_safe(exc)}")
+            raise CallError(f"could not start the call: {_safe(exc)}") from None
+        self._spawn(call, self._ring_timeout(call))
+        return call.summary()
+
+    async def accept(self, room_id: str, *, requested_by: str) -> dict[str, Any]:
+        call = self.calls.get(room_id)
+        if call is None or call.state != "ringing":
+            raise CallError("there is no ringing call in this room")
+        if requested_by != call.peer_user and requested_by != self.me[0]:
+            raise CallError("only the caller can accept this call")
+        try:
+            await self._join(call)
+        except Exception as exc:
+            await self._end(call, f"accept failed: {_safe(exc)}")
+            raise CallError(f"could not join the call: {_safe(exc)}") from None
+        return call.summary()
+
+    async def hangup(self, room_id: str, *, requested_by: str, reason: str = "hung up") -> dict[str, Any]:
+        call = self.calls.get(room_id)
+        if call is None or call.state == "ended":
+            raise CallError("there is no call in this room")
+        if requested_by not in {call.peer_user, self.me[0]}:
+            raise CallError("only the call's participant can end it")
+        await self._end(call, reason)
+        return call.summary()
+
+    def status(self, room_id: str) -> Optional[dict[str, Any]]:
+        call = self.calls.get(room_id)
+        return call.summary() if call else None
+
+    async def close(self) -> None:
+        self._closing = True
+        for call in list(self.calls.values()):
+            if call.state != "ended":
+                await self._end(call, "gateway shutting down")
+        if self._http is not None and getattr(self, "_owns_http", False):
+            await self._http.close()
+
+    async def cleanup_stale_memberships(self) -> None:
+        """After a (re)connect: leave any call membership this device still advertises without a live call."""
+        me = self.me
+        for room_id, room in list(self.members.items()):
+            mine = room.get(me)
+            call = self.calls.get(room_id)
+            if mine is not None and (call is None or call.state == "ended"):
+                with contextlib.suppress(Exception):
+                    await self._send_state(room_id, {}, mine.state_key)
+                    logger.info("Matrix RTC: left stale call membership in %s", room_id)
+                room.pop(me, None)
+
+    # ── voice ↔ Hermes bridge ──────────────────────────────────────────────────────────────────
+    def note_outbound(self, room_id: str, text: str) -> None:
+        """Tee text Hermes sends to a room with a live call so the voice consumer can speak it."""
+        call = self.calls.get(room_id)
+        if call and call.state in {"calling", "active"} and call.consumer and call.delegations and text:
+            self._spawn(call, call.consumer.send({"type": "reply", "text": text[:8000]}))
+
+    async def _consume(self, call: Call) -> None:
+        assert call.consumer is not None
+        async for message in call.consumer.messages():
+            kind = message.get("type")
+            if kind == "delegate" and isinstance(message.get("text"), str) and message["text"].strip():
+                call.delegations += 1
+                try:
+                    await self.host._rtc_deliver_voice_request(
+                        call.room_id, call.peer_user, message["text"][:4000], str(message.get("context") or "")[:6000])
+                except Exception as exc:
+                    logger.warning("Matrix RTC: voice request delivery failed: %s", exc)
+                    await call.consumer.send({"type": "reply", "text": "I couldn't pass that to Hermes."})
+            elif kind == "hangup":
+                await self._end(call, str(message.get("reason") or "consumer ended the call")[:200])
+                return
+            elif kind == "error":
+                logger.warning("Matrix RTC: consumer error: %s", str(message.get("message"))[:300])
+            elif kind in {"ready", "connected"}:
+                logger.info("Matrix RTC: consumer %s for call %s", kind, call.call_id)
+        if call.state != "ended":
+            await self._end(call, "consumer exited")
+
+    # ── internals ──────────────────────────────────────────────────────────────────────────────
+    async def _join(self, call: Call) -> None:
+        service = await self._discover_service()
+        user, device = self.me
+        call.mode = await self._mode_for(call)
+        # From here peers may see us and send keys: accept them (buffered for the consumer's connect).
+        call.state = "joining"
+        call.own_index, call.own_key = 0, secrets.token_bytes(p.MEDIA_KEY_BYTES)
+        call.created_ts = int(time.time() * 1000)
+        if call.mode == p.MATRIX_2_0:
+            call.member_id = str(uuid.uuid4())
+            # Crash safety first (as matrix-js-sdk): the homeserver retracts us unless we keep restarting it.
+            call.delay_id = await self._send_rtc_member(call.room_id, p.rtc_leave_content(call.member_id),
+                                                        delay_ms=p.DELAYED_LEAVE_MS)
+            content = p.rtc_membership_content(user_id=user, device_id=device, member_id=call.member_id, service_url=service)
+            call.membership_event = await self._send_rtc_member(call.room_id, content)
+            own, _ = p.parse_rtc_membership(call.room_id, user, content, call.membership_event, call.created_ts)
+            state_key = ""
+        else:
+            state_key = p.member_state_key(user, device)
+            with contextlib.suppress(Exception):  # older homeservers lack MSC4140: membership then just expires
+                call.delay_id = await self._send_state(call.room_id, {}, state_key, delay_ms=p.DELAYED_LEAVE_MS)
+            content = p.membership_content(device_id=device, user_id=user, service_url=service, room_id=call.room_id,
+                                           created_ts=call.created_ts, expires_ms=MEMBERSHIP_EXPIRES_MS)
+            call.membership_event = await self._send_state(call.room_id, content, state_key)
+            own = p.parse_membership(call.room_id, user, state_key, content, call.membership_event, call.created_ts)
+        self.members.setdefault(call.room_id, {})[(user, device)] = own
+        livekit_url, jwt = await self._sfu_token(service, call)
+        call.consumer = await self._launch_consumer(call)
+        await call.consumer.send({
+            "type": "connect", "call_id": call.call_id, "livekit_url": livekit_url, "jwt": jwt,
+            "identity": own.livekit_identity, "e2ee": dict(p.E2EE_PARAMS), "mode": call.mode,
+            "own_key": {"index": call.own_index, "key": _b64(call.own_key)},
+            "remote_keys": [{"identity": ident, "index": i, "key": _b64(k)}
+                            for ident, ks in call.remote_keys.items() for i, k in ks.items()],
+            "peer": call.peer_user, "direction": call.direction, "instructions": self._voice_instructions()})
+        self._spawn(call, self._consume(call))
+        self._spawn(call, self._refresh_membership(call, content, state_key))
+        if call.delay_id:
+            self._spawn(call, self._restart_delayed_leave(call))
+        call.state = "active" if any(m.user_id == call.peer_user for m in self._remote_members(call.room_id)) else "calling"
+        for member in self._remote_members(call.room_id):
+            if (member.user_id, member.device_id) not in call.keyed_devices:
+                await self._send_key_to(call, member)
+        await self._push_members(call)
+
+    async def _end(self, call: Call, reason: str) -> None:
+        if call.state == "ended":
+            return
+        joined = call.state in JOINED
+        call.state, call.ended_reason = "ended", reason
+        logger.info("Matrix RTC: call %s in %s ended (%s)", call.call_id, call.room_id, reason)
+        current = asyncio.current_task()
+        for task in call.tasks:
+            if task is not current and not task.done():
+                task.cancel()
+        if call.consumer:
+            with contextlib.suppress(Exception):
+                await call.consumer.close()
+        if joined:
+            user, device = self.me
+            if call.delay_id:
+                with contextlib.suppress(Exception):
+                    await self._update_delayed(call.delay_id, "cancel")
+            with contextlib.suppress(Exception):
+                if call.mode == p.MATRIX_2_0:
+                    await self._send_rtc_member(call.room_id, p.rtc_leave_content(call.member_id))
+                else:
+                    await self._send_state(call.room_id, {}, p.member_state_key(user, device))
+            self.members.get(call.room_id, {}).pop((user, device), None)
+        elif call.direction == "incoming" and call.notification_event and "answer" not in reason:
+            with contextlib.suppress(Exception):
+                await self._send_event(call.room_id, p.DECLINE_EVENT, {
+                    "m.relates_to": {"rel_type": "m.reference", "event_id": call.notification_event}})
+        call.own_key = b""
+        call.remote_keys.clear()
+
+    async def _ring_timeout(self, call: Call) -> None:
+        await asyncio.sleep(self.config.ring_timeout_s)
+        if call.state == "ringing":
+            await self._end(call, "not answered")
+        elif call.state == "calling" and not any(m.user_id == call.peer_user for m in self._remote_members(call.room_id)):
+            await self._end(call, "no answer")
+
+    async def _hangup_if_alone(self, call: Call) -> None:
+        await asyncio.sleep(ALONE_GRACE_S)
+        if call.state in {"calling", "active"} and not self._remote_members(call.room_id):
+            await self._end(call, "everyone else left")
+
+    async def _refresh_membership(self, call: Call, content: dict, state_key: str) -> None:
+        while call.state in {"calling", "active"}:
+            await asyncio.sleep(REFRESH_EVERY_S)
+            if call.state not in {"calling", "active"}:
+                return
+            with contextlib.suppress(Exception):
+                if call.mode == p.MATRIX_2_0:  # a sticky event lasts at most an hour: re-send it
+                    await self._send_rtc_member(call.room_id, content)
+                else:
+                    elapsed = int(time.time() * 1000) - call.created_ts
+                    await self._send_state(call.room_id, dict(content, expires=elapsed + MEMBERSHIP_EXPIRES_MS), state_key)
+
+    async def _restart_delayed_leave(self, call: Call) -> None:
+        while call.state in {"calling", "active"} and call.delay_id:
+            await asyncio.sleep(p.DELAYED_LEAVE_RESTART_S)
+            if call.state not in {"calling", "active"}:
+                return
+            try:
+                await self._update_delayed(call.delay_id, "restart")
+            except Exception as exc:
+                logger.warning("Matrix RTC: delayed leave could not be restarted (%s); ending the call", _safe(exc))
+                await self._end(call, "lost crash-safety lease")
+                return
+
+    async def _send_key_to(self, call: Call, member: p.Membership) -> None:
+        crypto = getattr(self.client, "crypto", None)
+        if crypto is None:
+            raise CallError("end-to-end encryption is unavailable; refusing to send call media keys")
+        device = await crypto.get_or_fetch_device(member.user_id, member.device_id)
+        if device is None:
+            logger.warning("Matrix RTC: no device keys for %s/%s; not sharing the media key",
+                           member.user_id, member.device_id)
+            return
+        user, own_device = self.me
+        content = p.keys_content(room_id=call.room_id, user_id=user, device_id=own_device,
+                                 index=call.own_index, key=call.own_key, member_id=call.member_id)
+        from mautrix.types import EventType
+        await crypto.send_encrypted_to_device(device, EventType.find(p.KEYS_EVENT, EventType.Class.TO_DEVICE), content)
+        call.keyed_devices.add((member.user_id, member.device_id))
+
+    async def _rotate_own_key(self, call: Call) -> None:
+        call.own_index = (call.own_index + 1) % (p.MAX_KEY_INDEX + 1)
+        call.own_key = secrets.token_bytes(p.MEDIA_KEY_BYTES)
+        for member in self._remote_members(call.room_id):
+            await self._send_key_to(call, member)
+        await asyncio.sleep(USE_KEY_DELAY_S)
+        if call.consumer and call.state in {"calling", "active"}:
+            await call.consumer.send({"type": "own_key", "index": call.own_index, "key": _b64(call.own_key)})
+
+    async def _push_members(self, call: Call) -> None:
+        if call.consumer:
+            await call.consumer.send({"type": "members",
+                                      "identities": [m.livekit_identity for m in self._remote_members(call.room_id)]})
+
+    def _voice_instructions(self) -> str:
+        """The voice layer's persona/delegation policy (non-secret); Hermes itself answers delegations."""
+        override = os.environ.get("MATRIX_RTC_VOICE_INSTRUCTIONS", "").strip()
+        if override:
+            return override[:8000]
+        with contextlib.suppress(Exception):
+            from tools.voice_live import live_instructions
+            return live_instructions()
+        return "You are a voice front end for a Hermes agent. Delegate every real request to the backend."
+
+    async def _launch_consumer(self, call: Call) -> ConsumerSession:
+        if self._consumer_factory is not None:
+            return await self._consumer_factory(call)
+        if not self.config.consumer_command:
+            raise CallError("no voice consumer is configured (MATRIX_RTC_CONSUMER_COMMAND)")
+        return await launch_subprocess(self.config.consumer_command, cwd=self.config.consumer_cwd or None)
+
+    async def _peer_allowed(self, room_id: str, user_id: str) -> bool:
+        allowed = getattr(self.host, "_allowed_user_ids", set()) or set()
+        if not allowed or user_id not in allowed:
+            return False  # calls always require an explicit allow-list
+        return await self.host._is_dm_room(room_id)
+
+    async def _discover_service(self) -> str:
+        if self._service_url:
+            return self._service_url
+        url = self.config.service_url
+        if not url:
+            url = await self._discover_from_homeserver()
+        self._check_url(url, "MatrixRTC authorization service")
+        self._service_url = url.rstrip("/")
+        return self._service_url
+
+    async def _discover_from_homeserver(self) -> str:
+        from mautrix.api import Method, Path
+        with contextlib.suppress(Exception):
+            resp = await self.client.api.request(Method.GET, Path.unstable["org.matrix.msc4143"].rtc.transports)
+            for t in (resp or {}).get("rtc_transports") or ():
+                if isinstance(t, dict) and t.get("type") in {"livekit", "m.livekit"} and t.get("livekit_service_url"):
+                    return str(t["livekit_service_url"])
+        server = str(self.client.mxid).split(":", 1)[1]
+        for base in (f"https://{server}", str(self.host._homeserver).rstrip("/")):
+            with contextlib.suppress(Exception):
+                data = await self._get_json(f"{base}/.well-known/matrix/client")
+                for t in data.get("org.matrix.msc4143.rtc_foci") or ():
+                    if isinstance(t, dict) and t.get("type") == "livekit" and t.get("livekit_service_url"):
+                        return str(t["livekit_service_url"])
+        raise CallError("this homeserver advertises no MatrixRTC (LiveKit) transport")
+
+    async def _sfu_token(self, service: str, call: Call) -> tuple[str, str]:
+        from mautrix.api import Method, Path
+        user, device = self.me
+        openid = await self.client.api.request(Method.POST, Path.v3.user[user].openid.request_token, {})
+        token = {k: openid.get(k) for k in ("access_token", "token_type", "matrix_server_name", "expires_in")}
+        # We publish media under a livekit_service_url transport, so (like Element Call's publishers) we use the
+        # legacy endpoint: it assigns the "{user}:{device}" identity every client maps our media keys to.
+        data = await self._post_json(f"{service}/sfu/get", {"room": call.room_id, "device_id": device, "openid_token": token})
+        identity = f"{user}:{device}"
+        livekit_url, jwt = data.get("url"), data.get("jwt")
+        if not isinstance(livekit_url, str) or not isinstance(jwt, str) or jwt.count(".") != 2:
+            raise CallError("the MatrixRTC authorization service returned no usable SFU token")
+        self._check_url(livekit_url, "LiveKit SFU", websocket=True)
+        claims = _jwt_claims(jwt)
+        if claims.get("sub") != identity or not (claims.get("video") or {}).get("roomJoin"):
+            raise CallError("the SFU token is not scoped to this device's call membership")
+        if int(claims.get("exp") or 0) < time.time() + JWT_MIN_TTL_S:
+            raise CallError("the SFU token is already expired")
+        return livekit_url, jwt
+
+    def _check_url(self, url: str, what: str, *, websocket: bool = False) -> None:
+        parsed = urlparse(url or "")
+        secure = {"wss"} if websocket else {"https"}
+        loopback = parsed.hostname in {"127.0.0.1", "::1", "localhost"}
+        if parsed.scheme in secure:
+            return
+        if self.config.allow_insecure_loopback and loopback and parsed.scheme in ({"ws"} if websocket else {"http"}):
+            return
+        raise CallError(f"refusing a non-TLS {what} URL")
+
+    async def _session(self) -> Any:
+        if self._http is None:
+            import aiohttp
+            self._http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=HTTP_TIMEOUT_S),
+                                               headers={"User-Agent": "Hermes-Agent MatrixRTC"})
+            self._owns_http = True
+        return self._http
+
+    async def _get_json(self, url: str) -> dict:
+        session = await self._session()
+        async with session.get(url, allow_redirects=False) as resp:
+            if resp.status != 200:
+                raise CallError(f"{url} answered HTTP {resp.status}")
+            return await resp.json(content_type=None)
+
+    async def _post_json(self, url: str, body: dict) -> dict:
+        session = await self._session()
+        async with session.post(url, json=body, allow_redirects=False) as resp:
+            if resp.status != 200:
+                text = (await resp.text())[:200]
+                raise CallError(f"the MatrixRTC authorization service refused the token request (HTTP {resp.status}: {text})")
+            return await resp.json(content_type=None)
+
+    async def _mode_for(self, call: Call) -> str:
+        if self.config.mode in {p.MATRIX_2_0, p.COMPATIBILITY}:
+            return self.config.mode
+        peers = [m for m in self._remote_members(call.room_id) if m.user_id == call.peer_user]
+        if peers:  # answer in the caller's own encoding so its client can map our identity
+            return max(peers, key=lambda m: m.created_ts).mode
+        return p.MATRIX_2_0 if await self._sticky_supported() else p.COMPATIBILITY
+
+    async def _sticky_supported(self) -> bool:
+        if not hasattr(self, "_sticky"):
+            from mautrix.api import Method, Path
+            versions = {}
+            with contextlib.suppress(Exception):
+                versions = await self.client.api.request(Method.GET, Path.versions)
+            self._sticky = bool((versions.get("unstable_features") or {}).get(p.STICKY_FEATURE))
+        return self._sticky
+
+    async def _send_state(self, room_id: str, content: dict, state_key: str, *, delay_ms: Optional[int] = None) -> str:
+        from mautrix.api import Method, Path
+        from mautrix.types import EventType, RoomID
+        event_type = EventType.find(p.MEMBER_EVENT, EventType.Class.STATE)
+        if delay_ms is None:
+            return str(await self.client.send_state_event(RoomID(room_id), event_type, content, state_key=state_key))
+        resp = await self.client.api.request(Method.PUT, Path.v3.rooms[room_id].state[event_type][state_key], content,
+                                             query_params={p.DELAY_QUERY: str(int(delay_ms))})
+        return str(resp["delay_id"])
+
+    async def _send_rtc_member(self, room_id: str, content: dict, *, delay_ms: Optional[int] = None) -> str:
+        """A sticky (MSC4354) membership event, megolm-encrypted in encrypted rooms; with ``delay_ms`` an
+        MSC4140 delayed event whose ``delay_id`` is returned."""
+        from mautrix.api import Method, Path
+        from mautrix.types import EventType, RoomID
+        event_type = EventType.find(p.RTC_MEMBER_EVENT, EventType.Class.MESSAGE)
+        query = {p.STICKY_QUERY: str(p.MEMBERSHIP_STICKY_MS)}
+        if delay_ms is None:
+            return str(await self.client.send_message_event(RoomID(room_id), event_type, content, query_params=query))
+        wire_type, wire_content = event_type, content
+        if getattr(self.client, "crypto", None) and await self.client.state_store.is_encrypted(RoomID(room_id)):
+            wire_content, wire_type = await self.client.encrypt(RoomID(room_id), event_type, content), EventType.ROOM_ENCRYPTED
+        resp = await self.client.api.request(
+            Method.PUT, Path.v3.rooms[room_id].send[wire_type][self.client.api.get_txn_id()],
+            wire_content.serialize() if hasattr(wire_content, "serialize") else wire_content,
+            query_params={**query, p.DELAY_QUERY: str(int(delay_ms))})
+        return str(resp["delay_id"])
+
+    async def _update_delayed(self, delay_id: str, action: str) -> None:
+        from mautrix.api import Method, Path
+        base = Path.unstable["org.matrix.msc4140"].delayed_events[delay_id]
+        try:
+            await self.client.api.request(Method.POST, base[action], {})
+        except Exception:  # pre-split endpoint form
+            await self.client.api.request(Method.POST, base, {"action": action})
+
+    async def _send_event(self, room_id: str, event_type: str, content: dict) -> str:
+        from mautrix.types import EventType, RoomID
+        event_id = await self.client.send_message_event(
+            RoomID(room_id), EventType.find(event_type, EventType.Class.MESSAGE), content)
+        return str(event_id)
+
+    async def _notice(self, room_id: str, text: str) -> None:
+        with contextlib.suppress(Exception):
+            await self.host.send(room_id, text)
+
+    def _spawn(self, call: Call, coro: Awaitable) -> None:
+        task = asyncio.ensure_future(coro)
+        call.tasks.append(task)
+        task.add_done_callback(_log_task_error)
+
+
+def _content_dict(evt: Any) -> dict:
+    content = getattr(evt, "content", None)
+    if content is None:
+        return {}
+    if isinstance(content, dict):
+        return content
+    serialize = getattr(content, "serialize", None)
+    if callable(serialize):
+        with contextlib.suppress(Exception):
+            data = serialize()
+            if isinstance(data, dict):
+                return data
+    return dict(getattr(content, "__dict__", {}) or {})
+
+
+def _jwt_claims(jwt: str) -> dict:
+    with contextlib.suppress(Exception):
+        payload = jwt.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    return {}
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def _safe(exc: BaseException) -> str:
+    return (str(exc) or type(exc).__name__)[:200]
+
+
+def _log_task_error(task: asyncio.Task) -> None:
+    if not task.cancelled() and task.exception() is not None:
+        logger.warning("Matrix RTC: background task failed: %s", _safe(task.exception()))

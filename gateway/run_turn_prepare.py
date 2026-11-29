@@ -851,6 +851,11 @@ class GatewayTurnPrepareMixin:
         _vc_note = self._voice_channel_sidecar_note(event, source, session_key)
         if _vc_note:
             turn_sidecar_notes.append(_vc_note)
+        # An adapter-authored one-shot note (e.g. "this turn is a live spoken call"): reaches the model
+        # with this user message only, never the persisted row. Inbound user content cannot set metadata.
+        _adapter_note = (getattr(event, "metadata", None) or {}).get("sidecar_note")
+        if isinstance(_adapter_note, str) and _adapter_note.strip():
+            turn_sidecar_notes.append(_adapter_note.strip()[:8000])
 
         # Auto-analyze user images so the model gets a description plus the local path.
         message_text = await self._prepare_profile_scoped_inbound_message_text(

@@ -358,6 +358,24 @@ _STARTUP_GRACE_SECONDS = 5  # ignore messages older than this many seconds befor
 
 _OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/])(@[0-9A-Za-z._=/-]+:[0-9A-Za-z.-]+(?::\d+)?)")
 
+def _merge_sticky_events(sync_data: dict[str, Any]) -> None:
+    """Feed MSC4354 sticky events (``rooms.join.*.msc4354_sticky.events``) through mautrix's timeline path.
+
+    mautrix 0.21 does not read that section, so Matrix 2.0 call memberships would never be dispatched.
+    The server already removed sticky events that are in this sync's timeline; prepending the rest keeps
+    newer timeline events applying after them, and reuses the client's normal megolm decryption.
+    """
+    for room in ((sync_data.get("rooms") or {}).get("join") or {}).values():
+        sticky = (room.get("msc4354_sticky") or {}).get("events") if isinstance(room, dict) else None
+        if not sticky:
+            continue
+        timeline = room.setdefault("timeline", {})
+        known = {e.get("event_id") for e in timeline.get("events") or () if isinstance(e, dict)}
+        timeline["events"] = [e for e in sticky if isinstance(e, dict) and e.get("event_id") not in known] + list(
+            timeline.get("events") or ())
+
+
+_CALL_COMMAND = re.compile(r"^[!/]call(?:\s+(accept|answer|hangup|end|decline|start|status))?$", re.I)
 _E2EE_INSTALL_HINT = "Install with: pip install 'mautrix[encryption]' asyncpg aiosqlite  (requires libolm C library)"
 
 _MATRIX_IMAGE_FILENAME_EXTS = frozenset({
@@ -773,6 +791,10 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         # which must not decide who approves tool calls on a secondary bot.
         self._allowed_user_ids: set[str] = _extra_csv_set(config, "allowed_users", "MATRIX_ALLOWED_USERS")
         self._allowed_room_ids: set[str] = set(self._allowed_rooms)
+        # MatrixRTC (Element Call) call control: off unless MATRIX_RTC / extra.rtc enables it.
+        from plugins.platforms.matrix.rtc.service import RTCConfig
+        self._rtc_config = RTCConfig.from_env(getattr(config, "extra", None) or {})
+        self._rtc: Any = None
         self._ignored_user_patterns: list[re.Pattern[str]] = []
         for pattern in _csv_set(_extra_or_secret(config.extra, "ignore_user_patterns", "MATRIX_IGNORE_USER_PATTERNS", "")):
             try:
@@ -1216,6 +1238,7 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         client.add_event_handler(EventType.REACTION, self._on_reaction, wait_sync=True)
         client.add_event_handler(EventType.ROOM_REDACTION, self._on_redaction, wait_sync=True)
         client.add_event_handler(IntEvt.INVITE, self._on_invite, wait_sync=True)
+        self._connect_register_rtc(client)
         self._startup_ts = time.time()
         self._reset_clock_skew_detector()  # a reconnect after an NTP fix starts clean
         self._closing = False
@@ -1225,6 +1248,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
                 await client.crypto.share_keys()
             except Exception as exc:
                 logger.warning("Matrix: initial key share failed: %s", exc)
+        if self._rtc is not None:
+            await self._rtc.cleanup_stale_memberships()
         self._sync_task = asyncio.create_task(self._sync_loop())
         self._mark_connected()
         self._wire_plugin_handlers(self._client)  # plugin-registered native handlers
@@ -1232,6 +1257,10 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
 
     async def disconnect(self) -> None:
         self._closing = True
+        if self._rtc is not None:
+            with suppress(Exception):
+                await self._rtc.close()
+            self._rtc = None
         if self._sync_task and not self._sync_task.done():
             self._sync_task.cancel()
             try:
@@ -1263,6 +1292,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
         if not content:
             return SendResult(success=True)
+        if self._rtc is not None:
+            self._rtc.note_outbound(chat_id, content)
         last_event_id = None
         for chunk in self.truncate_message(
                 self.format_message(content), self.max_message_length, len_fn=self.message_len_fn):
@@ -1804,6 +1835,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         client = self._client
         if not client or not hasattr(client, "handle_sync"):
             return
+        if self._rtc is not None:
+            _merge_sticky_events(sync_data)
         tasks = client.handle_sync(sync_data)
         if inspect.isawaitable(tasks):
             tasks = await tasks
@@ -2071,6 +2104,9 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         body = source_content.get("body", "") or ""
         if not body:
             return
+        if self._rtc is not None and _CALL_COMMAND.match(body.strip()):
+            await self._handle_call_command(room_id, sender, body.strip())
+            return
         # Dict lookup first: the mention regexes only run when a voice is parked or being gated
         # (both only happen under require_mention).
         if (self._parked_voices.pending(room_id, sender)
@@ -2202,6 +2238,71 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             return await cache_audio_from_bytes_async(file_bytes, ext=ext)
         filename = body or ("video.mp4" if msg_type == MessageType.VIDEO else "document")
         return await cache_document_from_bytes_async(file_bytes, filename)
+
+    # ── MatrixRTC (Element Call) ───────────────────────────────────────────────────────────────
+    def _connect_register_rtc(self, client: Any) -> None:
+        """Attach call control to this client: the one Matrix identity and crypto owner."""
+        if not self._rtc_config.enabled:
+            return
+        from plugins.platforms.matrix.rtc import protocol as rtc_protocol
+        from plugins.platforms.matrix.rtc.service import MatrixRTCService
+        if not (self._encryption and getattr(client, "crypto", None)):
+            logger.warning("Matrix RTC: disabled because end-to-end encryption is not active (call media keys need Olm)")
+            return
+        if self._rtc is None:
+            self._rtc = MatrixRTCService(self, self._rtc_config)
+        rtc = self._rtc
+        client.add_event_handler(EventType.find(rtc_protocol.MEMBER_EVENT, EventType.Class.STATE),
+                                 rtc.on_member_event, wait_sync=True)
+        client.add_event_handler(EventType.find(rtc_protocol.RTC_MEMBER_EVENT, EventType.Class.MESSAGE),
+                                 rtc.on_rtc_member_event, wait_sync=True)
+        client.add_event_handler(EventType.find(rtc_protocol.NOTIFICATION_EVENT, EventType.Class.MESSAGE),
+                                 rtc.on_notification, wait_sync=True)
+        client.add_event_handler(EventType.find(rtc_protocol.DECLINE_EVENT, EventType.Class.MESSAGE),
+                                 rtc.on_decline, wait_sync=True)
+        client.add_event_handler(EventType.find(rtc_protocol.KEYS_EVENT, EventType.Class.TO_DEVICE), rtc.on_keys)
+        logger.info("Matrix RTC: call control enabled")
+
+    async def _handle_call_command(self, room_id: str, sender: str, body: str) -> None:
+        from plugins.platforms.matrix.rtc.service import CallError
+        match = _CALL_COMMAND.match(body)
+        action = (match.group(1) or "status").lower() if match else "status"
+        if sender not in self._allowed_user_ids or self._is_ignored_sender(sender):
+            return
+        try:
+            if action in {"accept", "answer"}:
+                result = await self._rtc.accept(room_id, requested_by=sender)
+            elif action in {"hangup", "end", "decline"}:
+                result = await self._rtc.hangup(room_id, requested_by=sender)
+            elif action == "start":
+                result = await self._rtc.start_call(room_id, requested_by=sender)
+            else:
+                result = self._rtc.status(room_id) or {"state": "idle"}
+            await self.send(room_id, f"📞 Call {result.get('state', 'idle')}")
+        except CallError as exc:
+            await self.send(room_id, f"📞 {exc}")
+
+    def _is_ignored_sender(self, sender: str) -> bool:
+        return any(pattern.search(sender) for pattern in self._ignored_user_patterns)
+
+    async def _rtc_deliver_voice_request(self, room_id: str, user_id: str, text: str, context: str) -> None:
+        """A spoken request from a live call becomes an ordinary turn of the caller's DM session.
+
+        Same source as a typed DM message, so the same session, persona, tools and approvals answer.
+        The spoken-turn note rides as a one-shot sidecar, never the persisted user row.
+        """
+        import uuid
+        from tools.voice_live import voice_live_turn_note
+        identity = await self._resolve_room_identity(room_id)
+        display_name = await self._get_display_name(room_id, user_id)
+        message_id = f"rtc-{uuid.uuid4().hex}"
+        source = self.build_source(
+            chat_id=room_id, chat_name=identity.display_name, chat_type="dm", user_id=user_id,
+            user_name=display_name, thread_id=None, chat_topic=identity.room_topic,
+            guild_id=identity.server_name, parent_chat_id=None, message_id=message_id)
+        await self.handle_message(MessageEvent(
+            text=text, source=source, message_type=MessageType.TEXT, message_id=message_id, user_id=user_id,
+            user_name=display_name, metadata={"sidecar_note": voice_live_turn_note(context), "rtc_voice": True}))
 
     async def _on_invite(self, event: Any) -> None:
         """Auto-join rooms when invited, recording DM rooms in m.direct."""
