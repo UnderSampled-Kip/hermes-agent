@@ -94,6 +94,12 @@ def _field(obj: Any, name: str) -> Any:
     return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
 
 
+def _client_credential(provider: str, client: Any) -> Any:
+    from agent.credential_identity import client_credential
+
+    return client_credential(provider, client)
+
+
 class _AuxCallHooks:
     """Fires the pre/post pair for one provider attempt; the base payload is built once."""
 
@@ -114,6 +120,8 @@ class _AuxCallHooks:
             provider=provider,
             base_url=str(getattr(client, "base_url", "") or ""),
             api_mode=api_mode,
+            # Non-secret pool identity of the key this client holds (None: not attributable to a pool entry).
+            credential=_client_credential(provider, client),
             streaming=streaming,
             started_at=self.started_at,
             message_count=len(kwargs.get("messages") or kwargs.get("input") or []),

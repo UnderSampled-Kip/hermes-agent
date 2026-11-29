@@ -926,6 +926,26 @@ def _withhold_blocked_prompt(agent: Any, turn_user_msg: dict[str, Any], typed: A
             logger.warning("withheld-prompt rewrite failed for session=%s", agent.session_id or "none", exc_info=True)
 
 
+def _turn_route(agent: Any) -> dict[str, Any]:
+    """Provider-agnostic route identity of this turn for ``pre_llm_call``: which provider, transport and runtime
+    will serve it, and which pooled credential (non-secret identity, ``agent.credential_identity``). A pure
+    lookup: never retires, selects or rotates anything."""
+    from agent.credential_identity import agent_credential
+
+    runtime = ""
+    with suppress(Exception):
+        from agent.agent_runtime import DEFAULT_RUNTIME, get_runtime_for_agent
+        resolved = get_runtime_for_agent(agent)
+        runtime = str(getattr(resolved, "name", "") or "") if resolved is not None else DEFAULT_RUNTIME
+    return dict(
+        provider=getattr(agent, "provider", None) or "",
+        base_url=getattr(agent, "base_url", None) or "",
+        api_mode=getattr(agent, "api_mode", None) or "",
+        runtime=runtime,
+        credential=agent_credential(agent),
+    )
+
+
 def _collect_pre_llm_call_context(
     agent: Any, *, effective_task_id: str, turn_id: str, original_user_message: Any,
     messages: list[Any], conversation_history: Optional[list[Any]], blocks: Optional[list[str]] = None,
@@ -951,6 +971,7 @@ def _collect_pre_llm_call_context(
             platform=getattr(agent, "platform", None) or "",
             parent_session_id=getattr(agent, "_parent_session_id", None) or "",
             sender_id=getattr(agent, "_user_id", None) or "",
+            **_turn_route(agent),
         )
         try:
             # Spill oversized per-hook context to disk so a runaway plugin can't inflate every subsequent
