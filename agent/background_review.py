@@ -1294,15 +1294,20 @@ def release_cache_parity_fork(
 def _run_review_fork(
     agent: Any, messages_snapshot: list[dict], prompt: str, task_cfg: Optional[dict[str, Any]],
     review_run: Optional[_BackgroundReviewRun], st: _ReviewForkState, review_memory: bool = False,
-    explicit: bool = False,
+    explicit: bool = False, windowed: bool = False,
 ) -> None:
     """Fork phase (inside thread-scoped silence): build the fork, run the prompt under the tool
     whitelist, snapshot its messages/usage, release its clients. Partial progress lands on ``st``
     so the caller's error path still sees usage and the fork to clean up. ``explicit`` (/refine)
     keeps the ``background_review`` origin (curator/skill guards still apply) but marks the fork
-    attended, so the unattended-only memory delete gate leaves the full operation set available."""
+    attended, so the unattended-only memory delete gate leaves the full operation set available. ``windowed``: the
+    snapshot is already a bounded window (``build_review_input``), replayed as is, and the fork never compresses it:
+    an overflow ends the review instead of a summary call."""
     st.review_agent, _rt, _routed = build_cache_parity_fork(
         agent, task_cfg, max_iterations=_REVIEW_MAX_ITERATIONS)
+    if windowed:
+        st.review_agent.compression_enabled = False
+        st.review_agent._review_defer_compaction_before_first_response = False
     st.review_agent._review_attended = explicit
     _track_review_fork(agent, st.review_agent, register=True)
     from hermes_cli.plugins import set_thread_tool_whitelist, clear_thread_tool_whitelist
@@ -1336,7 +1341,8 @@ def _run_review_fork(
                     "management tools. Other tools will be denied "
                     "at runtime — do not attempt them." + prompt_extra
                 ),
-                conversation_history=_digest_history(messages_snapshot) if _routed else messages_snapshot,
+                conversation_history=(
+                    _digest_history(messages_snapshot) if _routed and not windowed else messages_snapshot),
             )
     finally:
         clear_thread_tool_whitelist()
@@ -1391,6 +1397,26 @@ def _run_review_in_thread(
         )
         _set_thread_approval_callback(None)
         return
+    from agent.background_review_window import build_review_input
+    try:
+        window = getattr(getattr(agent, "context_compressor", None), "context_length", None)
+        review_input = build_review_input(
+            agent, messages_snapshot, _background_review_task_config(task_cfg),
+            window if isinstance(window, int) and not isinstance(window, bool) and window > 0 else None)
+    except Exception:
+        logger.warning("Background review skipped: its input could not be bounded", exc_info=True)
+        review_input = None
+    if review_input is None or review_input.skip:
+        if review_input is not None:
+            logger.info("Background review skipped: %s (no model call)", review_input.skip)
+        finish_background_review_run(agent, review_run)
+        _set_thread_approval_callback(None)
+        return
+    if review_input.windowed:
+        logger.info(
+            "Background review input: %d of %d messages (%s), ~%s tokens",
+            len(review_input.history), len(messages_snapshot), review_input.since, f"{review_input.tokens:,}")
+    messages_snapshot = review_input.history
     st = _ReviewForkState()
     # The gateway's stop may close the parent's handle while the review runs: the fork records its usage through its
     # own reference on the same store, released when the fork finishes.
@@ -1409,7 +1435,11 @@ def _run_review_in_thread(
         # to devnull and leaves all other threads on the real streams.
         from tools.skills_tool import bind_turn_secret_capture
         with thread_scoped_silence(), bind_turn_secret_capture(_bg_review_skip_secret):
-            _run_review_fork(agent, messages_snapshot, prompt, task_cfg, review_run, st, review_memory, explicit)
+            _run_review_fork(agent, messages_snapshot, prompt, task_cfg, review_run, st, review_memory, explicit,
+                             review_input.windowed)
+        # The next review reads only what came after this one, once this one actually reached the model.
+        if st.review_usage.get("api_calls") and not (review_run is not None and review_run.cancel_requested.is_set()):
+            agent._background_review_watermark = review_input.mark
         # A buggy/legacy tool response shape must NOT take down the whole review (the outer
         # except would discard every action the fork DID complete), so coerce to an empty list.
         try:
