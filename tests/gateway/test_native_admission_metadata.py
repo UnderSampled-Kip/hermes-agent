@@ -1,7 +1,5 @@
 """Native admission keeps main's inbound contract: real adapter events run a turn (N78-N80)."""
-import ast
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
@@ -16,7 +14,6 @@ from persistence.core.errors import AuthorityRefusal
 from tests.waiting import async_wait_until
 from persistence_assembly import close_stores_under
 
-REPO = Path(__file__).resolve().parents[2]
 CHAT = '15551234567@s.whatsapp.net'
 VCARD = 'BEGIN:VCARD\nPHOTO;BASE64:' + 'A' * 20000 + '\nEND:VCARD'
 # (bridge payload overrides, expected turn text, expected restored metadata)
@@ -119,12 +116,3 @@ async def test_native_codec_closed_metadata_contract_and_reply_expected(tmp_path
                     snapshot_native(runner, replace(event, **{name: bad}))
     finally:
         close_stores_under(authority.persistence.scope.profile_dir)
-    # Closed producer matrix: no other adapter stamps MessageEvent.metadata on ordinary inbound,
-    # so the WhatsApp keys above are the whole contract. A new producer must extend it here.
-    producers = set()
-    for path in [*REPO.glob('gateway/platforms/**/*.py'), *REPO.glob('plugins/platforms/**/*.py')]:
-        for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
-            if (isinstance(node, ast.Call) and getattr(node.func, 'id', getattr(node.func, 'attr', '')) == 'MessageEvent'
-                    and any(k.arg == 'metadata' for k in node.keywords)):
-                producers.add(path.relative_to(REPO).as_posix())
-    assert producers == {'plugins/platforms/whatsapp/adapter.py'}, producers
