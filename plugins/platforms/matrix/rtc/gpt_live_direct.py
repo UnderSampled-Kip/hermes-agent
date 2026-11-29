@@ -10,11 +10,17 @@ context. Reference: openai/codex ``codex-api`` realtime call + "frameless bidi" 
                 (``codex_cloudflare_headers``), the bearer, ``openai-alpha: quicksilver=v2``, ``x-session-id``.
   sideband      wss://api.openai.com/v1/live/<call id>, same headers.
 
-The interface concepts map onto V3 events: ``commentary`` -> ``delegation.context.append`` on the ``commentary``
-channel (the model voices it in its own words); ``thinking`` -> ``delegation.context.append`` /
-``session.context.append`` with no channel (quiet); ``instructions_append`` -> ``session.update`` with the
-session's instructions extended; the call-start memory -> one developer-role message in the session's
-``initial_items``; the opening -> ``session.context.append`` on the ``speakable`` channel (Codex's appendSpeech).
+The interface concepts map onto V3 events (openai/codex main e8fb104cd6):
+  open          the call (with the session JSON) then the sideband; Kip's brief (``voice_backend.startup_text``) is
+                one developer-role message in ``initial_items``.
+  commentary    ``delegation.context.append`` on the ``commentary`` channel (voiced in the model's own words).
+  thinking      ``session.context.append`` / ``delegation.context.append`` on the ``commentary`` channel. V3 has two
+                channels (``protocol.rs:29-35``, ``speakable`` and ``commentary``) and an omitted one defaults to
+                speakable; Codex sends its own quiet ``[STATUS]`` lines on ``commentary``
+                (``core/src/realtime_conversation.rs:3319-3327``), so quiet context never goes without a channel.
+  voice         not a per-call field: V3 calls carry no voice (Codex asserts ``/session/audio/output/voice`` is absent,
+                ``codex-api/src/endpoint/realtime_call.rs:735``); it is the ChatGPT account's voice setting.
+V3 has no response request: the model opens the call on its own, guided by its instructions and startup data.
 """
 
 from __future__ import annotations
@@ -24,6 +30,8 @@ import json
 import logging
 import uuid
 from typing import Any, AsyncIterator, Callable, Optional
+
+from .voice_backend import Unsupported, startup_text
 
 logger = logging.getLogger(__name__)
 
@@ -55,11 +63,11 @@ def _content(text: str) -> list[dict]:
     return [{"type": "input_text", "text": text}]
 
 
-def session_json(instructions: str, memory: str = "", model: str = DEFAULT_MODEL) -> dict:
-    """The V3 session: instructions, client delegation, and the call-start memory as a developer-role startup item."""
+def session_json(instructions: str, startup: str = "", model: str = DEFAULT_MODEL) -> dict:
+    """The V3 session: instructions, client delegation, and Kip's brief as a developer-role startup item."""
     session: dict[str, Any] = {"model": model, "instructions": instructions, "delegation": {"type": "client"}}
-    if memory:
-        session["initial_items"] = [{"type": "message", "role": "developer", "content": _content(memory)}]
+    if startup:
+        session["initial_items"] = [{"type": "message", "role": "developer", "content": _content(startup)}]
     return session
 
 
@@ -103,16 +111,19 @@ def normalize(event: dict) -> Optional[dict]:
 
 class DirectGptLive:
     """One call. ``http_factory`` makes an aiohttp-style client session; ``credentials`` returns Hermes's openai-codex
-    runtime credential (``api_key``, ``base_url``). Both are injectable for tests."""
+    runtime credential (``api_key``, ``base_url``). Both are injectable for tests. ``voice`` is accepted for the
+    interface and unused: the voice is the account's setting."""
+
+    MEDIA = "webrtc"
 
     def __init__(self, *, http_factory: Optional[Callable[[], Any]] = None,
-                 credentials: Callable[[], dict] = _hermes_codex_credentials, model: str = DEFAULT_MODEL):
-        self._http_factory, self._credentials, self.model = http_factory, credentials, model
+                 credentials: Callable[[], dict] = _hermes_codex_credentials, model: str = DEFAULT_MODEL,
+                 voice: str = ""):
+        self._http_factory, self._credentials, self.model = http_factory, credentials, model or DEFAULT_MODEL
         self._http: Any = None
         self._ws: Any = None
         self._headers: dict[str, str] = {}
         self.call_id = ""
-        self.instructions = ""
 
     async def _client(self) -> Any:
         if self._http is None:
@@ -122,8 +133,13 @@ class DirectGptLive:
             self._http = self._http_factory()
         return self._http
 
-    async def create_call(self, offer_sdp: str, instructions: str, memory: str = "") -> str:
-        """Create the call for the consumer's WebRTC ``offer_sdp``; returns the SDP answer."""
+    async def open(self, instructions: str, memory: str = "", opening: str = "", offer_sdp: str = "") -> str:
+        """Create the call for the consumer's WebRTC ``offer_sdp`` and connect its sideband; the SDP answer."""
+        answer = await self._create_call(offer_sdp, instructions, startup_text(memory, opening))
+        await self._connect_sideband()
+        return answer
+
+    async def _create_call(self, offer_sdp: str, instructions: str, startup: str) -> str:
         from agent.codex_headers import codex_cloudflare_headers
         creds = await asyncio.to_thread(self._credentials)
         token, base = str(creds.get("api_key") or ""), str(creds.get("base_url") or "").rstrip("/")
@@ -131,9 +147,8 @@ class DirectGptLive:
             raise DirectLiveError("no openai-codex login in Hermes")
         self._headers = {**codex_cloudflare_headers(token, base_url=base), "Authorization": f"Bearer {token}",
                          "openai-alpha": "quicksilver=v2", "x-session-id": str(uuid.uuid4())}
-        self.instructions = instructions
         http = await self._client()
-        body = {"sdp": offer_sdp, "session": session_json(instructions, memory, self.model)}
+        body = {"sdp": offer_sdp, "session": session_json(instructions, startup, self.model)}
         async with http.post(f"{base}/realtime/calls?intent=quicksilver&architecture=avas", json=body,
                              headers=self._headers) as resp:
             text = await resp.text()
@@ -149,7 +164,7 @@ class DirectGptLive:
             raise DirectLiveError("call answer without SDP or call id")
         return text
 
-    async def connect_sideband(self) -> None:
+    async def _connect_sideband(self) -> None:
         http = await self._client()
         self._ws = await http.ws_connect(SIDEBAND_URL.format(call_id=self.call_id), headers=self._headers)
 
@@ -177,18 +192,12 @@ class DirectGptLive:
         for chunk in _chunks(text):
             if delegation_id is not None:
                 await self._send({"type": "delegation.context.append", "delegation_item_id": delegation_id,
-                                  "content": _content(chunk)})
+                                  "channel": "commentary", "content": _content(chunk)})
             else:
-                await self._send({"type": "session.context.append", "content": _content(chunk)})
+                await self._send({"type": "session.context.append", "channel": "commentary", "content": _content(chunk)})
 
-    async def instructions_append(self, text: str) -> None:
-        self.instructions = f"{self.instructions}\n\n{text}" if self.instructions else text
-        await self._send({"type": "session.update", "session": {"instructions": self.instructions,
-                                                                  "delegation": {"type": "client"}}})
-
-    async def opening(self, text: str) -> None:
-        for chunk in _chunks(text):
-            await self._send({"type": "session.context.append", "channel": "speakable", "content": _content(chunk)})
+    async def send_audio(self, pcm: bytes) -> None:
+        raise Unsupported("GPT-Live direct carries audio on the consumer's WebRTC peer")
 
     async def close(self) -> None:
         if self._ws is not None:
