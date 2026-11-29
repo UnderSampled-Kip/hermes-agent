@@ -4,8 +4,8 @@ Outbound, it is the arguments of his own ``matrix_call`` start. Inbound, the cal
 membership) wakes the room's session for one turn (``call:ringing``), in which he answers with ``matrix_call``
 answer, memory and opening; the gateway then answers the call. If that turn fails, ends without a brief or outlasts
 the brief timeout, the gateway answers with the session instructions alone and says why in the call's structured
-``brief`` status. The voice backend gets the memory as startup context and the opening through its native
-mechanism, said once the call's media is up (whoever picks up hears it first); nothing is framed with prose of ours.
+``brief`` status. The voice gets the memory and a "suggested opening:" field as its startup data and a standing rule
+in its instructions; it decides itself when and how to open (nothing pushes speech at pickup).
 """
 
 import asyncio
@@ -20,6 +20,7 @@ from tests.gateway.test_matrix_rtc import PEER, PEER_DEV, ROOM, _end_tasks, _mem
 from tests.gateway.test_matrix_rtc_autoanswer import _RoomHost, _svc
 from tests.gateway.test_matrix_rtc_handoff import FakeVoice
 from tests.waiting import async_wait_until
+from plugins.platforms.matrix.rtc.service import CALL_START_RULE
 
 MEMORY = "Earlier today Alex asked about the disk; it has 212 GB free."
 OPENING = "Hi Alex, the disk has room."
@@ -64,10 +65,7 @@ async def test_the_call_wakes_kip_once_and_his_brief_answers_it():
     assert svc.status(ROOM)["brief"] == "kip"
     svc._direct_factory = FakeVoice
     await svc._direct_open(call, call.consumer, "v=0 offer")
-    assert call.direct.memory == MEMORY and call.direct.openings == []  # media not up yet
-    await svc._say_opening(call)  # the consumer's "connected": they hear it as they pick up
-    await svc._say_opening(call)  # once
-    assert call.direct.openings == [OPENING]
+    assert (call.direct.memory, call.direct.opening) == (MEMORY, OPENING)  # startup data: the voice decides
     _end_tasks(svc)
 
 
@@ -98,8 +96,7 @@ async def test_without_a_brief_the_call_is_answered_with_the_instructions_alone(
     assert (call.memory, call.opening, call.brief) == ("", "", status) and len(consumers) == 1
     svc._direct_factory = FakeVoice
     await svc._direct_open(call, call.consumer, "v=0 offer")
-    await svc._say_opening(call)
-    assert call.direct.memory == "" and call.direct.openings == []
+    assert (call.direct.memory, call.direct.opening) == ("", "")
     _end_tasks(svc)
 
 
@@ -120,8 +117,8 @@ async def test_an_outgoing_call_carries_the_brief_of_kips_start():
     assert (call.memory, call.opening, call.brief) == (MEMORY, OPENING, "kip") and not host.wakes
     svc._direct_factory = FakeVoice
     await svc._direct_open(call, call.consumer, "v=0 offer")
-    await svc._say_opening(call)
-    assert call.direct.memory == MEMORY and call.direct.openings == [OPENING]
+    assert (call.direct.memory, call.direct.opening) == (MEMORY, OPENING)
+    assert CALL_START_RULE in call.direct.instructions  # the standing rule: open if quiet, else answer naturally
     _end_tasks(svc)
 
 
@@ -169,5 +166,8 @@ def test_the_tool_schema_carries_the_brief_and_no_prose_of_ours_reaches_the_voic
     assert props["action"]["enum"] == ["start", "answer", "hangup", "status"]
     assert {"memory", "opening"} <= set(props)
     from plugins.platforms.matrix.rtc import gpt_live_direct as d
-    assert d.session_json("Base.", MEMORY)["initial_items"] == [
-        {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": MEMORY}]}]
+    from plugins.platforms.matrix.rtc.voice_backend import startup_text
+    assert startup_text(MEMORY, OPENING) == f"{MEMORY}\n\nsuggested opening: {OPENING}"
+    assert startup_text("", "") == "" and startup_text("", OPENING) == f"suggested opening: {OPENING}"
+    assert d.session_json("Base.", startup_text(MEMORY, OPENING))["initial_items"] == [
+        {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": startup_text(MEMORY, OPENING)}]}]

@@ -39,15 +39,14 @@ class FakeVoice:
     def __init__(self):
         self.q, self.commentaries, self.thoughts, self.closed = asyncio.Queue(), [], [], False
 
-    async def create_call(self, offer_sdp, instructions, memory=""):
-        self.memory, self.openings = memory, []
+    MEDIA = "webrtc"
+
+    async def open(self, instructions, memory="", opening="", offer_sdp=""):
+        self.instructions, self.memory, self.opening, self.offer = instructions, memory, opening, offer_sdp
         return "v=0 answer"
 
-    async def opening(self, text):
-        self.openings.append(text)
-
-    async def connect_sideband(self):
-        pass
+    async def send_audio(self, pcm):
+        self.audio = getattr(self, "audio", b"") + pcm
 
     async def events(self):
         while True:

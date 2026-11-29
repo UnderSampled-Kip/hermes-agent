@@ -157,8 +157,8 @@ MATRIX_CALL_SCHEMA = {
                 "For start/answer: what the voice should know for this call, in plain sentences (what you were just "
                 "doing together, what is pending, what they likely want). Optional; at most 6000 characters.")},
             "opening": {"type": "string", "description": (
-                "For start/answer: what the voice says as soon as the call connects, before anyone speaks (on a "
-                "call you start they just pick up and listen, so give one: why you are calling). At most 1000 "
+                "For start/answer: a suggested opening line (e.g. why you are calling). The voice opens with it if "
+                "the line is quiet when the call connects, and answers naturally if they speak first. At most 1000 "
                 "characters.")},
         },
         "required": [],

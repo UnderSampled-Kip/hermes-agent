@@ -1,0 +1,231 @@
+"""Phonic behind the voice backend interface: a pcm backend whose STS socket the gateway holds.
+
+The conversation starts with one ``config`` (instructions plus Kip's brief as the system prompt, the ``ask_kip``
+delegation tool, no forced opener); caller audio goes up in real-time 20 ms frames (silence when there is none);
+Phonic's events become the interface's (word-by-word caller transcripts joined, the voice's spoken text, delegations);
+results are ``tool_call_output``, quiet context ``add_system_message``; the 2 h cap ends the call with a structured
+reason. The key never appears in an error.
+"""
+
+import asyncio
+import base64
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from plugins.platforms.matrix.rtc import phonic as P
+from plugins.platforms.matrix.rtc.voice_backend import Unsupported
+
+KEY = "phk_test_secret_value"
+
+
+class _WS:
+    """An aiohttp-style socket: scripted server messages, recorded client messages."""
+
+    def __init__(self, script=(), close_code=1000):
+        self.sent, self.closed, self.close_code = [], False, close_code
+        self.q: asyncio.Queue = asyncio.Queue()
+        for m in script:
+            self.q.put_nowait(m)
+
+    def feed(self, message):
+        self.q.put_nowait(message)
+
+    def end(self):
+        self.q.put_nowait(None)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        m = await self.q.get()
+        if m is None:
+            self.closed = True
+            raise StopAsyncIteration
+        return SimpleNamespace(data=json.dumps(m))
+
+    async def send_str(self, data):
+        self.sent.append(json.loads(data))
+
+    async def close(self):
+        self.closed = True
+
+    def of(self, kind):
+        return [m for m in self.sent if m["type"] == kind]
+
+
+def _voice(ws, **kw):
+    headers = {}
+
+    async def connect(url, h):
+        headers.update(h, url=url)
+        return ws
+    return P.PhonicVoice(connect=connect, api_key=lambda: KEY, **kw), headers
+
+
+@pytest.mark.asyncio
+async def test_the_conversation_starts_with_the_brief_and_kip_as_a_tool():
+    ws = _WS([{"type": "ready_to_start_conversation"}])
+    voice, headers = _voice(ws, model="phonic-1.1", voice="stella")
+    assert await voice.open("Persona.", memory="Disk is 212 GB free.", opening="Hi, about the disk.") == ""
+    assert headers == {"Authorization": f"Bearer {KEY}", "url": "wss://api.phonic.ai/v1/sts/ws"}
+    config = ws.sent[0]
+    assert config["type"] == "config" and (config["model"], config["voice_id"]) == ("phonic-1.1", "stella")
+    assert config["system_prompt"] == "Persona.\n\nDisk is 212 GB free.\n\nsuggested opening: Hi, about the disk."
+    assert (config["input_format"], config["output_format"]) == ("pcm_24000", "pcm_24000")
+    assert config["generate_welcome_message"] is False and config["max_conversation_duration_sec"] == 7200
+    assert config["no_input_poke_sec"] == P.OPENING_POKE_S and config["generate_no_input_poke_text"] is True
+    (tool,) = config["tools"]
+    assert tool["type"] == "custom_websocket" and tool["tool_schema"]["function"]["name"] == "ask_kip"
+    assert tool["tool_schema"]["function"]["strict"] is True and tool["allow_tool_chaining"] is False
+    assert (tool["execution_mode"], tool["wait_for_response"], tool["tool_call_output_timeout_ms"]) == ("async", True, 180000)
+    assert not ws.of("say") and not ws.of("generate_reply")  # nothing forces speech at pickup
+    await voice.close()
+
+
+@pytest.mark.asyncio
+async def test_without_an_opening_the_voice_just_waits_for_the_caller():
+    ws = _WS([{"type": "ready_to_start_conversation"}])
+    voice, _ = _voice(ws)
+    await voice.open("Persona.")
+    config = ws.sent[0]
+    assert config["system_prompt"] == "Persona." and "no_input_poke_sec" not in config
+    await voice.close()
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_before_the_start_names_the_reason_never_the_key():
+    ws = _WS([{"type": "error", "error": {"message": "invalid voice_id"}}])
+    voice, _ = _voice(ws)
+    with pytest.raises(P.PhonicError) as err:
+        await voice.open("Persona.")
+    assert "invalid voice_id" in str(err.value) and KEY not in str(err.value)
+    voice2 = P.PhonicVoice(connect=None, api_key=lambda: "")
+    with pytest.raises(P.PhonicError, match="PHONIC_API_KEY"):
+        await voice2.open("Persona.")
+
+
+@pytest.mark.asyncio
+async def test_events_transcripts_delegation_and_audio():
+    ws = _WS([{"type": "ready_to_start_conversation"}])
+    voice, _ = _voice(ws)
+    await voice.open("Persona.")
+    for m in [{"type": "conversation_created", "conversation_id": "conv_1"},
+              {"type": "user_started_speaking"}, {"type": "input_text", "text": "Hello?"},
+              {"type": "input_text", "text": "Ask"},
+              {"type": "user_finished_speaking"}, {"type": "input_text", "text": "Kip."},  # a word can trail the end
+              {"type": "assistant_started_speaking"},
+              {"type": "audio_chunk", "text": "Hi Alex, ", "audio": base64.b64encode(b"\1\0" * 480).decode()},
+              {"type": "audio_chunk", "text": "", "audio": base64.b64encode(bytes(960)).decode()},
+              {"type": "audio_chunk", "text": "one moment.", "audio": ""},
+              {"type": "assistant_finished_speaking"},
+              {"type": "tool_call", "tool_call_id": "tc_1", "tool_name": "ask_kip", "parameters": {"request": "check the disk"}},
+              {"type": "assistant_started_speaking"}, {"type": "audio_chunk", "text": "So the disk", "audio": ""},
+              {"type": "interrupted_response", "text": "So the"}]:
+        ws.feed(m)
+    ws.end()
+    events = [e async for e in voice.events()]
+    kinds = [(e["type"], e.get("role") or e.get("text") or len(e.get("pcm", b""))) for e in events]
+    assert kinds == [("transcript", "user"), ("audio", 960), ("audio", 960), ("transcript", "assistant"),
+                     ("delegation", "check the disk"), ("transcript", "assistant"), ("closed", 0)]
+    assert events[0]["text"] == "Hello? Ask Kip." and events[3]["text"] == "Hi Alex, one moment."
+    assert events[4]["id"] == "tc_1" and events[5]["text"] == "So the"  # what was actually spoken
+    assert events[0]["id"] == "phonic-conv_1-1"
+    await voice.close()
+
+
+@pytest.mark.asyncio
+async def test_results_quiet_context_and_paced_audio():
+    ws = _WS([{"type": "ready_to_start_conversation"}])
+    voice, _ = _voice(ws)
+    await voice.open("Persona.")
+    await voice.commentary("tc_1", "212 GB free.")
+    await voice.thinking('{"type": "matrix_text"}')
+    with pytest.raises(Unsupported):
+        await voice.thinking("progress", delegation_id="tc_1")
+    await voice.send_audio(b"\2\0" * 480)
+    await asyncio.sleep(0.07)
+    assert ws.of("tool_call_output") == [{"type": "tool_call_output", "tool_call_id": "tc_1", "output": "212 GB free."}]
+    assert ws.of("add_system_message") == [{"type": "add_system_message", "system_message": '{"type": "matrix_text"}'}]
+    frames = [base64.b64decode(m["audio"]) for m in ws.of("audio_chunk")]
+    assert len(frames) >= 3 and all(len(f) == 960 for f in frames)
+    assert frames[0] == b"\2\0" * 480 and frames[1] == bytes(960)  # the caller's frame, then silence
+    ws.sent.clear()
+    await voice.send_audio(b"\5\0" * 480 * 6)  # 120 ms behind: drained three frames a tick
+    await asyncio.sleep(0.05)
+    frames = [base64.b64decode(m["audio"]) for m in ws.of("audio_chunk")]
+    assert frames[:6] == [b"\5\0" * 480] * 6 and len(frames) <= 3 * 3 + 1
+    await voice.close()
+
+
+@pytest.mark.asyncio
+async def test_the_two_hour_cap_ends_the_call_with_a_structured_reason():
+    ws = _WS([{"type": "ready_to_start_conversation"}], close_code=P.CLOSE_DURATION_CAP)
+    voice, _ = _voice(ws)
+    await voice.open("Persona.")
+    ws.end()
+    events = [e async for e in voice.events()]
+    assert events[-1] == {"type": "closed", "reason": "voice_duration_cap"}
+    await voice.close()
+
+
+@pytest.mark.asyncio
+async def test_the_service_relays_pcm_and_ends_on_the_backends_reason():
+    """The gateway side of a pcm backend: connect names the media, the consumer's offer has no SDP, caller audio goes
+    to the backend, the model's audio to the consumer, and the backend's close reason becomes the call's."""
+    from plugins.platforms.matrix.rtc.service import Call, MatrixRTCService, RTCConfig
+    to_consumer, ended = [], []
+
+    class Voice:
+        MEDIA = "pcm"
+
+        def __init__(self):
+            self.q, self.audio = asyncio.Queue(), b""
+
+        async def open(self, instructions, memory="", opening="", offer_sdp=""):
+            self.offer = offer_sdp
+            return ""
+
+        async def events(self):
+            while True:
+                event = await self.q.get()
+                yield event
+
+        async def send_audio(self, pcm):
+            self.audio += pcm
+
+        async def close(self):
+            pass
+
+    voice = Voice()
+    svc = MatrixRTCService(SimpleNamespace(), RTCConfig(enabled=True))
+    svc._direct_factory = lambda: voice
+    svc._direct_factory.MEDIA = "pcm"
+    assert svc._voice_media() == "pcm"
+    call = svc.calls["!r"] = Call(room_id="!r", controller="@s:x", direction="incoming", state="active", voice="on")
+
+    async def send_consumer(c, message):
+        to_consumer.append(message)
+
+    async def end(c, reason):
+        ended.append(reason)
+    svc._send_consumer, svc._end = send_consumer, end
+
+    class Consumer:
+        async def messages(self):
+            yield {"type": "offer"}
+            yield {"type": "audio", "pcm": base64.b64encode(b"\3\0" * 480).decode()}
+            await asyncio.sleep(3600)
+    call.consumer = consumer = Consumer()
+    task = asyncio.ensure_future(svc._consume(call, consumer))
+    await asyncio.sleep(0.05)
+    assert voice.offer == "" and to_consumer == [{"type": "answer", "sdp": ""}] and voice.audio == b"\3\0" * 480
+    voice.q.put_nowait({"type": "audio", "pcm": b"\4\0" * 480})
+    voice.q.put_nowait({"type": "closed", "reason": "voice_duration_cap"})
+    await asyncio.sleep(0.05)
+    assert to_consumer[-1] == {"type": "audio", "pcm": base64.b64encode(b"\4\0" * 480).decode()}
+    assert ended == ["voice_duration_cap"]
+    task.cancel()
+    for t in call.tasks:
+        t.cancel()
