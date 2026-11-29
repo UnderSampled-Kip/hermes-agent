@@ -2404,6 +2404,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         chat_type = "dm" if identity.chat_type == "dm" else "group"
         message_id = request_id or f"{_RTC_REQUEST_PREFIX}{uuid.uuid4().hex}"
         text = self._rtc_rooms.take_request(room_id) or text  # the caller's latest words are this turn's message
+        if not text.strip():
+            raise ValueError("a spoken request without words")
         if attributed:
             sender, display_name = user_id, await self._get_display_name(room_id, user_id)
         else:

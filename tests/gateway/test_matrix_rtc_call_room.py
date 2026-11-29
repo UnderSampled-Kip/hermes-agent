@@ -234,39 +234,24 @@ def test_hang_up_with_nothing_unread_is_just_the_call_end():
     assert wake.text == CALL_ENDED_TEXT and wake.message_id is None
 
 
-# ── the service: transcripts only from an authorized call, the hang-up hook only for a connected call ──────────
+# ── the service: the hang-up hook only for a connected call ────────────────────────────────────────────────
 @pytest.mark.asyncio
-async def test_the_service_forwards_transcripts_and_wakes_the_room_only_after_a_connected_call():
+async def test_the_service_wakes_the_room_only_after_a_connected_call():
     from plugins.platforms.matrix.rtc.service import Call, MatrixRTCService, RTCConfig
-    recorded, ended = [], []
+    ended = []
 
     class Host:
-        async def _rtc_record_utterance(self, *args):
-            recorded.append(args)
-
         async def _rtc_call_ended(self, *args):
             ended.append(args)
 
     svc = MatrixRTCService(Host(), RTCConfig(enabled=True))
-    svc.dispatch_authorized = lambda room_id: True
+    svc._release = lambda call: asyncio.sleep(0)
     call = svc.calls[ROOM] = Call(room_id=ROOM, controller=PEER, direction="incoming", state="active")
-
-    class Consumer:
-        def __init__(self, msgs):
-            self.msgs = msgs
-
-        async def messages(self):
-            for m in self.msgs:
-                yield m
-
-    consumer = call.consumer = Consumer([{"type": "transcript", "role": "user", "text": "hi", "id": "u1"},
-                                         {"type": "transcript", "role": "system", "text": "nope"}])
     assert not svc.holding(ROOM)  # never connected: not call mode
     call.connected = True
     assert svc.holding(ROOM)
-    svc._release = lambda call: asyncio.sleep(0)
-    await svc._consume(call, consumer)
-    assert recorded == [(ROOM, call.call_id, "user", "hi", "u1")] and ended == [(ROOM, call.call_id, "consumer exited")]
+    await svc._end(call, "hung up")
+    assert ended == [(ROOM, call.call_id, "hung up")]
     unanswered = Call(room_id="!r2:x", controller=PEER, direction="outgoing", state="calling")
     await svc._end(unanswered, "no answer")
     assert len(ended) == 1

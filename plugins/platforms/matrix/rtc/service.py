@@ -66,6 +66,8 @@ class RTCConfig:
     # Media keys are exchanged only with devices at least this trusted (mautrix TrustState). Element devices are
     # cross-signed by their user, so "cross_signed_tofu" accepts them once the user's master key was seen.
     min_device_trust: str = "cross_signed_tofu"
+    # The voice model's connection (``voice_backend``): the session is held here; the consumer carries media only.
+    voice_backend: str = "gpt-live-direct"
 
     @classmethod
     def from_env(cls, extra: Optional[dict] = None) -> "RTCConfig":
@@ -94,7 +96,9 @@ class RTCConfig:
                    in {"1", "true", "yes"},
                    mode=str(get("MATRIX_RTC_MODE", "rtc_mode", "auto") or "auto").strip().lower(),
                    min_device_trust=str(get("MATRIX_RTC_MIN_DEVICE_TRUST", "rtc_min_device_trust", "cross_signed_tofu")
-                                        or "cross_signed_tofu").strip().lower())
+                                        or "cross_signed_tofu").strip().lower(),
+                   voice_backend=str(get("MATRIX_RTC_VOICE_BACKEND", "rtc_voice_backend", "gpt-live-direct")
+                                     or "gpt-live-direct").strip().lower())
 
 
 @dataclass
@@ -126,11 +130,13 @@ class Call:
     pending: dict[str, str] = field(default_factory=dict)  # handed-off request id -> the consumer's delegation id
     prior_members: Optional[set] = None  # the room's joined users when Kip's call session started (None before)
     verified: set = field(default_factory=set)  # (user, device) of later-added members with a verified device
-    # The voice (the consumer's LiveKit media and its provider session, e.g. GPT-Live) runs only while an eligible
+    # The voice (the consumer's LiveKit media and the voice model's session held here) runs only while an eligible
     # participant is on the call, whoever it is (the owner's presence drives auto-join, not the voice); with nobody
     # eligible (ringing, unanswered, everyone left) the consumer idles unconnected and Kip just stays in the call.
     voice: str = "off"  # off | on: whether the current consumer was sent "connect"
     connected: bool = False  # the voice ran at some point: the call holds the room's texts and wakes Kip at its end
+    direct: Any = None  # the voice model's session (``voice_backend``), held here once the consumer's offer is answered
+    answers: dict[str, str] = field(default_factory=dict)  # a delegation's latest answer text, by request
     voice_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     own_identity: str = ""
     sfu: Optional[tuple[str, str]] = None  # the join's SFU token, used by the first voice start if still valid
@@ -153,6 +159,7 @@ class MatrixRTCService:
         self.host = host
         self.config = config
         self._consumer_factory = consumer_factory
+        self._direct_factory: Optional[Callable[[], Any]] = None  # tests: a fake direct voice session
         self._http = http
         self.calls: dict[str, Call] = {}
         self.members: dict[str, dict[tuple[str, str], p.Membership]] = {}
@@ -591,16 +598,19 @@ class MatrixRTCService:
     def note_held_message(self, room_id: str, preview: dict) -> None:
         """A held text's preview for the call's voice (the consumer shapes it into its realtime item)."""
         call = self.calls.get(room_id)
-        if call is not None and call.consumer and call.voice == "on" and call.state in {"calling", "active"}:
-            self._spawn(call, self._send_consumer(call, {"type": "preview", **preview}))
+        if call is None or call.voice != "on" or call.state not in {"calling", "active"}:
+            return
+        from .call_room import preview_content
+        if call.direct is not None:  # quiet context, shaped in one place
+            self._spawn(call, call.direct.thinking(preview_content(preview)))
 
     def note_reply(self, request_id: str, text: str) -> bool:
         """The handed-off request's turn sent (or edited) its answer: the voice may speak it. True when the request
         is pending on a live call (the answer reaches the voice), False when there is no such call."""
         call = self._pending_call(request_id)
-        if call and text:
-            self._spawn(call, self._send_consumer(call, {"type": "reply", "text": text[:8000], "final": False,
-                                                         "request": call.pending[request_id]}))
+        if call and text and call.direct is not None:  # progress, quiet and delegation-scoped; the last is the answer
+            call.answers[request_id] = text[:16000]
+            self._spawn(call, call.direct.thinking(text[:4000], delegation_id=call.pending[request_id]))
         return call is not None
 
     def note_turn_complete(self, request_id: str, ok: bool) -> None:
@@ -608,21 +618,24 @@ class MatrixRTCService:
         call = self._pending_call(request_id)
         if call:
             delegation = call.pending.pop(request_id)
-            self._spawn(call, self._send_consumer(call, {"type": "turn_done", "ok": bool(ok), "request": delegation}))
+            answer = call.answers.pop(request_id, "")
+            if call.direct is not None:
+                self._spawn(call, self._direct_result(call, delegation, answer, ok))
+
+    async def _direct_result(self, call: Call, delegation_id: str, answer: str, ok: bool, error: str = "") -> None:
+        """A delegation's result: Kip's answer as commentary (voiced in the model's own words), or a structured status
+        when the turn produced none."""
+        result = answer or json.dumps({"status": "completed_without_answer"} if ok else
+                                      {"status": "failed", "error": error or "turn_failed"})
+        await call.direct.commentary(delegation_id, result)
 
     async def _consume(self, call: Call, consumer: ConsumerSession) -> None:
         async for message in consumer.messages():
             if consumer is not call.consumer or call.state == "ended":
                 return
             kind = message.get("type")
-            if kind == "delegate" and isinstance(message.get("text"), str) and message["text"].strip():
-                await self._handoff(call, message["text"][:4000], str(message.get("id") or "")[:200])
-            elif kind == "transcript" and message.get("role") in {"user", "assistant"} and str(message.get("text") or "").strip():
-                # What was said on the call, both sides: recorded in the room's session only while every eligible
-                # participant is someone Kip takes requests from (as a handoff is).
-                if self.dispatch_authorized(call.room_id):
-                    await self.host._rtc_record_utterance(call.room_id, call.call_id, str(message["role"]),
-                                                          str(message["text"])[:8000], str(message.get("id") or "")[:200])
+            if kind == "offer" and isinstance(message.get("sdp"), str):
+                await self._direct_open(call, consumer, message["sdp"])
             elif kind == "hangup":
                 await self._end(call, str(message.get("reason") or "consumer ended the call")[:200])
                 return
@@ -633,6 +646,54 @@ class MatrixRTCService:
         if call.state != "ended" and consumer is call.consumer:
             await self._end(call, "consumer exited")
 
+    async def _direct_open(self, call: Call, consumer: ConsumerSession, offer_sdp: str) -> None:
+        """Open the voice model's session (``voice_backend``) for the consumer's WebRTC offer, answer the consumer, and
+        run the session's events here: delegations become the room session's turns, transcripts its rows."""
+        from . import voice_backend
+        try:
+            direct = self._direct_factory() if self._direct_factory is not None else voice_backend.create(
+                self.config.voice_backend)
+        except Exception as exc:
+            logger.warning("Matrix RTC: no voice backend %r: %s", self.config.voice_backend, _safe(exc))
+            await self._send_consumer(call, {"type": "answer", "error": "voice session not opened"})
+            return
+        try:
+            answer = await direct.create_call(offer_sdp, self._voice_instructions())
+            await direct.connect_sideband()
+        except Exception as exc:
+            logger.warning("Matrix RTC: direct voice session for %s not opened: %s", call.call_id, _safe(exc))
+            with contextlib.suppress(Exception):
+                await direct.close()
+            await self._send_consumer(call, {"type": "answer", "error": "voice session not opened"})
+            return
+        if consumer is not call.consumer or call.state not in {"calling", "active"}:
+            await direct.close()
+            return
+        call.direct = direct
+        await self._send_consumer(call, {"type": "answer", "sdp": answer})
+        self._spawn(call, self._direct_events(call, direct))
+
+    async def _direct_events(self, call: Call, direct: Any) -> None:
+        heard = 0
+        try:
+            async for event in direct.events():
+                if call.direct is not direct or call.state == "ended":
+                    return
+                if event["type"] == "delegation":  # the room's session takes its turn (on the caller's latest words)
+                    await self._handoff(call, (event.get("text") or "")[:4000], event["id"][:200])
+                elif event["type"] == "transcript" and self.dispatch_authorized(call.room_id):
+                    heard += 1
+                    await self.host._rtc_record_utterance(call.room_id, call.call_id, event["role"], event["text"][:8000],
+                                                          event.get("id") or f"d{heard}")
+                elif event["type"] == "error":
+                    logger.warning("Matrix RTC: direct voice session error: %s", event.get("message"))
+                elif event["type"] == "closed":
+                    break
+        except Exception as exc:
+            logger.warning("Matrix RTC: direct voice session lost: %s", _safe(exc))
+        if call.direct is direct and call.state != "ended":
+            await self._end(call, "voice session ended")
+
     async def _handoff(self, call: Call, text: str, delegation_id: str = "") -> None:
         """Delegated work goes to the call's backing room's normal text session, whatever the headcount: a group
         room's session for a group-backed call, the DM for a DM-backed one. Group-call speech is unattributed and
@@ -640,8 +701,7 @@ class MatrixRTCService:
         eligible participant. The voice layer never approves or operates anything; the room session does the work
         under its normal dispatch and approval cards, and only its request-correlated answer comes back."""
         if not self.dispatch_authorized(call.room_id):  # not everyone on the call is someone Kip takes requests from
-            await self._send_consumer(call, {"type": "turn_done", "ok": False, "request": delegation_id,
-                                             "error": "not_authorized"})
+            await self._refuse(call, delegation_id, "not_authorized")
             return
         users = sorted({m.user_id for m in self._participants(call)})
         # Attributed only in the call room's own 1:1 DM with only its owner on the call.
@@ -655,8 +715,11 @@ class MatrixRTCService:
         except Exception as exc:
             call.pending.pop(request_id, None)
             logger.warning("Matrix RTC: voice request delivery failed: %s", _safe(exc))
-            await self._send_consumer(call, {"type": "turn_done", "ok": False, "request": delegation_id,
-                                             "error": "not_delivered"})
+            await self._refuse(call, delegation_id, "not_delivered")
+
+    async def _refuse(self, call: Call, delegation_id: str, error: str) -> None:
+        if call.direct is not None:
+            await self._direct_result(call, delegation_id, "", False, error)
 
     # ── internals ──────────────────────────────────────────────────────────────────────────────
     def _check_live(self, call: Call) -> None:
@@ -781,14 +844,18 @@ class MatrixRTCService:
             "own_key": {"index": call.own_index, "key": _b64(call.own_key)},
             "remote_keys": [{"identity": ident, "index": i, "key": _b64(k)}
                             for ident, ks in call.remote_keys.items() for i, k in ks.items()],
-            "peer": call.controller, "direction": call.direction, "instructions": self._voice_instructions()})
+            "peer": call.controller, "direction": call.direction})
         await self._push_members(call)
 
     async def _voice_stop(self, call: Call) -> None:
-        """Close the provider session and media (the consumer); Kip stays in the call. Requests still in flight
-        are answered in text (``note_reply`` sees no live voice), never spoken into a later session."""
+        """Close the voice model's session and the media (the consumer); Kip stays in the call. Answers to requests
+        still in flight stay in the room's session: never posted, never spoken into a later session."""
         consumer, call.consumer, call.voice = call.consumer, None, "off"
+        direct, call.direct = call.direct, None
         call.pending.clear()
+        if direct is not None:
+            with contextlib.suppress(Exception):
+                await direct.close()
         logger.info("Matrix RTC: voice stopped for call %s (nobody eligible is on the call)", call.call_id)
         if consumer is not None:
             with contextlib.suppress(Exception):
@@ -827,6 +894,10 @@ class MatrixRTCService:
         call.own_key = b""
         call.remote_keys.clear()
         call.voice, call.sfu = "off", None
+        direct, call.direct = call.direct, None
+        if direct is not None:
+            with contextlib.suppress(Exception):
+                await direct.close()
         consumer, call.consumer = call.consumer, None
         if consumer is not None:
             with contextlib.suppress(Exception):
