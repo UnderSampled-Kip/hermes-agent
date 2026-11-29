@@ -1130,8 +1130,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         ``GatewayRunner._running_agents``): exactly the set the drain waits on. Returns count."""
         run_ids = {
             run_id for run_id, task in self._active_run_tasks.items() if not task.done()
-        } | set(self._active_run_agents)
+        } | set(self._active_run_agents) | set(self._draining_runs)
         _api_runs._mark_shutdown_interrupted_runs(self, run_ids)
+        _api_runs.cancel_drains(self)
         # Dedupe by identity: an agent in both registries must be interrupted once.
         agents = {id(agent): agent for agent in (
             *self._active_run_agents.values(), *self._shutdown_interruptible_agents.values())
@@ -4028,6 +4029,12 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         files, #37011).
         """
         self._mark_disconnected()
+        if getattr(self, "_draining_runs", None):
+            draining = set(self._draining_runs)
+            _api_runs._mark_shutdown_interrupted_runs(self, draining)
+            tasks = [drain.task for drain in self._draining_runs.values() if drain.task is not None]
+            _api_runs.cancel_drains(self)
+            await asyncio.gather(*tasks, return_exceptions=True)  # their ends are written before the stores close
         # getattr: disconnect() tolerates bare __new__ fixtures (pinned in test_api_server_run_idempotency).
         routed = getattr(self, "_response_stores", {})
         stores = [s for s in (getattr(self, "_response_store", None), *list(routed.values())) if s is not None]

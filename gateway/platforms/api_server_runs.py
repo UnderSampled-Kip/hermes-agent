@@ -29,6 +29,9 @@ except ImportError:
 
 from gateway.platforms.api_server_room_grants import _json_error, _room_grant_error_response, room_run_claims
 from gateway.turn_executor import _UnboundedThreadExecutor
+from gateway.platforms.api_server_run_drain import (
+    background_arrived, background_event, cancel_drains, drain_run, overlay_drain, stop_drain,
+)
 from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
 from persistence import AuthorityRefusal
 
@@ -277,6 +280,7 @@ def _initialize_run_state(self, *, store_factory) -> None:
     self._run_shutdown_requested_at: Optional[float] = None
     # Streaming run id -> its canonical admission id, held while that request observes the turn.
     self._run_admission_aliases: dict[str, str] = {}
+    self._draining_runs: dict[str, Any] = {}  # run id -> its ``Drain``: a final went out and its work runs on
     (
         self._run_owners, self._run_streams, self._run_streams_created, self._active_run_agents,
         self._active_run_tasks, self._run_statuses, self._run_approval_sessions,
@@ -467,7 +471,7 @@ def _durable_run_status(self, request: web.Request, run_id: str) -> dict[str, An
         # retained run record still names the object, the requested model and the served runtime.
         retained = self._run_statuses.get(run_id) or {}
         return {"object": "hermes.run", **{key: retained[key] for key in ("model", "runtime", "created_at")
-                                           if key in retained}, **canonical}
+                                           if key in retained}, **overlay_drain(self, request, run_id, canonical, retained)}
     status = self._run_statuses.get(run_id)
     if status is not None:
         if run_id in self._run_idempotency_ids:
@@ -1088,6 +1092,15 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
             loop.call_soon_threadsafe(run.put_event, _run_event(
                 run_id, "message.interim", text=text, already_streamed=bool(already_streamed)))
 
+    def _on_background(payload: dict, forward: bool) -> None:
+        # From the native reader's thread, whatever the turn is doing by then.
+        def arrived() -> None:
+            if forward:
+                with suppress(Exception):
+                    run.put_event(_run_event(run_id, "run.background", **background_event(payload)))
+            background_arrived(self, run_id, payload)
+        loop.call_soon_threadsafe(arrived)
+
     def _finish(status: str, extra: Optional[dict] = None, **fields: Any) -> None:
         """Terminal status, then best-effort ``run.<status>`` event; key order is wire shape."""
         extra = extra or {}
@@ -1101,6 +1114,7 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
             # need not yield to already-scheduled commentary/tool callbacks.
             loop.call_soon(run.put_event, _run_event(run_id, f"run.{status}", **fields, **extra))
 
+    stop_watching = None
     try:
         # Shutdown landed between admission and the task's first tick: nothing to
         # interrupt yet, and starting a turn now would outlive the gateway.
@@ -1112,7 +1126,8 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
             _finish("cancelled")
             return
         if run.admission is not None:
-            from gateway.session_api_turn import observe_api_controls, observe_api_turn
+            from gateway.session_api_turn import observe_api_controls, observe_api_turn, watch_api_background
+            stop_watching = watch_api_background(run.admission, _on_background)
             tool_cb = self._make_run_event_callback(run_id, loop)
 
             def _control_cb(event_type, prompt):
@@ -1132,7 +1147,7 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
 
             with observe_api_controls(run.admission, _control_cb):
                 result, usage = await observe_api_turn(
-                    run.admission, stream_delta_callback=_text_cb,
+                    run.admission, stream_delta_callback=_text_cb, interim_assistant_callback=_interim_cb,
                     tool_start_callback=_tool_start, tool_complete_callback=_tool_complete)
             # The canonical turn has no agent object here; the served pair rides on the
             # committed usage/result runtime metadata when the turn recorded one.
@@ -1167,7 +1182,11 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
                 runtime=served_runtime, requested_runtime=requested if any(requested.values()) else None,
                 route_source=("model_routes" if run.agent_kwargs.get("route")
                               else "raw_request" if any(requested.values()) else "global"))
-            _finish(status, fields, output=result.get("final_response", ""), usage=usage, runtime=served_runtime)
+            output = result.get("final_response", "")
+            drained = (await drain_run(self, run, output=output, usage=usage, runtime=served_runtime,
+                                       missed_steer=fields.get("pending_steer"))
+                       if status == "completed" and run.admission is not None else {})
+            _finish(drained.pop("status", status), {**fields, **drained}, output=output, usage=usage, runtime=served_runtime)
     except asyncio.CancelledError:
         _finish("cancelled")
         raise
@@ -1189,6 +1208,8 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
         # On cancellation (/stop) the executor thread may still block on an approval
         # Event; unregistering releases it. Idempotent on normal completion.
         _unregister_approval_notify(run.approval_session_key)
+        if stop_watching is not None:
+            stop_watching()
         with suppress(Exception):
             loop.call_soon(run.put_event, None)  # close after the queued events
         _retire_live_run(self, run_id)
@@ -1454,7 +1475,7 @@ async def _handle_steer_run(self, request: web.Request, *, _api_server) -> web.R
         agent = None
     # /stop keeps agent refs during cooperative shutdown, so the status gate (not the
     # agent ref) is what rejects stop-then-steer.
-    if status.get("status") != "running" or (owned is None and not hasattr(agent, "steer")):
+    if status.get("status") not in ("running", "waiting_for_approval") or (owned is None and not hasattr(agent, "steer")):
         return _steer_refused(_openai_error, run_id)
     body, err = await self._read_json_body(request)
     if err:
@@ -1483,7 +1504,9 @@ async def _handle_steer_run(self, request: web.Request, *, _api_server) -> web.R
             _mark_run_event(self, run_id, "run.steered", accepted=True)
             return web.json_response({"object": "hermes.run.steer", "run_id": run_id, "accepted": True})
     try:
-        accepted = bool(agent.steer(steer_text))
+        # ``send``, not ``agent.steer``: a native turn is its runtime's, and that buffer is read only by Hermes' own loop.
+        from agent.agent_runtime import Fate, SessionRef, send
+        accepted = await asyncio.to_thread(send, SessionRef(agent), steer_text) is not Fate.MISSED
     except Exception as exc:
         logger.exception("[api_server] steer failed for run %s", run_id)
         return _json_error(_openai_error, _api_server._redact_api_error_text(exc), code="steer_failed", status=500)
@@ -1514,6 +1537,8 @@ async def _handle_stop_run(self, request: web.Request, *, _api_server) -> web.Re
         self, request, _api_server=_api_server, permission="stop", active_fallback=True)
     if err is not None:
         return err
+    if stop_drain(self, run_id):  # the turn is over: what is left to stop is its work
+        return web.json_response({"run_id": run_id, "status": "stopping"})
     # A run whose turn a live Bot Chat owns (``_execute_run_via_live_owner``) is not an API
     # admission: its stop is the legacy in-process task cancel below, never ``stop_run``.
     if (getattr(self.gateway_runner, 'session_authority', None) is not None
@@ -1573,10 +1598,12 @@ def _sweep_orphaned_runs_once(self, now: Optional[float] = None) -> None:
         now = time.time()
     for run_id, created_at in list(self._run_streams_created.items()):
         stream = self._run_streams.get(run_id)
-        if now - created_at <= self._RUN_STREAM_TTL or (stream is not None and stream.subscribers):
+        task = self._active_run_tasks.get(run_id)
+        # A live Run keeps its stream: a follower that lost its transport resumes from its cursor, and the backlog is bounded.
+        if (now - created_at <= self._RUN_STREAM_TTL or (stream is not None and stream.subscribers)
+                or run_id in self._draining_runs or (task is not None and not task.done())):
             continue
         logger.debug("[api_server] sweeping expired run transport %s", run_id)
-        task = self._active_run_tasks.get(run_id)
         # Transport TTL bounds buffering; live control state survives until the task returns.
         _drop_run_transport(self, run_id)
         if task is None or task.done():

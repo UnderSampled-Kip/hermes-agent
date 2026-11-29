@@ -492,6 +492,42 @@ def wire_api_observers(agent, owner, want_interim):
         agent.interim_assistant_callback = interim_assistant_callback
 
 
+def api_interim_observed(authority, session_id):
+    """A Run's stream is reading commentary: the turn produces it whatever the chat display wants."""
+    return any(observer.get('interim_assistant_callback') for observer in _api_observers(authority, session_id))
+
+
+def watch_api_background(admitted, sink):
+    """``sink(payload, forward)`` for this session's native background results until the returned stop is called. They
+    outlive the turn and its observers, so a Run that parked on its work watches the session, not an admission. Every open
+    Run of the session hears of each result, because any of them may be waiting on that work, but only the newest one
+    (``forward``) carries it on its stream: a session's Runs have one reader, who would otherwise read it once per Run."""
+    authority, _ref, row = admitted
+    session_id = row['target_session_id']
+    watchers = getattr(authority, 'api_background_watchers', None)
+    if watchers is None:
+        watchers = authority.api_background_watchers = {}
+    watchers.setdefault(session_id, []).append(sink)
+
+    def stop():
+        registered = watchers.get(session_id, [])
+        if sink in registered:
+            registered.remove(sink)
+        if not registered:
+            watchers.pop(session_id, None)
+    return stop
+
+
+def notify_api_background(authority, session_id, payload):
+    import logging
+    watchers = tuple(getattr(authority, 'api_background_watchers', {}).get(session_id, ()))
+    for sink in watchers:
+        try:
+            sink(payload, sink is watchers[-1])
+        except Exception:
+            logging.getLogger(__name__).warning('API background watcher failed for %s', session_id, exc_info=True)
+
+
 def publish_api_event(authority, session_id, event_type, payload):
     if event_type == 'message.delta' and payload['text'] is not None:  # a None segment boundary is viewer-only
         return _notify_observers(authority, session_id, 'stream_delta_callback', payload['text'])

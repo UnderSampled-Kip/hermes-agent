@@ -554,10 +554,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             self._local_notice_callback_sync if local_viewer_turn(self) else self._notice_callback_sync)
         agent.reasoning_callback = None  # per turn: a reused agent never keeps an earlier API turn's sink
         if self._approval_owner is not None:
-            from gateway.session_api_turn import api_execution, wire_api_observers
+            from gateway.session_api_turn import api_execution, api_interim_observed, wire_api_observers
             if api_execution.get() is not None:
                 # The API request's SSE observes reasoning/status/commentary through its admission.
-                wire_api_observers(agent, self._approval_owner, want_interim_messages)
+                wire_api_observers(agent, self._approval_owner, want_interim_messages or api_interim_observed(
+                    *self._approval_owner[:2]))
         # A platform send can't be retracted; a local viewer withdraws the keyed notice.
         agent.notice_clear_callback = self._local_notice_clear_callback_sync if local_viewer_turn(self) else None
         agent.event_callback = ctx._event_callback_sync
@@ -573,6 +574,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 live = _authority.sessions.get(_session_id)
                 if live is None:
                     return None
+                from gateway.session_api_turn import notify_api_background
+                notify_api_background(_authority, _session_id, payload)
                 return live.event_stream.publish(_session_id, payload, event_type="background.complete")
 
             agent._native_background_publish = publish_native_background
