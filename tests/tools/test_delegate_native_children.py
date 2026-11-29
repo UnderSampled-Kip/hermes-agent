@@ -32,7 +32,7 @@ class TurnSession:
     """Codex-shaped: ``send`` is an RPC into the running turn, so nothing stays held on this side."""
 
     def __init__(self, accepts=True):
-        self.accepts, self.taken = accepts, []
+        self.accepts, self.taken, self.calls = accepts, [], []
 
     fate = Fate.DELIVERED
 
@@ -41,7 +41,17 @@ class TurnSession:
         _active_subagents_lock.release()
         if self.accepts:
             self.taken.append(text)
+            self.calls.append((text, {"external": external}))
         return self.fate if self.accepts else Fate.MISSED
+
+
+class InterruptSession(TurnSession):
+    """A session whose ``send`` also takes ``interrupt`` (the controller's explicit redirect)."""
+
+    def send(self, text, *, external=False, interrupt=False):
+        fate = super().send(text, external=external)
+        self.calls[-1][1]["interrupt"] = interrupt
+        return fate
 
 
 class QueueSession(TurnSession):
@@ -133,11 +143,42 @@ def test_a_steer_after_steering_closed_is_refused_even_if_the_runtime_refuses_fi
     assert "error" in steer(sid)
 
 
-def test_the_inactivity_warning_reaches_a_native_child_instead_of_coming_back_as_a_missed_steer():
+def test_the_inactivity_warning_reaches_a_native_child_as_outside_text_never_the_controllers():
     child = Child(TurnSession())
     _warn_child_budget(child, 40, 50)
-    assert "delegation budget warning" in child.native_session.taken[0]
+    [(text, kw)] = child.native_session.calls
+    assert "delegation budget warning" in text and kw == {"external": True}
     assert child._pending_steer is None
+
+
+def test_only_an_explicit_redirect_asks_a_native_session_to_cut_its_work():
+    child = Child(InterruptSession())
+    assert child.redirect("stop, use postgres") is True
+    assert child.native_session.calls == [("stop, use postgres", {"external": False, "interrupt": True})]
+
+
+def test_a_redirect_into_a_session_without_interrupt_is_still_its_send():
+    """Codex-shaped ``send(text, *, external)``: the redirect is taken as before, never refused for the keyword."""
+    child = Child(TurnSession())
+    assert child.redirect("stop, use postgres") is True
+    assert child.native_session.calls == [("stop, use postgres", {"external": False})]
+
+
+def test_a_plain_steer_into_a_native_child_never_asks_for_a_cut(registered):
+    child = Child(InterruptSession())
+    steer(registered(child))
+    assert child.native_session.calls == [("use postgres", {"external": False, "interrupt": False})]
+
+
+def test_the_gateway_steer_of_a_native_parent_joins_its_turn_never_the_buffer_only_hermes_reads():
+    from gateway.run_busy import GatewayBusySessionMixin
+
+    parent = Child(InterruptSession())
+    parent._active_children, parent._active_children_lock = [], threading.Lock()
+    runner = types.SimpleNamespace(_steer_active_subagents=GatewayBusySessionMixin._steer_active_subagents)
+    assert GatewayBusySessionMixin._steer_running_agent(runner, parent, "use postgres") is True
+    assert parent.native_session.calls == [("use postgres", {"external": False, "interrupt": False})]
+    assert parent._pending_steer is None
 
 
 def test_the_gateway_steer_fan_out_reaches_a_native_child():

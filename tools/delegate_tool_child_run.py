@@ -315,14 +315,15 @@ def _budget_warning_text(idle_seconds: float, child_timeout: float) -> str:
     )
 
 def _warn_child_budget(child: Any, idle_seconds: float, child_timeout: float) -> None:
-    """Queue the one-line warning through the child's steer path (delivered at its next iteration boundary)."""
-    steer = getattr(child, "steer", None)
-    if not callable(steer):
+    """Hold the one-line warning for the child's next boundary. The delegation layer wrote it, not the child's
+    controller, so it travels as outside text (no user authority)."""
+    queue_external = getattr(child, "queue_external", None)
+    if not callable(queue_external):
         return
     try:
         text = _budget_warning_text(idle_seconds, child_timeout)
-        if send(SessionRef(child), text) is Fate.MISSED:
-            steer(text)
+        if send(SessionRef(child), text, external=True) is Fate.MISSED:
+            queue_external(text)
     except Exception as exc:
         logger.debug("budget warning steer failed: %s", exc)
 

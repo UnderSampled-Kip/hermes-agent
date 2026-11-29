@@ -139,12 +139,14 @@ class NativeRuntime(AgentRuntime):
         session = self.session(agent)
         return session.idle_seconds() if session is not None else 0.0
 
-    def send(self, agent: Any, text: str, *, external: bool = False) -> Fate:
-        """The session owns the native protocol; with no live session, or a turn being stopped, nothing takes this."""
+    def send(self, agent: Any, text: str, *, external: bool = False, interrupt: bool = False) -> Fate:
+        """The session owns the native protocol; with no live session, or a turn being stopped, nothing takes this. A
+        session whose ``send`` has no ``interrupt`` takes a redirect as it takes any other message."""
         session = self.session(agent)
         if session is None or getattr(agent, "_interrupt_requested", False):
             return Fate.MISSED
-        fate = session.send(text, external=external)
+        cut = {"interrupt": True} if interrupt and "interrupt" in inspect.signature(session.send).parameters else {}
+        fate = session.send(text, external=external, **cut)
         if fate is not Fate.MISSED and not external:
             agent._turn_user_intervened = True
         return fate

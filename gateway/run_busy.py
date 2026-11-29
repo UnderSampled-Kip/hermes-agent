@@ -486,9 +486,14 @@ class GatewayBusySessionMixin:
         return accepted
 
     def _steer_running_agent(self, running_agent: Any, text: str) -> bool:
-        """``running_agent.steer(text)`` plus fan-out to its active subagents (see
-        :meth:`_steer_active_subagents`); True when the parent or any child queued it."""
-        accepted = bool(running_agent.steer(text))
+        """Into the parent's running turn (``send``: a native runtime owns that turn, and ``steer``'s buffer is read only
+        by Hermes' own loop) plus fan-out to its active subagents (see :meth:`_steer_active_subagents`); True when the
+        parent or any child queued it."""
+        from agent.agent_runtime import Fate, SessionRef, live_native_session, send
+        if live_native_session(running_agent) is not None:
+            accepted = send(SessionRef(running_agent), text) is not Fate.MISSED or bool(running_agent.steer(text))
+        else:
+            accepted = bool(running_agent.steer(text))
         return bool(self._steer_active_subagents(running_agent, text)) or accepted
 
     async def _session_has_compression_in_flight(self, session_key: str) -> bool:

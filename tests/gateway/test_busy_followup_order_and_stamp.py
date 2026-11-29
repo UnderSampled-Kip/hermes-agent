@@ -311,16 +311,16 @@ async def test_the_next_message_waits_until_a_queued_one_has_its_fifo_place(tmp_
     assert order.index("placed first") < order.index("preempt second") < order.index("answered first")
 
 
-def test_the_busy_redirect_into_a_native_session_is_marked_the_controllers_own(monkeypatch):
-    """The native session tells the controller's own message (a real user message) from a coordinator's steer."""
+def test_the_busy_redirect_into_a_native_session_asks_it_to_cut_its_work(monkeypatch):
+    """The redirect is the one send that may interrupt; a steer joins at the next boundary."""
     import agent.agent_runtime as ar
     from agent import interrupt_control
     seen = []
     monkeypatch.setattr(ar, "live_native_session", lambda agent: object())
-    monkeypatch.setattr(ar, "send", lambda ref, text, **kw: seen.append((text, ar.controller_input.get())) or ar.Fate.QUEUED)
+    monkeypatch.setattr(ar, "send", lambda ref, text, **kw: seen.append((text, kw)) or ar.Fate.QUEUED)
     owner = next(c for c in vars(interrupt_control).values() if isinstance(c, type) and "redirect" in vars(c))
     assert owner.redirect(SimpleNamespace(), "Oh, nvm") is True
-    assert seen == [("Oh, nvm", True)] and ar.controller_input.get() is False
+    assert seen == [("Oh, nvm", {"interrupt": True})]
 
 
 @pytest.mark.asyncio

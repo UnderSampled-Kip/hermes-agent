@@ -20,7 +20,6 @@ from __future__ import annotations
 import enum
 import logging
 import threading
-from contextvars import ContextVar
 import weakref
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -197,11 +196,12 @@ class AgentRuntime(ABC):
         if callable(request):
             request()
 
-    def send(self, agent: Any, text: str, *, external: bool = False) -> Fate:
+    def send(self, agent: Any, text: str, *, external: bool = False, interrupt: bool = False) -> Fate:
         """Take ``text`` into the turn running on this session, or MISSED. ``external``: it is not from the controller,
-        so the runtime's carrier must not give it user authority. Text a turn could not deliver before it ended comes
-        back in the result, ``pending_steer`` or ``pending_external``; the latter must never run as a user turn.
-        Callers go through the module-level ``send``."""
+        so the runtime's carrier must not give it user authority. ``interrupt``: the controller's explicit redirect, which
+        may cut the work in progress; without it the text joins the turn at its next boundary and cuts nothing. Text a
+        turn could not deliver before it ended comes back in the result, ``pending_steer`` or ``pending_external``; the
+        latter must never run as a user turn. Callers go through the module-level ``send``."""
         return Fate.MISSED
 
     def stop_surviving_writer(self, binding: Callable[[str], Any]) -> bool:
@@ -243,9 +243,10 @@ class HermesRuntime(AgentRuntime):
         finally:
             agent._turn_running = False
 
-    def send(self, agent: Any, text: str, *, external: bool = False) -> Fate:
+    def send(self, agent: Any, text: str, *, external: bool = False, interrupt: bool = False) -> Fate:
         """Held for the ordinary loop to drain before its next model request. An idle agent would only hold it until
-        some later turn, so it is MISSED."""
+        some later turn, so it is MISSED. ``interrupt`` changes nothing here: the loop's own redirect is
+        ``AIAgent.redirect``."""
         if not getattr(agent, "_turn_running", False):
             return Fate.MISSED
         if external:
@@ -540,9 +541,6 @@ def close_runtime_sessions(agent: Any) -> None:
 # cannot be invalidated by an admission racing the teardown it authorises. The lock is never held while plugin
 # ``on_unload`` callbacks run (the ledger retires first, then disposes).
 _lifecycle_lock = threading.RLock()
-# True while ``send`` carries the controller's own message, typed while its turn runs (the busy redirect), as opposed to a
-# coordinator's steer into its worker or outside news. A native session may deliver the former as a real user message.
-controller_input: ContextVar[bool] = ContextVar("controller_input", default=False)
 _owner_bound: dict[int, weakref.ref] = {}
 _in_flight: dict[int, tuple[AgentRuntime, str, int]] = {}  # agent id -> (runtime, work label, depth)
 _retired: weakref.WeakSet = weakref.WeakSet()
@@ -610,7 +608,7 @@ def active_runtime_work(runtime: AgentRuntime) -> tuple[str, ...]:
     return tuple(work)
 
 
-def _send_to_session(agent: Any, text: str, external: bool) -> Fate:
+def _send_to_session(agent: Any, text: str, external: bool, interrupt: bool = False) -> Fate:
     """Into the generation that owns this agent's session (never its replacement), else the live runtime for its
     api_mode. A retired generation is not entered; a send into a live one is admitted work, so it cannot race that
     runtime's unload. A runtime that fails has not taken the message."""
@@ -620,7 +618,8 @@ def _send_to_session(agent: Any, text: str, external: bool) -> Fate:
             if not _admit(agent, runtime, "send"):
                 return Fate.MISSED
     try:
-        return runtime.send(agent, text, external=external)
+        # ``interrupt`` only when asked: a runtime written before it keeps its ``send(agent, text, *, external)``.
+        return runtime.send(agent, text, external=external, **({"interrupt": True} if interrupt else {}))
     except Exception:
         logger.warning("runtime %s send failed", runtime.name, exc_info=True)
         return Fate.MISSED
@@ -629,15 +628,16 @@ def _send_to_session(agent: Any, text: str, external: bool) -> Fate:
             end_runtime_turn(agent)
 
 
-def send(ref: SessionRef, text: str, *, external: bool = False) -> Fate:
+def send(ref: SessionRef, text: str, *, external: bool = False, interrupt: bool = False) -> Fate:
     """Send ``text`` into a session: into its running turn if it has one, else into a turn the host starts for it (the
-    host taking that turn is DELIVERED). ``external`` is True only when the message is not from the controller."""
+    host taking that turn is DELIVERED). ``external`` is True only when the message is not from the controller;
+    ``interrupt`` only for the controller's explicit redirect (``AgentRuntime.send``)."""
     if not text or not text.strip():
         return Fate.MISSED
     if external:
         from agent.prompt_builder import quote_authority_frames
         text = quote_authority_frames(text)
-    fate = _send_to_session(ref.agent, text, external) if ref.agent is not None else Fate.MISSED
+    fate = _send_to_session(ref.agent, text, external, interrupt) if ref.agent is not None else Fate.MISSED
     if fate is Fate.MISSED and ref.start_turn is not None and ref.start_turn(text, external):
         return Fate.DELIVERED
     return fate

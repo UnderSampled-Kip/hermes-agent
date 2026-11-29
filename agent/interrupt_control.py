@@ -367,13 +367,9 @@ class InterruptControlMixin:
             return False
         cleaned = text.strip()
 
-        from agent.agent_runtime import Fate, SessionRef, controller_input, live_native_session, send
+        from agent.agent_runtime import Fate, SessionRef, live_native_session, send
         if live_native_session(self) is not None:
-            token = controller_input.set(True)  # the controller's own correction: a real user message where supported
-            try:
-                return send(SessionRef(self), cleaned) is not Fate.MISSED
-            finally:
-                controller_input.reset(token)
+            return send(SessionRef(self), cleaned, interrupt=True) is not Fate.MISSED
 
         # Never kill a tool to deliver guidance; the steer drain puts it on the final tool result.
         # A foreground terminal command would park that delivery until it exits (a 5-minute
