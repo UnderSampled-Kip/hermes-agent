@@ -507,6 +507,23 @@ hermes sessions export --format md --session-id 20250305_091523_a1b2c3d4 --delet
 
 Markdown/QMD export writes one `.md` or `.qmd` file per exported session plus a `manifest.jsonl` with the file path, message count, lineage ids, and SHA-256. Bulk export requires at least one filter; a bare bulk export is refused. `--delete-after-verified` is intentionally limited to `--session-id` and requires `--yes`. Because deleting a parent session also removes its delegate/subagent sessions, this mode exports and verifies each delegate in a separate file before deleting anything. Markdown/QMD files hold the full history shown by the session, including turns archived by in-place compaction. Deletion compares that exact display transcript and the delegate set again inside the same database transaction that performs the delete; any intervening append, rewrite, rewind, compaction, or delegate change refuses deletion. The same display-history rule applies to `--format html`, `--only user-prompts` (with either Markdown or JSONL output), and `/save md|html`. Full-session JSON/JSONL exports (`hermes sessions export` without `--only`) and `/save json` (CLI, messaging, TUI, Desktop) are backups of every stored row, archived rows included (see [Export Sessions](#export-sessions)). `--redact` scrubs secrets (API keys, tokens, credentials) from message content and tool output before writing — recommended for any export you plan to share.
 
+### Export the Current Working Context
+
+`hermes sessions export` writes the full transcript. `hermes sessions context` instead prints the state a runtime would
+continue from after compaction, built by the runtime that holds it: Hermes' active summary and recent rows, Claude
+Code's native summary plus the segment it preserved, or a Codex checkpoint (the Codex plugin may run one paid model call
+on a disposable fork; `--no-model` or its `model_context_export: false` setting forbids that, giving a labelled
+recovery packet instead). A native session that started fresh from carried-over context (after a runtime switch) holds
+that context only in its prompt: its export begins with exactly the context it was given (kept with its binding), or
+with the Hermes rows it was started from when that was the Hermes transcript. It is read-only: no binding, transcript or
+native session is changed.
+
+```bash
+hermes sessions context 20250305_091523_a1b2c3d4            # readable text, current request last
+hermes sessions context 20250305_091523_a1b2c3d4 --json     # fidelity, notices, omissions, items
+hermes sessions context 20250305_091523_a1b2c3d4 --runtime default --no-model
+```
+
 ### Delete a Session
 
 ```bash

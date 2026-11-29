@@ -143,6 +143,18 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
         help="md/qmd only: after verified single-session export, delete that session (needs --yes)")
     _flag(sessions_export, "--force", help="md/qmd only: overwrite an existing export file")
 
+    sessions_context = sessions_subparsers.add_parser(
+        "context", help="Export a session's current working context (post-compaction state) from its source runtime",
+        description="Print the CURRENT working context of one conversation as its source runtime holds it: Hermes' "
+            "active summary and recent rows, Claude Code's native summary plus preserved segment, or a Codex "
+            "checkpoint. Unlike 'export' (the full transcript), this is the state another runtime would continue "
+            "from. Read-only: no binding, transcript or native session is changed. A Codex export may run one "
+            "paid model call on a disposable fork (plugin setting model_context_export; --no-model forbids it).")
+    sessions_context.add_argument("session_id", help="Session ID or unique prefix")
+    sessions_context.add_argument("--runtime", help="Export from this runtime instead of the one holding the newest context")
+    _flag(sessions_context, "--no-model", help="Never run a model call (a Codex export falls back to a recovery packet)")
+    add_json_flag(sessions_context, "Emit the export as JSON")
+
     sessions_delete = sessions_subparsers.add_parser("delete", help="Delete a specific session")
     sessions_delete.add_argument("session_id", help="Session ID to delete")
     add_yes_flag(sessions_delete, "Skip confirmation")
