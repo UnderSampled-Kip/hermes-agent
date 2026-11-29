@@ -2292,7 +2292,6 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         The spoken-turn note rides as a one-shot sidecar, never the persisted user row.
         """
         import uuid
-        from tools.voice_live import voice_live_turn_note
         identity = await self._resolve_room_identity(room_id)
         display_name = await self._get_display_name(room_id, user_id)
         message_id = f"rtc-{uuid.uuid4().hex}"
@@ -2302,7 +2301,7 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             guild_id=identity.server_name, parent_chat_id=None, message_id=message_id)
         await self.handle_message(MessageEvent(
             text=text, source=source, message_type=MessageType.TEXT, message_id=message_id, user_id=user_id,
-            user_name=display_name, metadata={"sidecar_note": voice_live_turn_note(context), "rtc_voice": True}))
+            user_name=display_name, metadata={"matrix_rtc_voice": {"context": context[:6000]}}))
 
     async def _on_invite(self, event: Any) -> None:
         """Auto-join rooms when invited, recording DM rooms in m.direct."""
@@ -2465,6 +2464,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
 
     async def on_processing_start(self, event: MessageEvent) -> None:
         msg_id, room_id = event.message_id, event.source.chat_id
+        if event.metadata.get("matrix_rtc_voice"):
+            return  # a spoken call request has no Matrix event to react to
         if self._reactions_enabled and msg_id and room_id and not event.metadata.get("matrix_reaction"):
             reaction_event_id = await self._send_reaction(room_id, msg_id, "\U0001f440")
             if reaction_event_id:
@@ -2472,6 +2473,10 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         msg_id, room_id = event.message_id, event.source.chat_id
+        if event.metadata.get("matrix_rtc_voice"):
+            if self._rtc is not None:
+                self._rtc.note_turn_complete(room_id, outcome == ProcessingOutcome.SUCCESS)
+            return
         if (not self._reactions_enabled or not msg_id or not room_id or outcome == ProcessingOutcome.CANCELLED
                 or event.metadata.get("matrix_reaction")):
             return  # a reaction turn is not a message to ack

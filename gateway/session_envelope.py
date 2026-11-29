@@ -35,6 +35,7 @@ _WHATSAPP_NATIVE_KEYS = frozenset({'video', 'audio', 'sticker', 'location', 'con
                                    'reaction', 'poll', 'pollUpdate'})
 _WHATSAPP_NATIVE_MAX_BYTES = 16 * 1024
 _MATRIX_REACTION_MAX_BYTES = 4 * 1024
+_MATRIX_RTC_VOICE_CONTEXT_MAX = 6000
 _MATRIX_REACTION_FIELDS = frozenset({'action', 'emoji', 'target_event_id', 'reaction_event_id'})
 # A Matrix edit's turn (plugins/platforms/matrix/edits.py): the edited message, the version it diffs against when that
 # is an earlier edit, and the diff's display format. Replay keeps them: the turn's origin block names the edited message.
@@ -51,6 +52,12 @@ def _native_metadata(event):
     if not isinstance(metadata, dict):
         return None
     if event.source.platform.value == 'matrix':
+        if set(metadata) == {'matrix_rtc_voice'}:  # a spoken request from a live MatrixRTC call
+            voice = metadata['matrix_rtc_voice']
+            context = voice.get('context') if isinstance(voice, dict) and set(voice) == {'context'} else None
+            if not isinstance(context, str) or len(context) > _MATRIX_RTC_VOICE_CONTEXT_MAX:
+                return None
+            return {'matrix_rtc_voice': {'context': context}}
         if 'matrix_reaction' not in metadata:
             return _matrix_edit_metadata(metadata)
         if set(metadata) != {'matrix_reaction'}:
