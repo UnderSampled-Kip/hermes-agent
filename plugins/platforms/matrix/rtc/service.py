@@ -126,6 +126,8 @@ class Call:
     left: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: dict[str, str] = field(default_factory=dict)  # handed-off request id -> the consumer's delegation id
+    dm_room: str = ""  # the controller's 1:1 DM: its text conversation is this call's ambient context (solo only)
+    shared_sent: Optional[bool] = None  # last privacy state told to the consumer
 
     def summary(self) -> dict[str, Any]:
         return {"call_id": self.call_id, "room_id": self.room_id, "peer": self.controller, "state": self.state,
@@ -300,6 +302,7 @@ class MatrixRTCService:
                 await self._send_key_to(call, member)
         if participants and call.state == "calling":
             call.state = "active"
+        await self._push_privacy(call)
         await self._push_members(call)
         if removed and participants:
             await self._rotate_own_key(call)  # whoever left cannot decrypt what Kip says next
@@ -481,9 +484,41 @@ class MatrixRTCService:
                 return call
         return None
 
+    def _mixed(self, call: Call) -> bool:
+        """Anyone besides the controller on the call: the voice hears them all mixed, so a request cannot be
+        attributed to the controller, and nothing from the controller's DM session may be spoken."""
+        return any(m.user_id != call.controller for m in self._participants(call))
+
+    def _in_text_chat(self, call: Call) -> str:
+        return (f"I've put that in {call.controller}'s text chat with Kip instead of answering here, because "
+                "other people are on this call.")
+
+    def note_dm_message(self, room_id: str, *, author: str, text: str) -> None:
+        """A Alex<->Kip DM message (either direction): ambient text-conversation context for a live call that only
+        the controller is on, tagged with its role and author. Never mic input, never a tool result, never spoken
+        on its own. A call with anyone else on it gets none of it."""
+        for call in self.calls.values():
+            if (call.dm_room != room_id or call.state not in {"calling", "active"} or not call.consumer or not text
+                    or author not in {call.controller, self.me[0]} or self._mixed(call)):
+                continue
+            self._spawn(call, self._send_consumer(call, {
+                "type": "dm_context", "role": "user" if author == call.controller else "assistant", "author": author,
+                "room": room_id, "text": text[:4000]}))
+
+    async def _push_privacy(self, call: Call) -> None:
+        """Tell the consumer whether others share the call, before it can hear them: a voice session that already
+        holds DM context must not be the one that talks to them."""
+        shared = self._mixed(call)
+        if call.shared_sent is not shared:
+            call.shared_sent = shared
+            await self._send_consumer(call, {"type": "privacy", "shared": shared})
+
     def note_reply(self, request_id: str, text: str) -> None:
-        """The handed-off request's turn sent (or edited) its answer: the voice may speak it."""
+        """The handed-off request's turn sent (or edited) its answer: the voice may speak it, unless someone
+        else has joined the call since it was asked."""
         call = self._pending_call(request_id)
+        if call and self._mixed(call):
+            return
         if call and text:
             self._spawn(call, self._send_consumer(call, {"type": "reply", "text": text[:8000], "final": False,
                                                          "request": call.pending[request_id]}))
@@ -493,7 +528,13 @@ class MatrixRTCService:
         call = self._pending_call(request_id)
         if call:
             delegation = call.pending.pop(request_id)
-            self._spawn(call, self._send_consumer(call, {"type": "turn_done", "ok": bool(ok), "request": delegation}))
+            self._spawn(call, self._finish(call, delegation, ok, withheld=self._mixed(call)))
+
+    async def _finish(self, call: Call, delegation: str, ok: bool, *, withheld: bool = False) -> None:
+        if withheld:
+            await self._send_consumer(call, {"type": "reply", "text": self._in_text_chat(call), "final": False,
+                                             "request": delegation})
+        await self._send_consumer(call, {"type": "turn_done", "ok": bool(ok), "request": delegation})
 
     async def _consume(self, call: Call, consumer: ConsumerSession) -> None:
         async for message in consumer.messages():
@@ -532,6 +573,20 @@ class MatrixRTCService:
                 "brought me into this call.")})
             return
         participants = sorted({m.user_id for m in self._participants(call)} | {call.controller})
+        if self._mixed(call):
+            # Mixed speakers: the controller being present is no proof they asked. Nothing runs with their DM
+            # session's context or tools and nothing from it is spoken; they get an attributed notice instead.
+            try:
+                await self.host._rtc_relay_to_dm(room, call.controller, text, call_room=call.room_id,
+                                                 participants=participants)
+            except Exception as exc:
+                logger.warning("Matrix RTC: relaying a call request to the DM failed: %s", _safe(exc))
+                await self._send_consumer(call, {"type": "reply", "text": "I couldn't pass that on.",
+                                                 "request": delegation_id})
+                await self._send_consumer(call, {"type": "turn_done", "ok": False, "request": delegation_id})
+                return
+            await self._finish(call, delegation_id, True, withheld=True)
+            return
         request_id = f"rtc-{uuid.uuid4().hex}"
         call.pending[request_id], call.delegations = delegation_id, call.delegations + 1
         try:
@@ -614,6 +669,11 @@ class MatrixRTCService:
         self._spawn(call, self._refresh_membership(call, content, state_key))
         if call.delay_id:
             self._spawn(call, self._restart_delayed_leave(call))
+        resolve = getattr(self.host, "_rtc_handoff_room", None)
+        if callable(resolve):
+            with contextlib.suppress(Exception):
+                call.dm_room = await resolve(call.controller, call.room_id) or ""
+        self._check_live(call)
         call.state = "calling"
         await self._reconcile(call)
 
