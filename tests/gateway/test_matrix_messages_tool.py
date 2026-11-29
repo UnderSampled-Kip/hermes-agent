@@ -30,7 +30,7 @@ class _Adapter:
 
 @pytest.fixture
 def adapter(monkeypatch):
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
     live = _Adapter()
 
     async def on_loop(runner, make_coro, _msg):
@@ -65,7 +65,7 @@ def test_send_stays_in_the_sessions_thread_and_ignores_any_named_room(adapter):
 
 
 def test_send_reports_a_failed_post_and_never_claims_it_was_sent(monkeypatch):
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
     from plugins.platforms.matrix import tools
     failing = _Adapter(ok=False)
 

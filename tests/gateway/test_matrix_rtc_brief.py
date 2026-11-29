@@ -139,7 +139,7 @@ async def test_the_brief_is_bounded():
 
 def test_matrix_call_answer_briefs_the_waiting_ring_on_the_gateway_loop(monkeypatch):
     import plugins.platforms.matrix.tools as T
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
     loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, daemon=True).start()
     try:

@@ -56,7 +56,7 @@ async def test_another_device_of_the_caller_still_in_the_call_keeps_the_ring():
 
 def _tool(monkeypatch, rtc):
     import plugins.platforms.matrix.tools as T
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
     loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, daemon=True).start()
     runner, adapter = SimpleNamespace(_gateway_loop=loop), SimpleNamespace(_rtc=rtc)

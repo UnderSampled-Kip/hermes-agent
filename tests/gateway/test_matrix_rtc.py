@@ -243,7 +243,7 @@ def test_matrix_call_tool_is_bound_to_the_sessions_dm(monkeypatch):
         assert "only works in a Matrix conversation" in tools.matrix_call({"action": "start"})
     finally:
         clear_session_vars(tokens)
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
     monkeypatch.setattr(smt, "_live_adapter", lambda platform: (None, SimpleNamespace(_rtc=None)))
     tokens = set_session_vars(platform="matrix", chat_id=ROOM, user_id=PEER)
     try:
@@ -512,7 +512,7 @@ async def test_matrix_2_0_keys_without_member_id_and_wrong_room_tokens_are_refus
 def test_matrix_call_start_is_rate_limited(monkeypatch):
     from gateway.session_context import clear_session_vars, set_session_vars
     from plugins.platforms.matrix import tools
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
     starts = []
 
     class FakeRTC:

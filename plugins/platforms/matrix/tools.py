@@ -132,7 +132,7 @@ def matrix_messages(args, **kw) -> str:
         return tool_error(f"The text is longer than {_MAX_SEND_CHARS} characters.")
     from gateway.config import Platform
     from model_tools import _run_async
-    from tools.send_message_tool import _dispatch_on_gateway_loop, _live_adapter
+    from gateway.outbound.send import _dispatch_on_gateway_loop, _live_adapter
     runner, adapter = _live_adapter(Platform.MATRIX)
     if adapter is None:
         return tool_error("Posting needs the live gateway Matrix adapter (not available from cron/standalone).")
@@ -210,7 +210,7 @@ def matrix_call(args, **kw) -> str:
         return tool_error("No Matrix DM is bound to this session.")
     from gateway.config import Platform
     from model_tools import _run_async
-    from tools.send_message_tool import _dispatch_on_gateway_loop, _live_adapter
+    from gateway.outbound.send import _dispatch_on_gateway_loop, _live_adapter
     runner, adapter = _live_adapter(Platform.MATRIX)
     rtc = getattr(adapter, "_rtc", None) if adapter is not None else None
     if rtc is None:

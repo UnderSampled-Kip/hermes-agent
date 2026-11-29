@@ -42,7 +42,7 @@ def _gateway_loop():
 
 def test_matrix_call_runs_start_and_hangup_on_the_gateway_loop(monkeypatch):
     import plugins.platforms.matrix.tools as T
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
     loop, thread = _gateway_loop()
     try:
         rtc = _Rtc()

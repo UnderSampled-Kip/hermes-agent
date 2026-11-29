@@ -13,8 +13,9 @@ from gateway.config import Platform
 from gateway.platforms.base import MessageType
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
-from hermes_state import AsyncSessionDB, SessionDB
+from persistence_assembly import open_persistence, profile_scope
 from plugins.platforms.matrix.rtc.call_room import CALL_ENDED_TEXT, CallRooms, preview
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.test_matrix_rtc import ME, PEER
 
 ROOM = "!call-room:example.org"
@@ -22,54 +23,58 @@ ROOM = "!call-room:example.org"
 
 @pytest.fixture
 def db(tmp_path):
-    store = SessionDB(db_path=tmp_path / "state.db")
-    store.create_session("s", source="matrix")
+    store = open_persistence(profile_scope(home=tmp_path))
+    seed_session(store, "s", "matrix")
     yield store
     store.close()
 
 
+def _rows(db):
+    return [row.as_wire_row() for row in db.messages.read_transcript("s")]
+
+
 # ── the minimal API: a real-role message recorded outside any turn ─────────────────────────────────────────────
 def test_an_observed_message_is_an_ordinary_row_of_its_role_recorded_once(db):
-    first = db.append_observed_message("s", "rtc:c1:u1", "user", "hi Kip", {"origin": "spoken", "call_id": "c1"})
-    again = db.append_observed_message("s", "rtc:c1:u1", "user", "hi Kip", {"origin": "spoken", "call_id": "c1"})
-    db.append_observed_message("s", "rtc:c1:u2", "assistant", "Hi Alex!", {"origin": "spoken", "call_id": "c1"})
-    rows = db.get_messages("s")
+    first = db.messages.append_observed_message("s", "rtc:c1:u1", "user", "hi Kip", {"origin": "spoken", "call_id": "c1"})
+    again = db.messages.append_observed_message("s", "rtc:c1:u1", "user", "hi Kip", {"origin": "spoken", "call_id": "c1"})
+    db.messages.append_observed_message("s", "rtc:c1:u2", "assistant", "Hi Alex!", {"origin": "spoken", "call_id": "c1"})
+    rows = _rows(db)
     assert first == again and [(r["role"], r["content"]) for r in rows] == [("user", "hi Kip"), ("assistant", "Hi Alex!")]
     assert all(r.get("display_kind") is None and r["display_metadata"]["origin"] == "spoken" for r in rows)
     with pytest.raises(ValueError):
-        db.append_observed_message("s", "rtc:c1:u3", "tool", "x", {})
+        db.messages.append_observed_message("s", "rtc:c1:u3", "tool", "x", {})
 
 
 def test_an_observed_message_waits_while_a_turn_holds_the_session(db):
-    assert db.try_acquire_session_turn_lease("s", "turn-a", ttl_seconds=60)
+    assert db.coordination.try_acquire_turn_lease(session_id="s", holder="turn-a", ttl_seconds=60)
     with pytest.raises(Exception):
-        db.append_observed_message("s", "rtc:c1:u1", "user", "hi", {"origin": "spoken"})
-    assert db.get_messages("s") == []
+        db.messages.append_observed_message("s", "rtc:c1:u1", "user", "hi", {"origin": "spoken"})
+    assert _rows(db) == []
 
 
 def test_observed_messages_never_make_a_native_binding_stale(db):
-    db.append_message("s", "user", "one")
-    db.append_message("s", "assistant", "reply one")
+    seed_messages(db, "s", {"role": "user", "content": "one"})
+    seed_messages(db, "s", {"role": "assistant", "content": "reply one"})
     head = transcript_head(db, "s")
-    db.append_observed_message("s", "rtc:c1:u1", "user", "spoken words", {"origin": "spoken"})
-    db.append_observed_message("s", "rtc:c1:u2", "assistant", "spoken reply", {"origin": "spoken"})
-    db.append_message("s", "user", "the turn being submitted")
+    db.messages.append_observed_message("s", "rtc:c1:u1", "user", "spoken words", {"origin": "spoken"})
+    db.messages.append_observed_message("s", "rtc:c1:u2", "assistant", "spoken reply", {"origin": "spoken"})
+    seed_messages(db, "s", {"role": "user", "content": "the turn being submitted"})
     assert not binding_is_stale(db, "s", head)
-    db.append_message("s", "assistant", "another runtime answered")
-    db.append_message("s", "user", "next")
+    seed_messages(db, "s", {"role": "assistant", "content": "another runtime answered"})
+    seed_messages(db, "s", {"role": "user", "content": "next"})
     assert binding_is_stale(db, "s", head)  # ordinary unseen rows still count
 
 
 def test_a_native_runtime_gets_exactly_what_was_said_since_its_checkpoint_in_order(db):
     from agent.runtime_history_seed import observed_after
-    db.append_message("s", "user", "earlier turn")
-    db.append_message("s", "assistant", "earlier answer")
+    seed_messages(db, "s", {"role": "user", "content": "earlier turn"})
+    seed_messages(db, "s", {"role": "assistant", "content": "earlier answer"})
     head = transcript_head(db, "s")
     assert observed_after(db, "s", None) == []  # no bound session: nothing to catch up
-    db.append_observed_message("s", "rtc:c1:u1", "user", "hi Kip", {"origin": "spoken"})
-    db.append_observed_message("s", "rtc:c1:u2", "assistant", "Hi! What's up?", {"origin": "spoken"})
-    db.append_observed_message("s", "rtc:c1:u3", "user", "remind me about the dentist", {"origin": "spoken"})
-    db.append_message("s", "user", "how much disk is free")  # the delegated turn's own message
+    db.messages.append_observed_message("s", "rtc:c1:u1", "user", "hi Kip", {"origin": "spoken"})
+    db.messages.append_observed_message("s", "rtc:c1:u2", "assistant", "Hi! What's up?", {"origin": "spoken"})
+    db.messages.append_observed_message("s", "rtc:c1:u3", "user", "remind me about the dentist", {"origin": "spoken"})
+    seed_messages(db, "s", {"role": "user", "content": "how much disk is free"})  # the delegated turn's own message
     got = observed_after(db, "s", head)
     assert [(m["role"], m["text"]) for m in got] == [
         ("user", "hi Kip"), ("assistant", "Hi! What's up?"), ("user", "remind me about the dentist")]
@@ -78,12 +83,12 @@ def test_a_native_runtime_gets_exactly_what_was_said_since_its_checkpoint_in_ord
 
 # ── the exchange: recorded in order, the delegated words become the turn's own message ─────────────────────────
 class _Runner:
-    """The gateway's own observed-row API (``GatewayAgentCacheMixin.append_observed_message``) over a real SessionDB."""
+    """The gateway's own observed-row API (``GatewayAgentCacheMixin.append_observed_message``) over a real storage handle."""
 
     def __init__(self, db):
         import threading
         from gateway.run_agent_cache import GatewayAgentCacheMixin
-        self._session_db, self._agent_cache, self._agent_cache_lock = AsyncSessionDB(db), {}, threading.Lock()
+        self._session_db, self._agent_cache, self._agent_cache_lock = db, {}, threading.Lock()
         self.session_store = SimpleNamespace(get_or_create_session=lambda source, touch_activity=False: SimpleNamespace(
             session_id="s", session_key="agent:main:matrix:dm:" + source.chat_id))
         self.append_observed_message = GatewayAgentCacheMixin.append_observed_message.__get__(self)
@@ -107,15 +112,15 @@ def test_both_sides_are_recorded_in_order_and_a_delegation_takes_the_callers_lat
         await rooms.record(ROOM, "c1", "user", "how much disk is free", "u3")  # closes the first exchange
         await rooms.record(ROOM, "c1", "assistant", "Let me check.", "u4")
         words = rooms.take_request(ROOM)  # Maple delegates: the room's session takes its turn on these words
-        db.append_message("s", "user", words)  # (the turn's own user row)
-        db.append_message("s", "assistant", "/dev/sda1 has 15.2 GB free of 512 GB.")
+        seed_messages(db, "s", {"role": "user", "content": words})  # (the turn's own user row)
+        seed_messages(db, "s", {"role": "assistant", "content": "/dev/sda1 has 15.2 GB free of 512 GB."})
         await rooms.record(ROOM, "c1", "assistant", "About fifteen gigs free.", "u5")  # the voiced paraphrase
         await rooms.flush(ROOM, everything=True)
         return words
 
     words = asyncio.run(run())
     assert words == "how much disk is free"
-    assert [(r["role"], r["content"]) for r in db.get_messages("s")] == [
+    assert [(r["role"], r["content"]) for r in _rows(db)] == [
         ("user", "hi Kip"), ("assistant", "Hi! What's up?"),
         ("user", "how much disk is free"), ("assistant", "/dev/sda1 has 15.2 GB free of 512 GB."),
         ("assistant", "Let me check."), ("assistant", "About fifteen gigs free.")]
@@ -123,18 +128,18 @@ def test_both_sides_are_recorded_in_order_and_a_delegation_takes_the_callers_lat
 
 def test_what_was_said_during_a_running_turn_is_recorded_after_it(db):
     rooms = CallRooms(_Adapter(db))
-    assert db.try_acquire_session_turn_lease("s", "turn-a", ttl_seconds=60)
+    assert db.coordination.try_acquire_turn_lease(session_id="s", holder="turn-a", ttl_seconds=60)
 
     async def run():
         await rooms.record(ROOM, "c1", "user", "and the other disk?", "u1")
         await rooms.record(ROOM, "c1", "assistant", "One moment.", "u2")
         await rooms.record(ROOM, "c1", "user", "thanks", "u3")  # closes the exchange; the lease refuses the write
-        assert db.get_messages("s") == [] and rooms.pending_utterances(ROOM) == 3
-        db.release_session_turn_lease("s", "turn-a")
+        assert _rows(db) == [] and rooms.pending_utterances(ROOM) == 3
+        db.coordination.release_turn_lease(session_id="s", holder="turn-a")
         await rooms.flush(ROOM, everything=True)
 
     asyncio.run(run())
-    assert [r["content"] for r in db.get_messages("s")] == ["and the other disk?", "One moment.", "thanks"]
+    assert [r["content"] for r in _rows(db)] == ["and the other disk?", "One moment.", "thanks"]
 
 
 # ── held texts: preview, read (with receipt), the rest at hang-up in one turn ──────────────────────────────────
@@ -288,7 +293,7 @@ def test_a_text_given_to_the_voice_is_read_receipted_and_recorded_for_kip_and_no
     item, delivered_receipts = asyncio.run(run())
     assert item["text"] == "lunch at 1?\nbring the charger"  # whole, not the first line
     assert delivered_receipts == ["$e1"]
-    rows = [r for r in db.get_messages("s") if "matrix_text" in str(r["content"])]
+    rows = [r for r in _rows(db) if "matrix_text" in str(r["content"])]
     assert [(r["role"], json.loads(r["content"])["text"]) for r in rows] == [("user", "lunch at 1?\nbring the charger")]
     meta = rows[0]["display_metadata"]
     assert (json.loads(meta) if isinstance(meta, str) else meta)["origin"] == "text"
@@ -331,7 +336,7 @@ def test_like_a_smartwatch_long_texts_and_images_only_notify_and_handing_over_op
     voice_turn, wake = turns
     assert voice_turn.message_type == MessageType.VOICE and voice_turn.media_urls == ["/cache/screenshot.png"]
     assert sorted(opened_receipts) == ["$img", "$long"]
-    rows = [r for r in db.get_messages("s") if r["content"] == paste]
+    rows = [r for r in _rows(db) if r["content"] == paste]
     assert len(rows) == 1 and rows[0]["role"] == "user"  # the long text, in full, for Kip's turn
     assert wake.media_urls == ["/cache/clip.mp4"] and "clip.mp4" in wake.text  # never opened: back at hang-up
 
@@ -339,7 +344,7 @@ def test_like_a_smartwatch_long_texts_and_images_only_notify_and_handing_over_op
 def test_a_group_calls_own_turn_can_hang_up_but_not_place_calls(monkeypatch):
     import threading
     import plugins.platforms.matrix.tools as T
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
     from plugins.platforms.matrix.rtc.protocol import call_principal
     loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, daemon=True).start()
