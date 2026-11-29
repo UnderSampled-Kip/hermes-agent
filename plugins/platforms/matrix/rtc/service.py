@@ -152,10 +152,19 @@ class MatrixRTCService:
         self._closing = False
         self.joined: dict[str, set[str]] = {}  # room -> joined Matrix users (room membership, not call membership)
         self._auto_tasks: set = set()  # pending auto-joins (kept referenced)
+        self._loop: Optional[asyncio.AbstractEventLoop] = None  # the gateway loop this service's state belongs to
         # room -> memberships present when someone hung Kip up: their refreshes must not pull Kip back in
         self._auto_suppressed: dict[str, set[tuple[str, str, str]]] = {}
         self._inboxes: dict[str, asyncio.Queue] = {}
         self._workers: dict[str, asyncio.Task] = {}
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """The loop owning the Matrix client, the HTTP session and the locks (the adapter's)."""
+        self._loop = loop
+
+    def _require_owner_loop(self) -> None:
+        if self._loop is not None and asyncio.get_running_loop() is not self._loop:
+            raise CallError("call control must run on the gateway loop")
 
     # ── identity helpers ───────────────────────────────────────────────────────────────────────
     @property
@@ -340,7 +349,7 @@ class MatrixRTCService:
         await self._push_members(call)
         if removed and participants:
             await self._rotate_own_key(call)  # whoever left cannot decrypt what Kip says next
-        elif not participants:
+        elif not participants and not self._still_ringing_out(call):
             self._spawn(call, self._hangup_if_alone(call))
 
     async def on_notification(self, evt: Any) -> None:
@@ -463,6 +472,7 @@ class MatrixRTCService:
     # ── actions ────────────────────────────────────────────────────────────────────────────────
     async def start_call(self, room_id: str, *, requested_by: str) -> dict[str, Any]:
         """Place a call in ``room_id`` for the authorized ``requested_by`` (ring them, then join)."""
+        self._require_owner_loop()
         if not await self._may_control(room_id, requested_by):
             raise CallError("calls are only placed for users authorized in this room")
         async with self._lock:
@@ -485,6 +495,7 @@ class MatrixRTCService:
 
     async def accept(self, room_id: str, *, requested_by: str) -> dict[str, Any]:
         """Answer a ringing call, or join a call already running in the room (e.g. a dedicated call room)."""
+        self._require_owner_loop()
         if requested_by != self.me[0] and not await self._may_control(room_id, requested_by):
             raise CallError("only a user authorized in this room can bring Kip into its call")
         async with self._lock:
@@ -509,6 +520,7 @@ class MatrixRTCService:
         return call.summary()
 
     async def hangup(self, room_id: str, *, requested_by: str, reason: str = "hung up") -> dict[str, Any]:
+        self._require_owner_loop()
         call = self.calls.get(room_id)
         if call is None or call.state == "ended":
             raise CallError("there is no call in this room")
@@ -766,9 +778,14 @@ class MatrixRTCService:
         elif call.state == "calling" and not self._participants(call):
             await self._end(call, "no answer")
 
+    @staticmethod
+    def _still_ringing_out(call: Call) -> bool:
+        """An outgoing call nobody has answered yet: only the ring timeout ends it, not the alone grace."""
+        return call.direction == "outgoing" and call.state == "calling"
+
     async def _hangup_if_alone(self, call: Call) -> None:
         await asyncio.sleep(ALONE_GRACE_S)
-        if call.state in {"calling", "active"} and not self._participants(call):
+        if call.state in {"calling", "active"} and not self._participants(call) and not self._still_ringing_out(call):
             await self._end(call, "everyone else left")
 
     async def _refresh_membership(self, call: Call, content: dict, state_key: str) -> None:
@@ -938,6 +955,7 @@ class MatrixRTCService:
         raise CallError(f"refusing a non-TLS {what} URL")
 
     async def _session(self) -> Any:
+        self._require_owner_loop()  # never bind the shared session to a foreign (short-lived) loop
         if self._http is None:
             import aiohttp
             self._http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=HTTP_TIMEOUT_S),
@@ -971,9 +989,10 @@ class MatrixRTCService:
     async def _sticky_supported(self) -> bool:
         if not hasattr(self, "_sticky"):
             from mautrix.api import Method, Path
-            versions = {}
-            with contextlib.suppress(Exception):
+            try:
                 versions = await self.client.api.request(Method.GET, Path.versions)
+            except Exception:
+                return False  # this time only: a failed probe is never cached
             self._sticky = bool((versions.get("unstable_features") or {}).get(p.STICKY_FEATURE))
         return self._sticky
 

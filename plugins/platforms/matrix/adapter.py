@@ -2280,6 +2280,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         if self._rtc is None:
             self._rtc = MatrixRTCService(self, self._rtc_config)
         rtc = self._rtc
+        with suppress(RuntimeError):  # registered from connect(), on the gateway loop
+            rtc.bind_loop(asyncio.get_running_loop())
 
         def queued(handler):
             async def enqueue(evt: Any) -> None:  # the sync loop never waits on call network or consumer I/O

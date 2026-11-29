@@ -112,8 +112,8 @@ def matrix_call(args, **kw) -> str:
         return tool_error("No Matrix DM is bound to this session.")
     from gateway.config import Platform
     from model_tools import _run_async
-    from tools.send_message_tool import _live_adapter
-    _, adapter = _live_adapter(Platform.MATRIX)
+    from tools.send_message_tool import _dispatch_on_gateway_loop, _live_adapter
+    runner, adapter = _live_adapter(Platform.MATRIX)
     rtc = getattr(adapter, "_rtc", None) if adapter is not None else None
     if rtc is None:
         return tool_error("Matrix calls are not enabled on this gateway (MATRIX_RTC).")
@@ -124,15 +124,21 @@ def matrix_call(args, **kw) -> str:
         if time.monotonic() - last < _CALL_START_INTERVAL_S:
             return tool_error("A call was started in this room moments ago; wait before ringing again.")
         _call_starts[room_id] = time.monotonic()
+    def on_gateway_loop(make_coro):
+        # The call service's client, sessions and locks belong to the gateway loop (as adapter.send's do).
+        return _run_async(_dispatch_on_gateway_loop(runner, make_coro, "matrix_call: could not schedule on the gateway loop"))
+
     try:
         if action == "start":
-            result = _run_async(rtc.start_call(room_id, requested_by=peer))
+            result = on_gateway_loop(lambda: rtc.start_call(room_id, requested_by=peer))
         elif action == "hangup":
-            result = _run_async(rtc.hangup(room_id, requested_by=peer))
+            result = on_gateway_loop(lambda: rtc.hangup(room_id, requested_by=peer))
         else:
             result = rtc.status(room_id) or {"state": "idle"}
     except CallError as exc:
         return tool_error(str(exc))
+    if isinstance(result, dict) and result.get("error") and "state" not in result:
+        return tool_error(str(result["error"]))
     return json.dumps({k: result.get(k) for k in ("state", "direction", "mode", "ended_reason")})
 
 

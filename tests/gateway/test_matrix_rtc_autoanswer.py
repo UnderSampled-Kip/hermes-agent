@@ -137,3 +137,40 @@ def test_auto_join_reads_its_own_key_so_an_older_stage_never_inherits_it(monkeyp
     with caplog.at_level("WARNING"):
         assert RTCConfig.from_env({"rtc_auto_accept_users": PEER}).auto_accept_users == frozenset()
     assert any("rtc_auto_join_users" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_an_outgoing_call_keeps_ringing_until_answered_or_the_ring_timeout(monkeypatch):
+    """Live (stage g): Kip rang, nobody had joined yet, and the 8 s 'alone' grace hung up the call before Alex
+    could answer. While an outgoing call rings, only the ring timeout ends it; the alone grace applies once
+    someone has been in the call."""
+    from plugins.platforms.matrix.rtc import service as S
+    monkeypatch.setattr(S, "ALONE_GRACE_S", 0.1)
+    host = _RoomHost(members=(ME, PEER))
+    svc, consumers = _svc(host, auto=())
+    svc.config = dataclasses.replace(svc.config, ring_timeout_s=0.6)
+    await svc.start_call(ROOM, requested_by=PEER)
+    await asyncio.sleep(0.3)  # well past the alone grace, inside the ring timeout
+    assert svc.calls[ROOM].state == "calling"
+    await svc.on_member_event(_member_evt(PEER, PEER_DEV))  # Alex answers
+    assert svc.calls[ROOM].state == "active"
+    leave = p.member_state_key(PEER, PEER_DEV)
+    from types import SimpleNamespace
+    await svc.on_member_event(SimpleNamespace(room_id=ROOM, sender=PEER, state_key=leave, content={},
+                                              event_id="$l", timestamp=0))  # and later leaves
+    await asyncio.sleep(0.3)
+    assert svc.calls[ROOM].state == "ended" and svc.calls[ROOM].ended_reason == "everyone else left"
+    _end_tasks(svc)
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_outgoing_call_ends_at_the_ring_timeout(monkeypatch):
+    from plugins.platforms.matrix.rtc import service as S
+    monkeypatch.setattr(S, "ALONE_GRACE_S", 0.1)
+    host = _RoomHost(members=(ME, PEER))
+    svc, consumers = _svc(host, auto=())
+    svc.config = dataclasses.replace(svc.config, ring_timeout_s=0.4)
+    await svc.start_call(ROOM, requested_by=PEER)
+    await asyncio.sleep(0.7)
+    assert svc.calls[ROOM].state == "ended" and svc.calls[ROOM].ended_reason == "no answer"
+    _end_tasks(svc)
