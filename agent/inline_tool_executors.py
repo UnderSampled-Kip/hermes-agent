@@ -125,6 +125,7 @@ def _callback_tool(module: str, func: str, callback_attr: str, *arg_specs: _ArgS
 
 
 def _session_search(agent, args: dict, ctx: InlineToolContext) -> Any:
+    from agent.runtime_history_seed import omitted_history_floor
     session_db = agent._get_session_db_for_recall()
     if not session_db:
         from storage_user_copy import format_session_db_unavailable
@@ -140,6 +141,7 @@ def _session_search(agent, args: dict, ctx: InlineToolContext) -> Any:
             ("exclude_session_ids", "exclude_session_ids"),
         ),
         db=session_db, persistence=getattr(agent, "persistence", None), current_session_id=agent.session_id,
+        omitted_before_message_id=omitted_history_floor(agent),
     )
 
 

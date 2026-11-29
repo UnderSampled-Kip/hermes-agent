@@ -303,7 +303,7 @@ compression:
   min_tail_user_messages: 1  # Real user messages guaranteed in the tail (default: 1)
   codex_gpt55_autoraise: true  # gpt-5.5 on Codex OAuth: raise trigger to 85% (default: true)
   codex_gpt55_autoraise_notice: true  # Show the one-time autoraise notice (default: true)
-  codex_app_server_auto: native  # native|hermes|off for Codex app-server thread compaction
+  auto: null                   # runtime default; native|hermes|off (see runtime limits below)
   codex_responses_native: false  # Opt-in server compaction: gpt-5.6 on OpenAI/Codex; Astra on Codex OAuth
   codex_responses_compact_threshold: null  # Server compaction trigger; only used when codex_responses_native: true
   in_place: true             # Compact on the same session id, no rotation (default: true)
@@ -332,7 +332,8 @@ auxiliary:
 | `idle_compact_after_seconds` | `0` | ≥0 seconds | Opt-in: compact up front when a session resumes after this many seconds idle (0 = disabled); the gap is measured from the newest transcript row before the turn. The gateway also runs it in the background from its housekeeping tick (`gateway/run_watchers_idle.py`, the cache-edge job with the `idle` trigger) on every route; per channel via `channel_overrides.<id>.idle_compact_after_seconds`. Skips when context ≤ threshold × target_ratio; honors cooldown/anti-thrash/lock guards |
 | `codex_gpt55_autoraise` | `true` | bool | Raise the trigger to 85% for gpt-5.4/5.5/5.6 and gpt-6 Astra on the ChatGPT Codex OAuth route (see below). Set `false` to keep the global `threshold` |
 | `codex_gpt55_autoraise_notice` | `true` | bool | Show the one-time Codex gpt-5.5 autoraise notice. Set `false` to keep the 85% autoraise but suppress the banner |
-| `codex_app_server_auto` | `native` | `native`, `hermes`, `off` | Thread-compaction mode for Codex app-server sessions (see below) |
+| `auto` | unset | `native`, `hermes`, `off` | Runtime-neutral automatic compaction policy (see below) |
+| `codex_app_server_auto` | unset | `native`, `hermes`, `off` | Deprecated Codex-only fallback when `auto` is unset; old `off` leaves native auto-compaction unchanged |
 | `codex_responses_native` | `false` | bool | Opt in to OpenAI's server-side compaction on the Responses API. Engages for gpt-5.6-family models on the direct OpenAI API or a ChatGPT Codex subscription, and `gpt-6-astra` (including its `-900k` picker alias) on official Codex OAuth (see below) |
 | `codex_responses_compact_threshold` | `null` | `null` or positive integer | Server-side compaction trigger, read **only when `codex_responses_native: true`** — it never changes when local compression fires; the local trigger is `threshold` (ratio) capped by `threshold_tokens`. `null` follows the resolved local compression trigger with an 8,192 token safety margin. A positive integer remains absolute and only clamps downward when required. Invalid values use automatic behavior. Automatic mode falls back to `200000` when no usable local trigger exists |
 | `in_place` | `true` | bool | Compact on the same session id instead of rotating to a new one (see below) |
@@ -483,16 +484,63 @@ mechanism instead:
 
 - Manual compaction (`/compress`) asks the app-server to compact the thread
   (`thread/compact/start`) and waits for the compaction turn to complete.
-- Automatic compaction is controlled by `compression.codex_app_server_auto`:
-  the default `native` lets the app-server decide when to compact and Hermes
-  records the resulting compaction events (compression counters, session
-  events). Set `hermes` to let Hermes' compression threshold initiate
-  app-server compaction, or `off` to disable Hermes-initiated automatic
-  compaction entirely (codex may still compact natively).
+- Automatic compaction uses the runtime-neutral `compression.auto` selector
+  described below. `compression.codex_app_server_auto` is deprecated: it is
+  consulted **only** when the new selector is unset, **only** on Codex, and
+  warns when used. Its historical `off` disables Hermes triggers, not Codex's
+  own automatic compaction. A new explicit `auto: off` on Codex is rejected,
+  because the supported native API cannot disable its automatic compactor.
 
 Hermes' local transcript is never rewritten on this runtime — state.db records
 the compaction boundary while the visible transcript stays intact. All other
 routes (including Codex OAuth chat sessions) keep Hermes' summary compressor.
+
+### Runtime-neutral automatic compaction
+
+```yaml
+compression:
+  auto: null               # inherit runtime default; native | hermes | off
+  threshold_tokens: null   # inherit native configuration in native mode
+```
+
+These controls are independent. An omitted selector inherits native automatic
+compaction on Codex/Claude Code and Hermes automatic summarization on ordinary
+API routes. Setting only a token limit retains that selected compactor. An
+explicit selector wins over the deprecated Codex-specific key; an explicit
+token limit wins over the native launch configuration, without editing any
+global Codex/Claude configuration file.
+
+- **native:** the runtime decides when to compact. A token limit sets Codex's
+  `model_auto_compact_token_limit` in thread start/resume configuration, or
+  Claude Code's per-invocation `CLAUDE_CODE_AUTO_COMPACT_WINDOW`. Claude's
+  window accepts 100,000–1,000,000 tokens and still includes its native safety
+  margin; it is not an exact observed trigger. Smaller host thresholds can use
+  `auto: hermes`.
+  On an ordinary Hermes route, which has no separate native compactor, `native`
+  is accepted and means Hermes' own compressor; `/context` reports its effective
+  threshold.
+- **hermes:** Hermes' existing ratio/absolute-cap policy triggers the active
+  compactor. On native runtimes this requests native compaction, never an
+  auxiliary summary of the transcript mirror. Claude's own automatic pass is
+  disabled for this invocation; Codex may still compact earlier for safety.
+- **off:** disables host automatic passes and Claude native auto-compaction,
+  while leaving manual `/compress` available. Codex rejects this unsupported
+  selection rather than claiming to disable its native compactor.
+- Unset `threshold_tokens` in **native** mode sends no limit override.
+  `/context` and startup diagnostics report the native configured value when
+  exposed, otherwise explicitly say the runtime has not reported its token
+  threshold. They never substitute Hermes' unused default 50%.
+  Codex's effective configuration is read once at native session startup;
+  Claude's launch environment can expose its window, but layered/per-model
+  defaults are not reported by the SDK.
+- On ordinary Hermes routes the existing ratio/absolute-cap behavior is
+  unchanged. The older `compression.enabled` flag continues to control host
+  passes; it does not by itself disable a native runtime's internal compactor.
+  Use the selector for that, subject to the Codex limitation above.
+
+Native control references: [Codex configuration](https://developers.openai.com/codex/config-reference/),
+[Claude compaction windows](https://code.claude.com/docs/en/model-config#context-window-and-auto-compaction),
+and [Claude environment controls](https://code.claude.com/docs/en/env-vars).
 
 ### Native Responses compaction (gpt-5.6 and Astra on supported routes)
 

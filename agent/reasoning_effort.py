@@ -200,13 +200,18 @@ def route_supported_efforts(
 ) -> tuple[str, ...]:
     """Levels the (provider, model) route's ENTRY clamp accepts: the Codex/OpenAI Responses set per
     model generation, the levels a managed local model's chat template accepts, else the widest
-    OpenAI-compatible vocabulary (narrower providers clamp again downstream, never upward). On the
-    Codex app-server runtime ``ultra`` is codex's own harness mode, accepted wherever the model's
-    ladder reaches ``max`` (codex runs it at ``max``; a model without ``max`` rejects it), so it is
-    sent verbatim there."""
+    OpenAI-compatible vocabulary (narrower providers clamp again downstream, never upward). A runtime's
+    ``harness_efforts`` (Codex app-server: ``ultra``, its own harness mode) are accepted wherever the model's
+    ladder reaches ``max`` (the runtime runs them at ``max``; a model without ``max`` rejects them), so they
+    are sent verbatim there."""
     if (provider or "").strip().lower() == "openai-codex":
         supported = codex_supported_efforts(model)
-        return (*supported, "ultra") if api_mode == "codex_app_server" and "max" in supported else supported
+        if "max" not in supported or not api_mode:
+            return supported
+        from agent.agent_runtime import get_runtime
+        runtime = get_runtime(api_mode)
+        harness = tuple(runtime.harness_efforts) if runtime is not None and runtime.api_mode else ()
+        return (*supported, *harness) if harness else supported
     from hermes_cli.local_runtime.capabilities import managed_reasoning_efforts
     local = managed_reasoning_efforts(provider or "", base_url or "", model or "")
     # llama-server turns thinking off for ``none`` itself, so a chat template never sees that level.

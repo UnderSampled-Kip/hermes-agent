@@ -111,6 +111,9 @@ def reload_plugins_verb(runner: Any, loop: asyncio.AbstractEventLoop) -> Callabl
         with scope:
             discover_plugins(force=True)
             manager = get_plugin_manager()
+            if manager.unload_refusals:
+                return {"reloaded": False, "home": str(requested), "refused": manager.unload_refusals,
+                        "error": "plugins still own active work; reload deferred until it settles"}
             # A plugin that failed on a dependency this gateway booted without rides along, so the
             # enabling caller asks for the restart that loads it.
             names = sorted(manager._plugins)

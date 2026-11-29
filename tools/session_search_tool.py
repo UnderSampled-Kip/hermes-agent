@@ -348,6 +348,15 @@ def _slim_tool_calls(tool_calls: Any, cap: int) -> Any:
         out.append(call)
     return out
 
+def _omitted_from_runtime(message_id, owning_session_id: str | None, current_session_id: str | None,
+                          omitted_before: int | None) -> bool:
+    """True for a row of THIS session that a seeded external runtime (Claude Code / Codex) was never given: its
+    stored id is below the seed boundary the host recorded. Like compaction, that history is outside the caller's
+    context, so it is discoverable and scrollable. The boundary comes from the owning agent, never from tool
+    arguments, and only ever opens rows of the session the agent itself runs."""
+    return bool(omitted_before and current_session_id and owning_session_id == current_session_id
+                and isinstance(message_id, int) and message_id < omitted_before)
+
 
 def _shape_message(m: TranscriptRow | MessageRecord, anchor_id: Optional[int] = None,
                    max_content_len: Optional[int] = None, derived: bool = False,
@@ -551,7 +560,8 @@ def _search_rows(persistence, query: str, role_filter: Optional[list[str]], scan
 def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: int, sort: Optional[str],
               detail: str, current_session_id: str | None = None, link_profile: str | None = None,
               after_ts: Optional[int] = None, before_ts: Optional[int] = None,
-              exclude_session_ids: Optional[list[str]] = None, relaxed_from: Optional[str] = None) -> str:
+              exclude_session_ids: Optional[list[str]] = None, relaxed_from: Optional[str] = None,
+              omitted_before: int | None = None) -> str:
     """Discovery shape: FTS5 plus adaptive or full result hydration. ``relaxed_from`` is set on the
     one any-term retry and names the query that matched only rows already in context."""
     current_lineage_root = _resolve_lineage(persistence, current_session_id) if current_session_id else None
@@ -610,7 +620,9 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
         # compaction: the FTS hit lives on the SAME session_id as the current session, but the matched
         # message row is an archived (active=0, compacted=1) row. The live-context load filters active=1, so
         # that content is no longer in context — let it through.
-        is_compacted_hit = _is_compacted_message(persistence, r.message_id)
+        # A seeded external runtime never received this session's rows below ``omitted_before``: same standing.
+        is_compacted_hit = (_is_compacted_message(persistence, r.message_id)
+                            or _omitted_from_runtime(r.message_id, raw_sid, current_session_id, omitted_before))
         if current_lineage_root and resolved_sid == current_lineage_root and not (
                 _session_left_live_context(persistence, raw_sid) or is_compacted_hit):
             # An unended same-lineage row (e.g. a gateway predecessor whose end-write was
@@ -641,7 +653,8 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
     if not seen_sessions and not title_result and not hidden_rows and relaxed_from is None and (
             any_term := _quiet(lambda: persistence.search.any_term_query(query), None, "any-term rewrite failed")):
         return _discover(persistence, any_term, role_filter, limit, sort, detail, current_session_id,
-                         link_profile, after_ts, before_ts, exclude_session_ids, relaxed_from=query)
+                         link_profile, after_ts, before_ts, exclude_session_ids, relaxed_from=query,
+                         omitted_before=omitted_before)
     for lineage_root, hit in seen_sessions.items():
         if hit is None:
             continue
@@ -856,12 +869,14 @@ def _clamp_int(value, default: int, lo: int, hi: int) -> int:
     return max(lo, min(value, hi))
 
 
-def _anchor_in_live_context(persistence, anchor_state, anchor_sid: str, current_session_id: str) -> bool:
+def _anchor_in_live_context(persistence, anchor_state, anchor_sid: str, current_session_id: str,
+                            anchor_id: int | None = None, omitted_before: int | None = None) -> bool:
     """True when the scroll anchor is still in the caller's active context (reject).
     Same-lineage history that LEFT live context (compacted rows, compression-ended
     parents, /new-reset predecessors) passes, so scroll never rejects a discovery result.
     Rewind/undo rows (active=0, compacted!=1) never count as out-of-context history."""
-    if not _same_lineage(persistence, anchor_sid, current_session_id) or _is_compacted_state(anchor_state):
+    if (not _same_lineage(persistence, anchor_sid, current_session_id) or _is_compacted_state(anchor_state)
+            or _omitted_from_runtime(anchor_id, anchor_sid, current_session_id, omitted_before)):
         return False
     return (anchor_state is not None and anchor_state.visibility is not RowVisibility.ACTIVE) or not _session_left_live_context(persistence, anchor_sid)
 
@@ -888,7 +903,7 @@ def _snap_to_nearest(persistence, session_id: str, anchor: int, window: int, cur
 
 
 def _scroll(persistence, session_id: str, around_message_id: int, window: int = 5,
-            current_session_id: str | None = None) -> str:
+            current_session_id: str | None = None, omitted_before: int | None = None) -> str:
     """Scroll shape: a window centered on an anchor (no FTS5, no bookends)."""
     try:
         around_message_id = int(around_message_id)
@@ -898,7 +913,8 @@ def _scroll(persistence, session_id: str, around_message_id: int, window: int = 
     # Locate the anchor BEFORE the current-lineage guard (see _anchor_in_live_context).
     anchor_state = _get_message_storage_state(persistence, around_message_id)
     owning = anchor_state.session_id if anchor_state else None
-    if current_session_id and _anchor_in_live_context(persistence, anchor_state, owning or session_id, current_session_id):
+    if current_session_id and _anchor_in_live_context(
+            persistence, anchor_state, owning or session_id, current_session_id, around_message_id, omitted_before):
         return tool_error("scroll rejected: anchor lives in the current session lineage (already in your active context)", success=False)
     session_meta = _get_session_meta(persistence, session_id)
     if not session_meta:
@@ -947,13 +963,13 @@ def _scroll(persistence, session_id: str, around_message_id: int, window: int = 
 
 def _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
               around_message_id, window, sort, profile, detail,
-              after=None, before=None, exclude_session_ids=None) -> str:
+              after=None, before=None, exclude_session_ids=None, omitted_before=None) -> str:
     """Mode dispatch (see module docstring); scroll wins when an anchor is set, and a
     query with a session_id searches inside that session instead of reading it whole."""
     sid = session_id.strip() if isinstance(session_id, str) else ""
     has_query = isinstance(query, str) and bool(query.strip())
     if sid and around_message_id is not None:
-        return _scroll(persistence, sid, around_message_id, window, current_session_id)
+        return _scroll(persistence, sid, around_message_id, window, current_session_id, omitted_before)
     if sid and not has_query:
         return _read_scoped(persistence, sid, profile)
     # Browse lists enough recent sessions to pick from; discovery returns a few ranked hits.
@@ -974,16 +990,19 @@ def _dispatch(query, role_filter, limit, persistence, current_session_id, sessio
     return _discover(
         persistence=persistence, query=query.strip(), limit=limit, sort=sort_norm, role_filter=roles, detail=detail,
         current_session_id=current_session_id, link_profile=profile, after_ts=after_ts, before_ts=before_ts,
-        exclude_session_ids=_normalize_exclude_session_ids(exclude_session_ids))
+        exclude_session_ids=_normalize_exclude_session_ids(exclude_session_ids), omitted_before=omitted_before)
 
 
 def session_search(query: str = "", role_filter: str | None = None, limit: int | None = None, db=None,
                    current_session_id: str | None = None, session_id: str | None = None, around_message_id: int | None = None,
                    window: int = 5, sort: str | None = None, profile: str | None = None, detail: str = "adaptive",
                    after: str | None = None, before: str | None = None, exclude_session_ids: Optional[list[str]] = None,
-                   persistence=None) -> str:
+                   persistence=None, omitted_before_message_id: int | None = None) -> str:
     """Run session search through the ``persistence`` handle, or a reader over ``db``'s file without one, closing
-    stores opened here. Positional order is frozen for old callers; new parameters are appended after ``detail``."""
+    stores opened here. Positional order is frozen for old callers; new parameters are appended after ``detail``.
+    ``omitted_before_message_id`` is host-supplied (never a tool argument): the seed boundary of an external
+    runtime, below which the current session's rows are recall material rather than live context
+    (agent/runtime_history_seed.py)."""
     from hermes_constants import get_hermes_home
     from storage_user_copy import format_session_db_unavailable
     from persistence_assembly import open_persistence_reader
@@ -1005,7 +1024,7 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
             logging.debug("session_search: cannot open profile %r", profile, exc_info=True)
             return tool_error(f"profile '{profile}': {e}", success=False)
         if profile_store is not None:
-            persistence, current_session_id = profile_store, None
+            persistence, current_session_id, omitted_before_message_id = profile_store, None, None
         # No handle: recall reads the store file ``db`` holds through its own read-only handle, or the home's
         # store when ``db`` has no file (a managed worker's RuntimeSessionStore, whose every read is an owner
         # RPC without the FTS read API, #141705).
@@ -1022,7 +1041,8 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
                 return tool_error(format_session_db_unavailable(), success=False)
         return _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
                          around_message_id, window, sort, profile, detail,
-                         after=after, before=before, exclude_session_ids=exclude_session_ids)
+                         after=after, before=before, exclude_session_ids=exclude_session_ids,
+                         omitted_before=omitted_before_message_id)
     finally:
         _quiet(handles.close, None, "Failed to close the session_search store")
 

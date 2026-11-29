@@ -617,11 +617,29 @@ event("billing.step_up.verification", BillingStepUpVerificationPayload,
 
 
 class SideAgentCompletePayload(Payload):
-    """``methods_prompt._spawn_side_agent``: ``{task_id, **extra, text}``; btw adds ``question``."""
+    """``methods_prompt._spawn_side_agent`` and native runtime completions."""
 
     task_id: str
     text: str
     question: str | None = None
+    runtime: str | None = None
+    native_session_id: str | None = None
+    native_result_id: str | None = None
+    origin: dict[str, JsonValue] | None = None
+    subtype: str | None = None
+    errors: list[str] = Field(default_factory=list)
+    terminal_reason: str | None = None
+    num_turns: int | None = None
+    # Native runtime completions: ``kind`` is ``agent_task`` (a native task's own completion, with its identity
+    # below) or ``autonomous_result`` (Claude's own later turn; ``task_id`` is its result id, not a task's).
+    kind: str | None = None
+    task_status: str | None = None
+    task_type: str | None = None
+    tool_use_id: str | None = None
+    output_file: str | None = None
+    description: str | None = None
+    # The host event (``AgentRuntime.admit_async_event``) this autonomous result answers.
+    async_event_id: str | None = None
 
 
 event("background.complete", SideAgentCompletePayload, doc="A /background side agent finished.")

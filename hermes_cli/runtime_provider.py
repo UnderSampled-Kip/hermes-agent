@@ -130,9 +130,8 @@ _HOST_MANDATED_API_MODES = {
     "api.router.com": "codex_responses", "api.anthropic.com": "anthropic_messages",
 }
 
-# codex_app_server is opt-in: hand the whole turn to a `codex app-server` subprocess (Codex's own
-# tool runtime), gated on `model.openai_runtime == "codex_app_server"` AND provider in {openai, openai-codex}.
-_VALID_API_MODES = {"chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse", "codex_app_server"}
+# These are provider transport api_modes. Whole-turn runtime api_modes come from AgentRuntime's registry below.
+_VALID_API_MODES = {"chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse"}
 
 
 def _detect_api_mode_for_url(base_url: str) -> Optional[str]:
@@ -175,7 +174,7 @@ def _parse_api_mode(raw: Any) -> Optional[str]:
     if not normalized:
         return None
     from agent.transports import registered_api_modes
-    return normalized if normalized in _VALID_API_MODES or normalized in registered_api_modes() else None
+    return normalized if normalized in _VALID_API_MODES or normalized in registered_api_modes() or normalized in _external_api_modes() else None
 
 
 def _fallback_api_mode(provider: str, base_url: str, model: str = "") -> str:
@@ -335,19 +334,95 @@ def _api_key_provider_api_mode(provider: str, model_cfg: dict[str, Any], api_key
     return _configured_or_fallback_api_mode(provider, model_cfg, base_url, effective_model, opencode_by_model=opencode_by_model)
 
 
-def _maybe_apply_codex_app_server_runtime(*, provider: str, api_mode: str, model_cfg: Optional[dict[str, Any]],
-                                          requested_provider: str = "") -> str:
-    """Opt-in rewrite to "codex_app_server" via ``model.openai_runtime``. Eligible: ``openai`` /
-    ``openai-codex``, and a configured named custom provider (``providers.<name>``) whose id codex
-    looks up in its own ``[model_providers.<name>]`` table (#75186). Anonymous ``custom`` has no
-    stable id and stays ineligible. No-op when unset, "auto", or empty. Applied once, on the
-    runtime ``resolve_runtime_provider`` picked — never inside an individual ladder rung."""
-    if not model_cfg or str(model_cfg.get("openai_runtime") or "").strip().lower() != "codex_app_server":
+class RuntimeSelectionError(ValueError):
+    """An explicit execution-runtime selection is invalid or cannot be honoured; never downgraded silently."""
+
+
+def _runtime_name(value: Any, source: str) -> Optional[str]:
+    if value in (None, ""):
+        return None
+    if not isinstance(value, str):
+        raise RuntimeSelectionError(f"{source} must be a string runtime name, got {type(value).__name__}")
+    return value.strip().lower() or None
+
+
+def _configured_runtime(provider: str, requested_provider: str, model: str) -> Optional[str]:
+    """Profile pin > provider default > exact model default. Empty selections inherit."""
+    section = load_config().get("runtime")
+    if not isinstance(section, dict):
+        return None
+    name = _runtime_name(section.get("agent"), "runtime.agent")
+    if name:
+        return name
+    for field, keys in (("provider_defaults", (requested_provider, provider)), ("model_defaults", (model,))):
+        defaults = section.get(field, {})
+        if not isinstance(defaults, dict):
+            raise RuntimeSelectionError(f"runtime.{field} must be a mapping")
+        for key in keys:
+            name = _runtime_name(defaults.get(key), f"runtime.{field}.{key}") if key else None
+            if name:
+                return name
+    return None
+
+
+def _external_api_modes() -> frozenset:
+    from agent.agent_runtime import external_api_modes
+    return external_api_modes()
+
+
+def select_runtime(*, provider: str, api_mode: str, requested_provider: str = "", explicit: Optional[str] = None,
+                   model_cfg: Optional[dict[str, Any]] = None, base_url: str = "", target_model: Optional[str] = None) -> str:
+    """The ONE execution-runtime decision: explicit request/session > profile pin > provider > model default >
+    deprecated ``model.openai_runtime`` (only without a modern selection) > ordinary Hermes.
+
+    Runtime is orthogonal to provider/auth/endpoint/model: only ``api_mode`` is returned; the resolved route is never
+    changed. ``default`` returns the provider's ordinary wire api_mode. An unknown name or a native runtime the resolved
+    route cannot serve raises ``RuntimeSelectionError`` (fail before execution, never another runtime)."""
+    # Runtime providers are loaded lazily with the rest of the profile's plugins; this is idempotent.
+    from hermes_cli.plugins import discover_plugins
+    discover_plugins()
+    from agent.agent_runtime import get_runtime, runtime_names
+    model = target_model or (model_cfg or {}).get("default") or ""
+    name = str(explicit or "").strip().lower() or _configured_runtime(provider, requested_provider, model)
+    if name is None:
+        legacy = _maybe_apply_legacy_runtime(
+            provider=provider, api_mode=api_mode, model_cfg=model_cfg, requested_provider=requested_provider)
+        if legacy != api_mode:
+            logger.warning("model.openai_runtime is deprecated; set `runtime: {agent: %s}` instead", legacy)
+        return legacy
+    rt = get_runtime(name)
+    if rt is None:
+        raise RuntimeSelectionError(f"unknown runtime {name!r}; registered runtimes: {sorted(runtime_names())}")
+    if not rt.api_mode:
+        if api_mode in _external_api_modes():
+            from hermes_cli.providers import determine_api_mode
+            return determine_api_mode(provider or "", base_url or "")
         return api_mode
-    if provider in {"openai", "openai-codex"} or requested_provider in {"openai", "openai-codex"} \
-            or (provider == "custom" and codex_model_provider_id(requested_provider)):
-        return "codex_app_server"
-    return api_mode
+    if not rt.eligible(provider, requested_provider):
+        raise RuntimeSelectionError(
+            f"runtime {name!r} cannot serve provider {provider!r}; refusing to fall back to another runtime")
+    return rt.api_mode
+
+
+def _maybe_apply_legacy_runtime(*, provider: str, api_mode: str, model_cfg: Optional[dict[str, Any]],
+                                requested_provider: str = "") -> str:
+    """Deprecated ``model.openai_runtime: <runtime>`` selection, resolved through the active runtime registry like
+    ``runtime.agent`` (Codex: ``openai`` / ``openai-codex`` or a configured named custom provider, #75186). No-op when
+    unset, "auto", or empty. A runtime that is not registered (its plugin missing or disabled) or cannot serve the
+    resolved provider raises ``RuntimeSelectionError``: never a silent stay on, or fall back to, Hermes. Applied once,
+    on the runtime ``resolve_runtime_provider`` picked — never inside an individual ladder rung."""
+    legacy = str((model_cfg or {}).get("openai_runtime") or "").strip().lower()
+    if not legacy or legacy == "auto":
+        return api_mode
+    from agent.agent_runtime import get_runtime, runtime_names
+    runtime = get_runtime(legacy)
+    if runtime is None:
+        raise RuntimeSelectionError(f"legacy model.openai_runtime selects unavailable runtime {legacy!r}; "
+                                    f"registered runtimes: {sorted(runtime_names())}")
+    if not runtime.eligible(provider, requested_provider):
+        raise RuntimeSelectionError(f"legacy model.openai_runtime runtime {legacy!r} cannot serve provider "
+                                    f"{provider!r}; refusing to fall back")
+    return runtime.api_mode or api_mode
 
 
 # ── base_url / credential helpers ──────────────────────────────────────────────────────────
@@ -1220,9 +1295,12 @@ def _named_custom_rung(requested_provider, explicit_api_key, explicit_base_url, 
     runtime = _tag(_resolve_named_custom_runtime(requested_provider=requested_provider, explicit_api_key=explicit_api_key,
                                                 explicit_base_url=explicit_base_url, target_model=target_model), requested_provider)
     if runtime and runtime.get("provider") == "custom":
-        runtime["api_mode"] = _maybe_apply_codex_app_server_runtime(
-            provider="custom", api_mode=runtime.get("api_mode") or "chat_completions", model_cfg=_get_model_config(),
-            requested_provider=requested_provider)
+        try:
+            runtime["api_mode"] = _maybe_apply_legacy_runtime(
+                provider="custom", api_mode=runtime.get("api_mode") or "chat_completions", model_cfg=_get_model_config(),
+                requested_provider=requested_provider)
+        except RuntimeSelectionError:
+            pass  # judged on the expanded name here; the one post-ladder select_runtime decides (and refuses) on the user's
     return runtime
 
 
@@ -1232,7 +1310,8 @@ def _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url
 
 
 def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_key: Optional[str] = None,
-                             explicit_base_url: Optional[str] = None, target_model: Optional[str] = None) -> dict[str, Any]:
+                             explicit_base_url: Optional[str] = None, target_model: Optional[str] = None,
+                             runtime_selection: Optional[str] = None) -> dict[str, Any]:
     """Resolve runtime provider credentials for agent execution. Ladder (order is behavior — each
     rung returns or raises, else falls to the next):
       1. disabled-provider guard (``providers.<name>.enabled: false``)
@@ -1265,12 +1344,14 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     # model.openai_runtime is applied ONCE, after the ladder: every rung (pool, OAuth store,
     # explicit --api-key/--base-url, env key) hardcodes the wire api_mode for openai/openai-codex,
     # so applying the opt-in inside one rung left the others on codex_responses (#115169).
-    api_mode = _maybe_apply_codex_app_server_runtime(
-        provider=runtime.get("provider", ""), api_mode=runtime.get("api_mode", ""), model_cfg=_get_model_config(),
-        requested_provider=requested_alias)
+    api_mode = select_runtime(
+        provider=runtime.get("provider", ""), api_mode=runtime.get("api_mode", ""), requested_provider=requested_alias,
+        explicit=runtime_selection, model_cfg=_get_model_config(), base_url=runtime.get("base_url", "") or "",
+        target_model=target_model)
     if api_mode != runtime.get("api_mode"):
-        logger.info("model.openai_runtime=codex_app_server overrides the %s runtime (source=%s); its credential/endpoint "
-                    "is not used — the app-server authenticates with its own login", runtime.get("provider"), runtime.get("source"))
+        logger.info("runtime %s overrides the %s wire api_mode (source=%s); the Hermes-resolved provider/model are unchanged, but an "
+                    "external runtime authenticates and routes through its own login/settings, not the resolved credential/endpoint",
+                    api_mode, runtime.get("provider"), runtime.get("source"))
     runtime["api_mode"] = api_mode
     from hermes_cli.runtime_provider_missing_key import raise_if_declared_key_missing
     raise_if_declared_key_missing(requested_provider, runtime, _get_model_config(), _FROZEN_RUNTIME_CONFIG.get(),

@@ -475,8 +475,8 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # ``on_plugin_loaded`` reports the plugins this sweep loads that the process did not have before
             # (boot: everything; a mid-run install/enable: just the newcomer), keyed on the pre-sweep set.
             loaded_before = frozenset(k for k, p in self._plugins.items() if not p.error and not p.deferred)
-            if force:
-                self.unload()  # the ledger owns teardown of process-global registries
+            if force and not self.unload() and self.unload_refusals:  # the ledger owns registry teardown
+                return  # a plugin owns live work: the loaded set stays as it was; reload once it settles
             if env_var_enabled("HERMES_SAFE_MODE"):
                 logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
                 self._discovered = True

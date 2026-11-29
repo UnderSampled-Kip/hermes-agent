@@ -86,6 +86,7 @@ class _ModelSwitchContext:
     route_provider: Optional[str] = None
     current_base_url: str = ""
     current_api_key: str = ""
+    compression_config: dict = dataclasses.field(default_factory=dict)
     user_provs: Any = None
     custom_provs: Any = None
     excluded_provs: list = dataclasses.field(default_factory=list)
@@ -103,6 +104,8 @@ class _ModelSwitchContext:
                 self.current_provider = model_cfg.get("provider", self.current_provider)
                 self.route_provider = model_cfg.get("provider")
                 self.current_base_url = model_cfg.get("base_url", "")
+            compression = cfg.get("compression", {})
+            self.compression_config = compression if isinstance(compression, dict) else {}
             self.user_provs = cfg.get("providers")
             try:
                 from hermes_cli.config import get_compatible_custom_providers
@@ -123,6 +126,19 @@ class _ModelSwitchContext:
             self.route_provider = override.get("provider", self.route_provider)
             self.current_base_url = override.get("base_url", self.current_base_url)
             self.current_api_key = override.get("api_key", self.current_api_key)
+
+    def compaction_policy_error(self, api_mode: str) -> Optional[str]:
+        """Validate this loaded compression policy against a resolved destination runtime."""
+        from agent.auto_compaction import resolve_policy
+        try:
+            resolve_policy(self.compression_config, api_mode)
+        except ValueError as exc:
+            return (
+                f"Cannot switch to {api_mode}: the configured auto-compaction policy is "
+                f"incompatible ({exc}). Choose a compatible compression.auto mode/threshold_tokens "
+                "in config, then retry /model."
+            )
+        return None
 
 
 
@@ -421,6 +437,8 @@ class GatewayModelCommandsMixin:
 
     async def _commit_model_switch_locked(self, result, ctx: _ModelSwitchContext, *, source, picker: bool) -> str:
         one_turn = False if picker else ctx.one_turn
+        if error := ctx.compaction_policy_error(result.api_mode):
+            return t("gateway.model.error_prefix", error=error)
         from gateway.session_setting_commands import defer_local_model_pick, local_authority_live
         authority, live = local_authority_live(self, source)
         level = ""

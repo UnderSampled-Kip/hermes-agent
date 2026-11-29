@@ -49,7 +49,7 @@ from agent.codex_headers import (
     codex_cloudflare_headers as _codex_cloudflare_headers,
     is_official_codex_base_url as _is_official_codex_base_url,
 )
-from agent.codex_runtime import _codex_event_has_content
+from agent.responses_stream import _codex_event_has_content
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
 
 # `openai.OpenAI` is imported lazily (~240 ms cold); `OpenAI` below is a proxy
@@ -1528,7 +1528,7 @@ class _CodexCompletionsAdapter:
         deadline_hit = False
         try:
             guard.start()
-            from agent.codex_runtime import _consume_codex_event_stream
+            from agent.responses_stream import _consume_codex_event_stream
             from agent.sdk_transform_bypass import bypass_sdk_request_transform
             # Keep bulk wire payload out of the SDK's GIL-holding request transform.
             stream_kwargs = bypass_sdk_request_transform({**resp_kwargs, "stream": True})

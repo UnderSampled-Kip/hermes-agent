@@ -145,4 +145,11 @@ def settle_turn_persistence(agent: Any, result: dict[str, Any]) -> dict[str, Any
 
 def finish_runtime_turn(agent: Any, runtime: str, result: Any, host_messages: list[dict[str, Any]]) -> dict[str, Any]:
     """The single dispatch-boundary step: validate the runtime's result, then settle who persisted its rows."""
-    return settle_turn_persistence(agent, normalize_turn_result(runtime, result, host_messages))
+    result = normalize_turn_result(runtime, result, host_messages)
+    from agent.runtime_host_helpers import native_output_text
+    from agent.turn_finalizer import public_pre_transform
+    result["final_response"] = native_output_text(agent, result.get("final_response"))
+    recorded = getattr(agent, "_llm_output_transform", None)
+    if isinstance(recorded, tuple) and len(recorded) == 3 and recorded[0] == getattr(agent, "_current_turn_id", None):
+        result.update(response_transformed=recorded[1], pre_transform_response=public_pre_transform(agent, recorded[2]))
+    return settle_turn_persistence(agent, result)

@@ -188,7 +188,11 @@ def _context_compressor_lines(agent, ctx, used: int) -> list[str]:
     mark = "~" if context_display_source(ctx) != "provider_usage" else ""
     threshold = _n(ctx, "threshold_tokens")
     threshold_pct = f"{_n(ctx, 'threshold_percent') * 100:.0f}"
-    if threshold > 0:
+    from agent.auto_compaction import status_line
+    native_status = status_line(agent)
+    if native_status:
+        lines.append(native_status)
+    elif threshold > 0:
         if used >= threshold:
             lines.append(t("gateway.context.over_threshold", threshold=_fmt(threshold),
                            threshold_pct=threshold_pct))

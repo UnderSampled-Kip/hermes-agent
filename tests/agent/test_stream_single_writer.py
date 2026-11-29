@@ -161,7 +161,7 @@ class TestCodexSingleWriter:
         return SimpleNamespace(type=event_type, **fields)
 
     def test_codex_stream_claims_writer_and_stops_when_superseded(self):
-        from agent.codex_runtime import run_codex_stream
+        from agent.responses_stream import run_codex_stream
 
         agent = _make_agent()
         agent.api_mode = "codex_responses"
@@ -195,7 +195,7 @@ class TestCodexSingleWriter:
 
 
     def test_codex_interrupt_closes_stream_without_draining_provider(self):
-        from agent.codex_runtime import run_codex_stream
+        from agent.responses_stream import run_codex_stream
 
         agent = _make_agent()
         agent.api_mode = "codex_responses"

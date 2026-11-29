@@ -70,6 +70,45 @@ def capture_thread_callbacks() -> tuple:
         return ()
 
 
+def capture_thread_callbacks():
+    """Snapshot this thread's prompt callbacks for a later owner-thread turn."""
+    try:
+        return tuple((setter, getter()) for getter, setter in _callback_api())
+    except Exception:
+        logger.debug("Could not capture parent approval/sudo callbacks", exc_info=True)
+        return None
+
+
+def install_thread_callbacks(installs) -> None:
+    """Install an explicit callback snapshot, clearing absent callbacks fail-closed."""
+    try:
+        if installs is None:
+            installs = tuple((setter, None) for _getter, setter in _callback_api())
+        for setter, callback in installs:
+            setter(callback)
+    except Exception:
+        logger.debug("Failed to install propagated approval/sudo callbacks; "
+                     "dangerous-command approval will fail closed", exc_info=True)
+
+
+def propagate_snapshot_to_thread(target: Callable, context: contextvars.Context, installs) -> Callable:
+    """Like :func:`propagate_context_to_thread`, but for an EXPLICIT earlier snapshot (a turn's ``copy_context()``
+    and ``capture_thread_callbacks()``), not the calling thread's: work that belongs to a turn that is no longer
+    the current one must still run as that turn. ``context`` is copied per call, so concurrent workers never
+    enter the same Context."""
+    def _runner(*args, **kwargs):
+        def _inner():
+            install_thread_callbacks(installs)
+            try:
+                return target(*args, **kwargs)
+            finally:
+                install_thread_callbacks(None)
+
+        return context.copy().run(_inner)
+
+    return _runner
+
+
 def propagate_context_to_thread(target: Callable) -> Callable:
     """Wrap *target* to run with the *current* thread's ContextVars and per-thread prompt callbacks
     (approval, sudo, password-manager unlock).
@@ -79,23 +118,13 @@ def propagate_context_to_thread(target: Callable) -> Callable:
     """
     ctx = contextvars.copy_context()
     # (setter, parent callback) pairs; None when the callback API could not be captured.
-    installs = None
-    try:
-        installs = tuple((setter, getter()) for getter, setter in _callback_api())
-    except Exception:
-        logger.debug("Could not capture parent approval/sudo callbacks", exc_info=True)
+    installs = capture_thread_callbacks()
 
     def _runner(*args, **kwargs):
         def _inner():
             if installs is None:
                 return target(*args, **kwargs)
-            try:
-                for setter, cb in installs:
-                    if cb is not None:
-                        setter(cb)
-            except Exception:
-                logger.debug("Failed to install propagated approval/sudo callbacks; "
-                             "dangerous-command approval will fail closed", exc_info=True)
+            install_thread_callbacks(installs)
             try:
                 return target(*args, **kwargs)
             finally:

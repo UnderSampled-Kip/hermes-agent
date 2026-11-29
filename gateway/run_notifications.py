@@ -941,6 +941,10 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             raw_sid = str(evt.get("origin_session_id") or "").strip() or str(source.chat_id or "")
             return await self._self_post_api_server(adapter, synth_text, raw_sid, evt)
         try:
+            from gateway.run_native_async import offer_native_async_event
+            native = await offer_native_async_event(self, evt, synth_text, source)
+            if native is not None and native.accepted:
+                return True  # the live native runtime took it as automated input; no host turn follows
             synth_text = _mark_internal_notification(synth_text)
             metadata = _watch_notification_metadata(evt, source)
             # The queued event's ``message_id`` is the message that STARTED the process, and the

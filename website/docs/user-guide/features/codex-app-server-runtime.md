@@ -7,7 +7,7 @@ sidebar_label: Codex App-Server Runtime
 
 Hermes can optionally hand `openai/*`, `openai-codex/*` and [named custom provider](#named-custom-providers) turns to the [Codex CLI app-server](https://github.com/openai/codex) instead of running its own tool loop. When enabled, terminal commands, file edits, sandboxing, and MCP tool calls all execute inside Codex's runtime — Hermes becomes the shell around it (sessions DB, slash commands, gateway, memory and skill review).
 
-This is **opt-in only**. Default Hermes behavior is unchanged unless you flip the flag. Hermes never auto-routes you onto this runtime. Weighing the two? [Hermes Agent vs Codex](https://hermes-agent.nousresearch.com/compare/codex) compares model choice, platforms and pricing with sources.
+This is **opt-in only**. See [Agent Runtimes](./agent-runtimes.md) for the `runtime.agent` selector; `model.openai_runtime` below is the deprecated form. Default Hermes behavior is unchanged unless you flip the flag. Hermes never auto-routes you onto this runtime. Weighing the two? [Hermes Agent vs Codex](https://hermes-agent.nousresearch.com/compare/codex) compares model choice, platforms and pricing with sources.
 
 :::tip
 Not using OpenAI Codex? `hermes setup --portal` configures a non-Codex backend with Claude/Gemini/etc. in one step. See [Nous Portal](../../integrations/nous-portal.md).
@@ -135,7 +135,7 @@ The kanban tools are gated by `HERMES_KANBAN_TASK` env var the dispatcher sets �
 | Kanban orchestrator tools | yes | yes (via callback) |
 | All gateway platforms | yes | yes |
 | Named custom providers (`providers.<name>`) | yes | yes — a matching `[model_providers.<name>]` in `~/.codex/config.toml` is required |
-| Other non-OpenAI providers | yes | n/a — not routed through codex |
+| Other non-OpenAI providers | yes | n/a — selecting codex for them is an error, never a silent run on Hermes |
 
 ### Live display
 
@@ -154,6 +154,9 @@ uses:
 
 ## Prerequisites
 
+0. **The `codex-runtime` plugin**, installed and enabled for the profile (`runtime: codex_app_server`, the deprecated
+   `model.openai_runtime: codex_app_server` and `/codex-runtime` all select the runtime it registers). Without it the
+   selection fails with `RuntimeSelectionError` naming the registered runtimes; Hermes never falls back to its own loop.
 1. **Codex CLI installed:**
    ```bash
    npm i -g @openai/codex

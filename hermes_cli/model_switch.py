@@ -23,6 +23,7 @@ from utils import base_url_host_matches, base_url_hostname, base_url_origin
 # Re-exported: callers/tests patch hermes_cli.model_switch.<name>.
 from hermes_cli.model_switch_providers import (
     _extra_headers_from_config, _saved_entry_on_other_origin, list_authenticated_providers)
+from hermes_cli.runtime_provider import RuntimeSelectionError
 
 
 logger = logging.getLogger(__name__)
@@ -1174,6 +1175,8 @@ def _apply_direct_alias_endpoint(st: _Switch, da: DirectAlias) -> None:
             req, explicit = direct_alias_runtime_request(da)
             alias_runtime = resolve_runtime_provider(
                 requested=req, explicit_api_key=explicit, explicit_base_url=da.base_url, target_model=st.new_model)
+        except RuntimeSelectionError:
+            raise
         except Exception:
             alias_runtime = {}
         st.base_url = alias_runtime.get("base_url", "") or da.base_url
@@ -1198,6 +1201,7 @@ def _apply_direct_alias_endpoint(st: _Switch, da: DirectAlias) -> None:
             st.validation_headers, st.suppress_ollama_headers, st.api_key = {}, True, "no-key-required"
     st.api_key = st.api_key or "no-key-required"
     st.api_mode = ""  # clear so determine_api_mode re-detects from URL
+    _refuse_unservable_forced_runtime(st, "a direct-alias endpoint is taken verbatim and cannot serve an external runtime")
 
 
 def _moa_default_preset() -> str:
@@ -1237,6 +1241,7 @@ class _Switch:
     validation_headers: dict = field(default_factory=dict)
     suppress_ollama_headers: bool = False
     validation: dict = field(default_factory=dict)
+    runtime: str = ""   # explicit request/session selection; otherwise profile/provider/model runtime defaults
 
     def fail(self, message: str, **fields) -> ModelSwitchResult:
         return ModelSwitchResult(success=False, is_global=self.is_global, error_message=message, **fields)
@@ -1253,7 +1258,7 @@ class _Switch:
         """Fill api_key / base_url / api_mode / validation_headers from ``resolve_runtime_provider``
         for ``new_model``; headers keep their current value when the resolver returns none."""
         from hermes_cli.runtime_provider import resolve_runtime_provider
-        rt = resolve_runtime_provider(target_model=self.new_model, **kwargs)
+        rt = resolve_runtime_provider(target_model=self.new_model, runtime_selection=self.runtime or None, **kwargs)
         self.api_key, self.base_url = rt.get("api_key", ""), rt.get("base_url", "")
         self.api_mode = rt.get("api_mode", "")
         self.validation_headers = rt.get("extra_headers") or self.validation_headers
@@ -1466,6 +1471,19 @@ def _switch_provider_label(st: _Switch) -> str:
     return label
 
 
+def _refuse_unservable_forced_runtime(st: _Switch, why: str) -> None:
+    """Endpoints these paths take verbatim (bare-custom session endpoint, direct alias, user-provider fallback) resolve no
+    runtime. If the selected runtime (explicit or profile/provider/model default) is native, fail BEFORE switching
+    instead of silently dropping to ordinary Hermes. ``default``/unset is unaffected."""
+    from hermes_cli.runtime_provider import _external_api_modes, select_runtime
+    mode = select_runtime(
+        provider="custom", api_mode="chat_completions", requested_provider=st.target_provider,
+        explicit=st.runtime or None, target_model=st.new_model)
+    if mode in _external_api_modes():
+        raise RuntimeSelectionError(
+            f"runtime {mode!r} is selected, but {why}; refusing to fall back to another runtime")
+
+
 def _creds_for_switched_provider(st: _Switch) -> Optional[ModelSwitchResult]:
     """Credentials when the provider changed or ``--provider`` was given.
 
@@ -1490,8 +1508,11 @@ def _creds_for_switched_provider(st: _Switch) -> Optional[ModelSwitchResult]:
             # the resolver read from disk belongs to the previous host, so this one is probed keyless.
             moved = not ukey and _saved_entry_on_other_origin(entry_name, user_pdef.base_url)
             st.api_key, st.base_url = "" if moved else st.api_key or ukey, st.base_url or user_pdef.base_url
+        except RuntimeSelectionError:
+            raise
         except Exception:
             st.api_key, st.base_url, st.api_mode = ukey, user_pdef.base_url, ""
+            _refuse_unservable_forced_runtime(st, "the configured provider block could not be resolved for it")
         # The entry's own headers, not the resolver's: it reads the on-disk copy, which an unsaved
         # edit may have moved to a new host (those headers belong to the previous one).
         st.validation_headers = _extra_headers_from_config(ucfg)
@@ -1510,6 +1531,7 @@ def _creds_for_switched_provider(st: _Switch) -> Optional[ModelSwitchResult]:
                 key, url = st.api_key, st.base_url
         st.api_key, st.base_url = key, url
         st.api_mode = determine_api_mode(st.target_provider, st.base_url)
+        _refuse_unservable_forced_runtime(st, "the bare custom session endpoint cannot serve an external runtime")
     else:
         # A URL-bearing LOCAL direct alias (ollama, vllm — labels that resolve to `custom`)
         # supplies its endpoint HERE as well as in _apply_direct_alias_endpoint: the resolver
@@ -1522,6 +1544,8 @@ def _creds_for_switched_provider(st: _Switch) -> Optional[ModelSwitchResult]:
         alias_url = da.base_url if da is not None and _resolves_to_custom(st.target_provider) else None
         try:
             st.resolve_runtime(requested=st.target_provider, explicit_base_url=alias_url or None)
+        except RuntimeSelectionError:
+            raise
         except Exception as e:
             if st.target_provider.strip().lower() in LLAMACPP_ALIASES:
                 # A local-runtime alias has no credential to add: the seam's own message ("server
@@ -1563,6 +1587,8 @@ def _creds_for_current_provider(st: _Switch) -> None:
     else:
         try:
             st.resolve_runtime(requested=st.current_provider)
+        except RuntimeSelectionError:
+            raise  # an explicit runtime selection is never swallowed into the stale current runtime
         except Exception:
             pass
         # Bare ``custom``/``local`` sessions whose base_url is session-only (not a trusted config
@@ -1645,11 +1671,11 @@ def _resolve_switch_credentials(st: _Switch) -> Optional[ModelSwitchResult]:
 
     # Fills an empty mode (alias cleared it) and overrides a STALE mode carried from previous
     # session state when the host mandates one wire protocol (e.g. gpt-5.x on api.openai.com
-    # would otherwise 400 on tools+reasoning). ``codex_app_server`` is the resolver's
-    # ``model.openai_runtime`` opt-in, not a wire protocol the host can mandate: keep it.
+    # would otherwise 400 on tools+reasoning). App-server runtimes are opt-ins, not wire
+    # protocols the host can mandate: keep them.
     from hermes_cli.providers import is_actual_route
     mandated_mode = "chat_completions" if is_actual_route(st.target_provider, st.base_url) else host_mandated_api_mode(st.base_url)
-    if mandated_mode is not None and st.api_mode != "codex_app_server":
+    if mandated_mode is not None and not __import__("agent.agent_runtime", fromlist=["x"]).is_external_api_mode(st.api_mode):
         st.api_mode = mandated_mode
     st.api_mode = st.api_mode or determine_api_mode(st.target_provider, st.base_url)
     return None
@@ -1805,7 +1831,8 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
 def switch_model(
     raw_input: str, current_provider: str, current_model: str, current_base_url: str = "",
     current_api_key: str = "", is_global: bool = False, explicit_provider: str = "",
-    user_providers: dict | None = None, custom_providers: list | None = None) -> ModelSwitchResult:
+    user_providers: dict | None = None, custom_providers: list | None = None,
+    runtime: str = "") -> ModelSwitchResult:
     """Core model-switching pipeline shared between CLI and gateway.
 
     Route (PATH A with ``--provider``, else PATH B) -> credentials -> validation -> result; each
@@ -1816,12 +1843,15 @@ def switch_model(
         raw_input=raw_input, current_provider=current_provider, current_model=current_model,
         current_base_url=current_base_url, current_api_key=current_api_key, is_global=is_global,
         explicit_provider=explicit_provider, user_providers=user_providers, custom_providers=custom_providers,
-        new_model=raw_input.strip(), target_provider=current_provider)
+        new_model=raw_input.strip(), target_provider=current_provider, runtime=(runtime or "").strip().lower())
     route = _route_explicit_provider if explicit_provider else _route_from_model_input
-    for step in (route, _resolve_switch_credentials, _validate_switch):
-        fail = step(st)
-        if fail is not None:
-            return fail
+    try:
+        for step in (route, _resolve_switch_credentials, _validate_switch):
+            fail = step(st)
+            if fail is not None:
+                return fail
+    except RuntimeSelectionError as exc:
+        return ModelSwitchResult(success=False, is_global=is_global, error_message=str(exc))
     return _build_switch_result(st)
 
 

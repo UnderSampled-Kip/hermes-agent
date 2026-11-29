@@ -115,11 +115,14 @@ def _show_compression_section(config: dict[str, Any]) -> None:
     print(f"  Enabled:      {'yes' if enabled else 'no'}")
     if not enabled:
         return
-    print(f"  Threshold:    {compression.get('threshold', 0.50) * 100:.0f}%")
+    print(f"  Auto policy:  {compression.get('auto') or '(runtime default; legacy Codex fallback if set)'}")
+    print(f"  Host ratio:   {compression.get('threshold', 0.50) * 100:.0f}% (only with Hermes triggers)")
     tt = compression.get('threshold_tokens')
     try:
         if tt is not None and int(tt) > 0:
-            print(f"  Token cap:    {int(tt):,} tokens (takes lower of ratio vs absolute)")
+            print(f"  Token limit:  {int(tt):,} tokens (native limit/window, or absolute host cap)")
+        else:
+            print("  Token limit:  native policy in native mode; use /context for runtime readback")
     except (TypeError, ValueError):
         pass
     print(f"  Target ratio: {compression.get('target_ratio', 0.20) * 100:.0f}% of threshold preserved")

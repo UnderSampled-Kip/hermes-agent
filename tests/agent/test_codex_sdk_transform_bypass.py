@@ -126,7 +126,7 @@ class TestRunCodexStreamRoutesPayloadViaExtraBody:
         return agent
 
     def test_create_receives_input_via_extra_body(self):
-        from agent.codex_runtime import run_codex_stream
+        from agent.responses_stream import run_codex_stream
 
         agent = self._make_agent()
         events = [

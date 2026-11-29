@@ -41,17 +41,6 @@ class _FakeAgent:
         }
 
 
-def test_routing_auto_inherits_parent_and_downgrades_codex_app_server():
-    agent = _FakeAgent()
-    cfg = {"auxiliary": {"background_review": {"provider": "auto", "model": ""}}}
-    with patch("hermes_cli.config.load_config", return_value=cfg), patch("hermes_cli.config.load_config_readonly", return_value=cfg):
-        rt = br._resolve_review_runtime(agent)
-    assert rt["routed"] is False
-    assert rt["provider"] == "openai-codex"
-    assert rt["model"] == "gpt-5.5"
-    assert rt["api_mode"] == "codex_responses"  # downgraded so agent-loop tools dispatch
-
-
 def test_routing_to_different_model_marks_routed_and_resolves_credentials():
     agent = _FakeAgent()
     cfg = {"auxiliary": {"background_review": {
@@ -145,12 +134,9 @@ def test_digest_does_not_open_tail_on_a_tool_message():
     assert out[1]["role"] != "tool"
 
 
-
-
 # ---------------------------------------------------------------------------
 # Cost / configurability controls (issue #87250)
 # ---------------------------------------------------------------------------
-
 
 
 def test_enabled_false_disables_automatic_review():

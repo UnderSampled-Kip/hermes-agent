@@ -175,7 +175,7 @@ def test_codex_ultrafast_request_uses_the_wire_slug_and_keeps_subscription_accou
 
 
 def test_codex_stream_assembler_keeps_the_served_tier():
-    from agent.codex_runtime import _consume_codex_event_stream
+    from agent.responses_stream import _consume_codex_event_stream
 
     done = {"type": "response.completed", "response": {"id": "r1", "status": "completed", "service_tier": "default",
                                                        "usage": {"input_tokens": 1, "output_tokens": 1}}}

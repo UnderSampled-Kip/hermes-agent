@@ -83,7 +83,7 @@ async def test_gateway_titles_original_request_without_changing_model_input(tmp_
         model_inputs.append(messages[-1]["content"])
         raise _TurnObserved
 
-    monkeypatch.setattr("agent.conversation_loop.begin_iteration", observe_model)
+    monkeypatch.setattr("agent.hermes_runtime.begin_iteration", observe_model)
 
     defaults = TurnContext()
     display = SimpleNamespace(**{name: getattr(defaults, name) for name in runner._DISPLAY_TO_TURN_CTX})

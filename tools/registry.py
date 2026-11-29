@@ -229,6 +229,8 @@ class ToolEntry:
     # Zero-arg callable whose dict is shallow-merged onto the schema at every get_definitions()
     # — for fields tracking runtime config (delegate_task's description reflects limits).
     dynamic_schema_overrides: Optional[Callable] = None
+    # Executor metadata, never part of the model's function schema: a native runtime may replay this tool after transport loss.
+    retry_safe: bool = False
     execution_timeout: float | None = None
     # Argument names the handler accepts that the schema does not advertise (legacy call
     # shapes, wrong-tool guards). tools/arg_validation.py never flags them, and a call that
@@ -841,7 +843,7 @@ class ToolRegistry:
         self, name: str, toolset: str, schema: dict, handler: Callable,
         check_fn: Callable | None = None, requires_env: list | None = None, is_async: bool = False,
         description: str = "", emoji: str = "", max_result_size_chars: float | None = None,
-        dynamic_schema_overrides: Callable | None = None, override: bool = False,
+        dynamic_schema_overrides: Callable | None = None, override: bool = False, retry_safe: bool = False,
         scope: Optional[str] = None, execution_timeout: float | None = None,
         compat_args: Iterable[str] = (), self_checked_args: Iterable[str] = (),
         deadline_floor: Callable | None = None):
@@ -911,7 +913,7 @@ class ToolRegistry:
                 max_result_size_chars=max_result_size_chars, execution_timeout=execution_timeout,
                 dynamic_schema_overrides=dynamic_schema_overrides, compat_args=frozenset(compat_args),
                 self_checked_args=frozenset(self_checked_args),
-                deadline_floor=deadline_floor)
+                deadline_floor=deadline_floor, retry_safe=retry_safe is True)
             self._generation += 1
 
     def deregister(self, name: str, *, scope: Optional[str] = None) -> None:

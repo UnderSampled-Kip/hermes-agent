@@ -1756,8 +1756,8 @@ def _eager_fallback_status(classified: Any, is_upstream: bool, is_transport_fail
     return "⚠️ Rate limited — switching to fallback provider..."
 
 
-def activate_codex_app_server_fallback(agent: Any, result: dict[str, Any]) -> bool:
-    """The codex app-server runtime reports a failed turn as ``result["error"]`` text instead of
+def activate_native_turn_fallback(agent: Any, result: dict[str, Any]) -> bool:
+    """A native runtime (``rate_limit_fallback``) reports a failed turn as ``result["error"]`` text instead of
     raising, so the generic classify -> ``fallback_providers`` chain never saw it (#71633).
     Classify that text; on a billing / rate-limit verdict activate the configured fallback and
     return True so the caller re-runs the same user turn on the generic loop."""

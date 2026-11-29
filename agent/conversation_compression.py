@@ -30,7 +30,6 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 from agent.auxiliary_client import AuxiliaryExplicitCancellation
 from agent.context_compressor_summary import accepts_keyword_argument
 from agent.context_engine import CompactionProgressText, automatic_compaction_status_message, sanitize_memory_context
-from agent.conversation_compression_codex import _compress_context_via_codex_app_server
 from agent.conversation_compression_deadline import resolve_context_compression_timeouts
 from agent.conversation_compression_scaffolding import _SYNTHETIC_USER_FLAGS, _message_text, is_user_role_scaffolding
 from agent.conversation_compression_telemetry import (
@@ -3895,28 +3894,6 @@ def _begin_compression_attempt(
     return _Attempt(snapshot, generation, started_at, seed)
 
 
-def _route_codex_compaction(
-    agent: Any, messages: list, system_message: str, *, commit_fence: Optional[CompressionCommitFence],
-    attempt: _Attempt, approx_tokens: Optional[int], task_id: str, force: bool,
-) -> tuple[list, str]:
-    """Codex owns the real thread: run its own compact under the commit fence bracket."""
-    if commit_fence is not None and not commit_fence.begin_commit(getattr(agent, "_hard_interrupt_requested", None)):
-        attempt.restore_compressor(agent.context_compressor)
-        _emit_bypassed_attempt_telemetry(
-            agent, attempt.started_at, commit_status="aborted", failure_class="commit_fence_cancelled",
-            approx_tokens=approx_tokens, route="codex_app_server", attempt_seed=attempt.seed,
-        )
-        return messages, _existing_system_prompt(agent, system_message)
-    try:
-        return _compress_context_via_codex_app_server(
-            agent, messages, system_message, approx_tokens=approx_tokens, task_id=task_id, force=force,
-            started_at=attempt.started_at, attempt_seed=attempt.seed,
-        )
-    finally:
-        if commit_fence is not None:
-            commit_fence.finish_commit()
-
-
 def _refresh_main_credential(agent: Any) -> None:
     """Re-resolve a rotating Anthropic OAuth token so the summary call never carries a revoked one."""
     if getattr(agent, "api_mode", None) != "anthropic_messages":
@@ -3987,24 +3964,15 @@ def compress_context(
         approx_tokens=approx_tokens, overflow_reason=overflow_reason,
     )
 
-    # Codex owns the real thread; route compaction to its own compact (config
-    # compression.codex_app_server_auto). Memory handoff is Hermes-only: no native
-    # summary prompt to inject into. `is True`: MagicMock attributes are truthy.
+    # A native runtime owns the real session; route compaction to its own compact (config compression.auto).
+    # Memory handoff is Hermes-only: no native summary prompt to inject into. `is True`: MagicMock attributes are truthy.
     checkpoint_required = getattr(agent, "compression_checkpoint_required", False) is True
-    if getattr(agent, "api_mode", None) == "codex_app_server":
-        if checkpoint_required:
-            blocked = _checkpoint_blocked(
-                "codex_app_server owns the authoritative thread and does not expose a truthful pre-compaction transcript boundary"
-            )
-            _emit_bypassed_attempt_telemetry(
-                agent, attempt.started_at, commit_status="aborted", failure_class=f"exception:{type(blocked).__name__}",
-                approx_tokens=approx_tokens, route="codex_app_server", attempt_seed=attempt.seed,
-            )
-            raise blocked
-        return _route_codex_compaction(
-            agent, messages, system_message, commit_fence=commit_fence, attempt=attempt, approx_tokens=approx_tokens,
-            task_id=task_id, force=force,
-        )
+    from agent.conversation_compression_native import compress_native_runtime
+    native = compress_native_runtime(
+        agent, messages, system_message, attempt=attempt, checkpoint_required=checkpoint_required,
+        approx_tokens=approx_tokens, task_id=task_id, force=force, commit_fence=commit_fence)
+    if native is not None:
+        return native
 
     # All automatic entrypoints honor compressor cooldown/breaker state; hygiene's
     # fresh AIAgent loads the persisted streak via bind_session_state() first.

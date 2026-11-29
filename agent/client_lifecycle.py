@@ -192,7 +192,7 @@ class ClientLifecycleMixin:
     _create_openai_client = _forward("agent.agent_runtime_helpers", "create_openai_client")
     _force_close_tcp_sockets = _forward_static("agent.agent_runtime_helpers", "force_close_tcp_sockets")
     _cleanup_dead_connections = _forward("agent.agent_runtime_helpers_dead_connections", "cleanup_dead_connections")
-    _run_codex_stream = _forward("agent.codex_runtime", "run_codex_stream")
+    _run_codex_stream = _forward("agent.responses_stream", "run_codex_stream")
     _recover_with_credential_pool = _forward("agent.agent_runtime_helpers", "recover_with_credential_pool")
 
     def _close_openai_client(self, client: Any, *, reason: str, shared: bool) -> None:
@@ -265,13 +265,13 @@ class ClientLifecycleMixin:
                     abort(cached, reason=reason)
             except Exception:
                 logger.debug("Abandoned-worker drain: %s client abort failed", label, exc_info=True)
-        # Codex app-server session watches a private interrupt event.
-        try:
-            request_interrupt = getattr(getattr(self, "_codex_session", None), "request_interrupt", None)
-            if callable(request_interrupt):
-                request_interrupt()
-        except Exception:
-            logger.debug("Abandoned-worker drain: codex interrupt failed", exc_info=True)
+        # Native runtimes (Codex app-server, Claude Code, plugin runtimes) watch private interrupt events.
+        from agent.agent_runtime import runtimes_for_agent
+        for _runtime in runtimes_for_agent(self):
+            try:
+                _runtime.request_interrupt(self)
+            except Exception:
+                logger.debug("Abandoned-worker drain: %s interrupt failed", _runtime.name, exc_info=True)
         # Inline (cron-style) request abort hook, when registered.
         try:
             abort_active = getattr(self, "_active_request_abort", None)
@@ -309,6 +309,16 @@ class ClientLifecycleMixin:
         # GC.
         self._retire_shared_openai_client(old_client, reason=f"replace:{reason}")
         return True
+
+    def _install_primary_openai_client(self, client_kwargs: dict, *, reason: str) -> None:
+        """Install the OpenAI-wire primary client, or defer it while an external runtime is selected: that runtime
+        brings its own connection, and HermesRuntime builds this one if a turn runs on an ordinary Hermes transport
+        (agent/hermes_runtime.py::_ensure_primary_client). ``client_kwargs`` stay recorded either way."""
+        from agent.agent_runtime import is_external_api_mode
+        if is_external_api_mode(self.api_mode):
+            self.client, self._primary_client_deferred = None, True
+            return
+        self.client = self._create_openai_client(client_kwargs, reason=reason, shared=True)
 
     def _ensure_primary_openai_client(self, *, reason: str) -> Any:
         with self._openai_client_lock():

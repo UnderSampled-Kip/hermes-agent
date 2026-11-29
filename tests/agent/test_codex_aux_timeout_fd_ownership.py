@@ -94,7 +94,7 @@ class TestCodexAuxiliaryTimeoutFdOwnership:
         with (
             patch("agent.auxiliary_client._AUX_STREAM_NO_PROGRESS_TIMEOUT_SECONDS", 0.3),
             patch("agent.auxiliary_client._evict_cached_client_instance"),
-            patch("agent.codex_runtime._consume_codex_event_stream", _consume),
+            patch("agent.responses_stream._consume_codex_event_stream", _consume),
             pytest.raises(TimeoutError),
         ):
             adapter.create(
@@ -169,7 +169,7 @@ class TestCodexAuxiliaryTimeoutFdOwnership:
         with (
             patch("agent.auxiliary_client._AUX_STREAM_NO_PROGRESS_TIMEOUT_SECONDS", 0.3),
             patch("agent.auxiliary_client._evict_cached_client_instance"),
-            patch("agent.codex_runtime._consume_codex_event_stream", _consume),
+            patch("agent.responses_stream._consume_codex_event_stream", _consume),
             pytest.raises(TimeoutError),
         ):
             adapter.create(
@@ -217,7 +217,7 @@ class TestCodexAuxiliaryTimeoutFdOwnership:
             patch("agent.auxiliary_client._AUX_STREAM_NO_PROGRESS_TIMEOUT_SECONDS", 0.3),
             patch("agent.auxiliary_client._evict_cached_client_instance"),
             patch("agent.auxiliary_client.threading.Timer", _NeverTimer),
-            patch("agent.codex_runtime._consume_codex_event_stream", _consume),
+            patch("agent.responses_stream._consume_codex_event_stream", _consume),
             pytest.raises(TimeoutError),
         ):
             adapter.create(

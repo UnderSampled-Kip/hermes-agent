@@ -10,7 +10,7 @@ import threading
 import time
 from contextlib import nullcontext, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from agent.interrupt_compat import _accepts_keyword
 from gateway.config import Platform
@@ -37,6 +37,23 @@ _OVERRIDE_APPLY_KEYS = (
 def _first_agent(entry: Any) -> Any:
     """Unwrap a cache entry (``(agent, sig, ...)`` tuple or bare agent) to its agent."""
     return entry[0] if isinstance(entry, tuple) and entry else entry
+
+
+_PENDING_WORK_GRACE_FACTOR = 4  # pending runtime work defers idle/LRU eviction only for this many idle TTLs
+
+
+def _defers_for_pending_work(agent: Any, last_activity: Any, idle_ttl: Callable[[], float]) -> bool:
+    """Evicting retires the runtime's owner and ends work it still owns after the foreground settled. Defer that for
+    a bounded grace only: a runtime lists an item until it OBSERVES it end, and a terminal event that never arrives (or
+    work it never saw) must not pin a cached agent. So this is not "kept until terminal": pending work is retired, and
+    reported stopped, once the grace passes; pressure eviction, explicit close and finite one-shot turns retire at once."""
+    if agent is None:
+        return False
+    from agent.agent_runtime import pending_runtime_work
+    if not pending_runtime_work(agent):
+        return False
+    idle = time.time() - (last_activity or time.time())
+    return idle <= idle_ttl() * _PENDING_WORK_GRACE_FACTOR
 
 
 def _tuple_agent(entry: Any) -> Any:
@@ -1125,14 +1142,18 @@ class GatewayAgentCacheMixin:
         # history) to protect a long-running one. Cache may stay over cap until the next insert.
         cap = self._agent_cache_cap()
         candidates = [(key, _tuple_agent(_cache.get(key))) for key in list(_cache.keys())[:max(0, len(_cache) - cap)]]
-        evict_plan = [(key, agent) for key, agent in candidates if agent is None or id(agent) not in running_ids]
+        evict_plan = [
+            (key, agent) for key, agent in candidates
+            if agent is None or (id(agent) not in running_ids and not _defers_for_pending_work(
+                agent, getattr(agent, "_last_activity_ts", None), self._agent_cache_idle_ttl))
+        ]
         for key, _ in evict_plan:
             _cache.pop(key, None)
         remaining_over_cap = len(_cache) - cap
         if remaining_over_cap > 0:
             logger.warning(
                 "Agent cache over cap (%d > %d); %d excess slot(s) held by "
-                "mid-turn agents — will re-check on next insert.",
+                "mid-turn or pending-work agents — will re-check on next insert.",
                 len(_cache), cap, remaining_over_cap,
             )
         for key, agent in evict_plan:
@@ -1162,6 +1183,8 @@ class GatewayAgentCacheMixin:
                 last_activity = getattr(agent, "_last_activity_ts", None)
                 if last_activity is None or (now - last_activity) <= idle_ttl:
                     continue
+                if _defers_for_pending_work(agent, last_activity, lambda: idle_ttl):
+                    continue  # the runtime still owns post-final work: evicting would end it
                 to_evict.append((key, agent))
             for key, _ in to_evict:
                 _cache.pop(key, None)

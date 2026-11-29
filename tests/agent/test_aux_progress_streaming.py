@@ -32,7 +32,7 @@ from agent.auxiliary_client import (
     _provider_requires_stream,
     aux_progress_hook,
 )
-from agent.codex_runtime import _codex_event_has_content
+from agent.responses_stream import _codex_event_has_content
 from agent.conversation_compression import CompressionCommitFence
 
 
@@ -609,7 +609,7 @@ class TestContentBearingProgress:
             return SimpleNamespace(output=[], usage=None)
 
         with (
-            patch("agent.codex_runtime._consume_codex_event_stream", _consume),
+            patch("agent.responses_stream._consume_codex_event_stream", _consume),
             aux_progress_hook(_touch),
         ):
             adapter.create(messages=[{"role": "user", "content": "summarize"}])

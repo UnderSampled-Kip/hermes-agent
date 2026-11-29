@@ -333,10 +333,18 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
     concrete model, resolve that runtime and set ``routed=True``."""
     parent_runtime = agent._current_main_runtime()
     parent_api_mode = parent_runtime.get("api_mode") or None
+    if parent_api_mode:
+        from agent.agent_runtime import is_external_api_mode
+
+        if is_external_api_mode(parent_api_mode):
+            from hermes_cli.providers import determine_api_mode
+
+            parent_api_mode = determine_api_mode(
+                agent.provider or "", parent_runtime.get("base_url") or "", agent.model or "")
     parent = {
         "provider": agent.provider, "model": agent.model,
         "api_key": parent_runtime.get("api_key") or None, "base_url": parent_runtime.get("base_url") or None,
-        "api_mode": "codex_responses" if parent_api_mode == "codex_app_server" else parent_api_mode,
+        "api_mode": parent_api_mode,
         "credential_pool": getattr(agent, "_credential_pool", None),
         "request_overrides": dict(getattr(agent, "request_overrides", {}) or {}),
         "max_tokens": getattr(agent, "max_tokens", None), "command": getattr(agent, "acp_command", None),

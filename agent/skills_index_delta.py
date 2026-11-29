@@ -105,9 +105,10 @@ def stage_skills_index_note(agent: Any, prompt: Any, conversation_history: Any) 
 
     A prompt without an index is never compared: it has no baseline (skills tools off, a seeded or
     embedder-supplied prompt), and announcing the whole catalog there would only add noise. MoA and
-    codex_app_server turns never stamp the ``api_content`` sidecar, so the note could not be read
+    external-runtime turns never stamp the ``api_content`` sidecar, so the note could not be read
     back from the transcript; those modes skip it, like the surface-switch note."""
-    if getattr(agent, "provider", None) == "moa" or getattr(agent, "api_mode", None) == "codex_app_server":
+    from agent.agent_runtime import is_external_api_mode
+    if getattr(agent, "provider", None) == "moa" or is_external_api_mode(getattr(agent, "api_mode", None)):
         return False
     stored = index_entries(prompt)
     if not stored:

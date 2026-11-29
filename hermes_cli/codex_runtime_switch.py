@@ -86,11 +86,17 @@ def set_runtime(config: dict, new_value: str) -> str:
 
 
 def check_codex_binary_ok(codex_bin: str = "codex") -> tuple[bool, Optional[str]]:
-    """Best-effort codex CLI install/version check → ``(ok, version_or_message)``."""
+    """Best-effort codex CLI install/version check → ``(ok, version_or_message)``, answered by the registered
+    ``codex_app_server`` runtime (the codex-runtime plugin owns the CLI); without the plugin it is not available."""
     try:
-        from agent.transports.codex_app_server import check_codex_binary
-
-        return check_codex_binary(codex_bin=codex_bin)
+        from agent.agent_runtime import get_runtime
+        from hermes_cli.plugins import discover_plugins
+        discover_plugins()
+        runtime = get_runtime("codex_app_server")
+        if runtime is None:
+            return False, ("the codex-runtime plugin is not installed or enabled for this profile "
+                           "(hermes plugins list)")
+        return runtime.availability({"model": {"codex_bin": codex_bin}})
     except Exception as exc:  # pragma: no cover
         return False, f"codex check failed: {exc}"
 

@@ -137,6 +137,23 @@ def compose_user_api_content(
     return None if injection is None else content + "\n\n" + injection
 
 
+def native_turn_input(
+    messages: list[dict[str, Any]], current_turn_user_idx: int, user_message: Any,
+    ext_prefetch_cache: str, plugin_user_context: str,
+) -> Any:
+    """What a native runtime (Codex app-server, Claude Code) submits for the current user turn.
+
+    The same bytes ``build_api_messages`` puts on the wire for the Hermes loop: the turn's user
+    content plus its ephemeral context (memory prefetch, ``pre_llm_call`` hooks, gateway notes). A
+    native runtime owns its transcript, so there is no ``api_content`` sidecar to stamp or replay:
+    the context rides this one submission and ``messages`` keeps the user's own words. List content
+    already carries its context as a durable text part (``_append_multimodal_context``)."""
+    turn = messages[current_turn_user_idx] if 0 <= current_turn_user_idx < len(messages) else None
+    content = turn["content"] if isinstance(turn, dict) and turn.get("role") == "user" else user_message
+    composed = compose_user_api_content(content, ext_prefetch_cache, plugin_user_context)
+    return content if composed is None else composed
+
+
 def substitute_api_content(api_msg: dict[str, Any]) -> Optional[str]:
     """Pop the ``api_content`` sidecar and substitute it into ``content`` (keeps the
     prompt-cache prefix byte-stable). Returns the popped sidecar, or ``None``."""
@@ -1396,7 +1413,7 @@ def build_turn_context(
     if not plugin_block_message:
         _maybe_title_session_at_turn_start(agent, messages, title_user_message)
 
-    # Sidecar skipped for codex_app_server/MoA; list content carries its context as a part in every mode.
+    # Sidecar skipped for external runtimes/MoA; list content carries its context as a part in every mode.
     if 0 <= current_turn_user_idx < len(messages) and messages[current_turn_user_idx].get("role") == "user":
         if plugin_block_message:
             _withhold_blocked_prompt(agent, messages[current_turn_user_idx], original_user_message)
@@ -1405,7 +1422,7 @@ def build_turn_context(
                 agent, messages[current_turn_user_idx], ext_prefetch_cache, plugin_user_context,
                 preflight_compressed=compaction.compressed,
             )
-        elif not moa_active and getattr(agent, "api_mode", None) != "codex_app_server":
+        elif not moa_active and not __import__("agent.agent_runtime", fromlist=["x"]).is_external_api_mode(getattr(agent, "api_mode", None)):
             _stamp_api_content_sidecar(
                 agent, messages, current_turn_user_idx, ext_prefetch_cache,
                 plugin_user_context, preflight_compressed=compaction.compressed,

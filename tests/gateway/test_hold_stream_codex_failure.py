@@ -16,7 +16,7 @@ from tests.gateway.test_run_progress_topics import _make_runner
 async def test_codex_held_partial_final_reaches_chat_only_rewritten(error, monkeypatch):
     import gateway.run as gateway_run
     from hermes_cli import plugins
-    from agent.transports.codex_app_server_session import CodexAppServerSession, TurnResult
+    from tests._fixtures.native_reply import MODE, install_native_reply
     from gateway.config import Platform, StreamingConfig
     from gateway.session import SessionSource
     from gateway.platforms.event import MessageEvent, MessageType
@@ -24,16 +24,11 @@ async def test_codex_held_partial_final_reaches_chat_only_rewritten(error, monke
     home = Path(os.environ['HERMES_HOME'])
     redactor_home(home, 'http://127.0.0.1:9/v1', hold=True)
     plugins._reset_plugin_managers_for_tests()
-    def run_turn(self, user_input, **kwargs):
-        return TurnResult(final_text=RAW, projected_messages=[{'role': 'assistant', 'content': RAW}],
-                          error=error, should_retire=error is not None,
-                          thread_id='thread-held', turn_id='turn-held')
-    monkeypatch.setattr(CodexAppServerSession, 'run_turn', run_turn)
-    monkeypatch.setattr(CodexAppServerSession, 'ensure_started', lambda self: 'thread-held')
+    install_native_reply(monkeypatch, RAW, error=error)
     monkeypatch.setattr(gateway_run, '_hermes_home', home)
     monkeypatch.setattr(gateway_run, '_resolve_runtime_agent_kwargs', lambda: {
         'api_key': 'sk-fake', 'base_url': 'http://127.0.0.1:9/v1', 'provider': 'custom',
-        'api_mode': 'codex_app_server'})
+        'api_mode': MODE})
     chat = _Chat()
     runner = _make_runner(chat)
     runner.config.streaming = StreamingConfig(enabled=True, edit_interval=0.01, buffer_threshold=1, cursor='')

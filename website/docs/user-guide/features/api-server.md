@@ -106,11 +106,11 @@ The identity fields differ by endpoint:
 
 - **Responses:** `input`, `instructions`, `previous_response_id`, `conversation`,
   `conversation_history`, `model`, `provider`, `model_options` and `tools`, plus
-  `truncation` when sent.
+  `truncation` and `runtime` when sent.
 - **Chat Completions:** the last user message, the earlier messages (unless
   `X-Hermes-Session-Id` is sent, in which case history comes from the session), the
-  system prompt, and the turn settings such as the requested model, provider and
-  `model_options`. `tools` and `tool_choice` are not part of it: a retry that changes
+  system prompt, and the turn settings such as the requested model, provider,
+  `model_options` and `runtime` (when sent). `tools` and `tool_choice` are not part of it: a retry that changes
   only those replays the original answer instead of a conflict.
 
 Delivery mode is not part of the identity on either endpoint: a retry may switch
@@ -398,6 +398,7 @@ by sending:
 - `model` — the target model id for this turn
 - `provider` — the Hermes provider slug to resolve credentials/runtime for this turn
 - `model_options` — request-scoped reasoning / service-tier controls
+- `runtime` — the [agent runtime](./agent-runtimes.md) that runs this turn: `default` (ordinary Hermes), `codex_app_server` or `claude_code`. Optional; see [Per-request runtime](#per-request-runtime)
 
 The same request fields are accepted on:
 
@@ -450,6 +451,40 @@ Example:
   "messages": [
     {"role": "user", "content": "Summarize the repo status."}
   ]
+}
+```
+
+### Per-request runtime
+
+`runtime` chooses which [agent runtime](./agent-runtimes.md) executes the turn. It is **independent of `model` and `provider`**: it never changes which model, provider, credentials or endpoint Hermes resolved for the request, and `model_options` still applies. The value is a plain runtime name (`default`, `codex_app_server`, `claude_code`, or a registered extension). It is trimmed and matched case-insensitively. A non-string or blank value is the same as omitting it.
+
+Precedence for the execution runtime, highest first:
+
+1. The request's `runtime`. `"runtime": "default"` runs this one task on ordinary Hermes even when the profile defaults to a native runtime. It does not edit the profile, and the next request without `runtime` is back on the profile default.
+2. A surface's explicit session choice, if exposed; no Matrix session-runtime selector exists in this version. Session callers pass that choice only when the request has no override.
+3. The profile's `runtime.agent` pin in `config.yaml`.
+4. `runtime.provider_defaults.<provider>` (requested provider identity first, then resolved class).
+5. `runtime.model_defaults.<model>` (exact resolved target model ID).
+6. The deprecated `model.openai_runtime: codex_app_server`, only without a modern selection.
+7. Ordinary Hermes.
+
+Empty selections inherit. `default` is an explicit choice of ordinary Hermes, including in either defaults map. Provider rules intentionally outrank model rules.
+
+Model and provider precedence (above) is unchanged by this: a session `/model` override or a `model_routes` alias picks the route, then the runtime is chosen for that route.
+
+Failure behavior is explicit, never a fallback to a different runtime:
+
+- An unknown name is rejected with HTTP `400` and the list of registered runtimes before the turn is admitted (`/v1/chat/completions`, `/v1/responses`, `/v1/runs` and session chat).
+- A known runtime that the resolved route cannot serve (for example `codex_app_server` on an Anthropic route, or `claude_code` on an OpenAI route) is refused when the agent is constructed, before any model or tool call. `POST /v1/runs` reports that as `run.failed` with the reason; the other endpoints return an error response.
+- `POST /v1/runs` includes `runtime` in the idempotency fingerprint (the whole body is). `/v1/responses` and `/v1/chat/completions` add `runtime` to the fingerprint only when it is sent, so retries recorded before the field existed still match. A retry with the same key and a different `runtime` is a conflict, not a replay.
+- A session chat whose model is locked (`require_model_lock`) still reads and validates a per-request `runtime`: the lock pins the resolved model, provider, credentials and endpoint, while `runtime` selects the execution runtime. An unknown runtime is rejected before lock persistence or agent construction.
+
+Example (one task on ordinary Hermes in a profile whose default is `claude_code`):
+
+```json
+{
+  "input": "Summarize the repo status.",
+  "runtime": "default"
 }
 ```
 

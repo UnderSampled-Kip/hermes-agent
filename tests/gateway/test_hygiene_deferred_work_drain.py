@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from gateway.run import run_codex_hygiene_compaction
+from gateway.run import run_native_hygiene_compaction
 from tests.gateway.restart_test_helpers import make_restart_runner
 
 
@@ -35,50 +35,6 @@ async def test_deferred_worker_remains_active_until_executor_future_finishes():
         agent,
         context="test hygiene timeout",
     )
-
-
-@pytest.mark.asyncio
-async def test_timed_out_codex_hygiene_worker_remains_visible_to_shutdown():
-    runner, _adapter = make_restart_runner()
-    started = threading.Event()
-    release = threading.Event()
-
-    class BlockingCodexAgent:
-        _codex_session = object()
-        context_compressor = SimpleNamespace(compression_count=0)
-
-        def _compress_context(self, *_args, **_kwargs):
-            started.set()
-            release.wait(timeout=5.0)
-
-    agent = BlockingCodexAgent()
-    runner._agent_cache = {"tg:123": (agent, 0.0)}
-    runner._agent_cache_lock = None
-
-    outcome = await run_codex_hygiene_compaction(
-        runner,
-        "tg:123",
-        "sess-1",
-        auto_mode="hermes",
-        history=[{"role": "user", "content": "hello"}],
-        approx_tokens=100,
-        timeout_seconds=0.01,
-        failure_cooldown_seconds=-1.0,
-    )
-
-    assert started.is_set()
-    assert outcome == "failed:timeout"
-    assert runner._active_deferred_agent_worker_count() == 1
-    with patch("gateway.run.request_hard_interrupt") as interrupt:
-        runner._interrupt_running_agents("gateway shutdown")
-    interrupt.assert_called_once_with(agent, "gateway shutdown", tool_reason="gateway shutdown")
-
-    release.set()
-    for _ in range(100):
-        if runner._active_deferred_agent_worker_count() == 0:
-            break
-        await asyncio.sleep(0.01)
-    assert runner._active_deferred_agent_worker_count() == 0
 
 
 @pytest.mark.asyncio

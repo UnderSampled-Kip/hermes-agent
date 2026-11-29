@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Hashable
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,6 +18,18 @@ def same_registration(left: Any, right: Any) -> bool:
     if isinstance(left, tuple) and isinstance(right, tuple):
         return len(left) == len(right) and all(same_registration(a, b) for a, b in zip(left, right))
     return left is right
+
+
+@dataclass(frozen=True)
+class UnloadGuard:
+    """What lets a registry veto its own registration's teardown. While ``hold`` excludes admission of new work,
+    ``active_work`` names work the provider still owns (empty: safe to dispose) and ``retire`` marks it so it never
+    admits work again. Teardown runs after ``hold`` is released: a check cannot be invalidated before the disposal it
+    authorises, and ``on_unload`` callbacks never run under the registry's admission lock."""
+
+    active_work: Callable[[], tuple[str, ...]]
+    hold: Callable[[], AbstractContextManager]
+    retire: Callable[[], None]
 
 
 @dataclass

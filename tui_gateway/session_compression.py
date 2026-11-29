@@ -96,9 +96,14 @@ def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
     """
     cfg = cfg if isinstance(cfg, dict) else {}
     compression = cfg.get("compression") if isinstance(cfg.get("compression"), dict) else {}
+    from agent.auto_compaction import resolve_policy
+    policy = resolve_policy(compression, getattr(agent, "api_mode", ""))
     from agent.agent_init import config_context_length_for_runtime, set_config_context_length
     enabled_raw = compression.get("enabled", True)
     agent.compression_enabled = enabled_raw if isinstance(enabled_raw, bool) else str(enabled_raw).lower() in {"true", "1", "yes"}
+    agent.auto_compaction_policy = policy
+    agent.codex_app_server_auto_compaction = policy.mode
+    agent.compression_enabled = agent.compression_enabled and policy.mode != "off"
     agent.codex_responses_native_compaction = is_truthy_value(compression.get("codex_responses_native", False))
     agent.compression_checkpoint_required = is_truthy_value(compression.get("checkpoint_required"), default=False)
     native_threshold_raw = compression.get("codex_responses_compact_threshold", 200_000)

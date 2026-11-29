@@ -1,4 +1,5 @@
-"""Hermes-tools-as-MCP server for the codex_app_server runtime.
+"""Hermes-tools-as-MCP server for the codex_app_server runtime (the codex-runtime plugin; the server stays core: codex's
+config.toml launches it by this module path).
 
 Codex owns the loop and tool list there, so a curated subset of Hermes tools is
 exposed over stdio MCP; codex registers it via ``~/.codex/config.toml

@@ -27,20 +27,6 @@ def _codex_rung(monkeypatch, rung: str) -> dict:
 
 
 @pytest.mark.parametrize("rung", ["pool", "oauth", "explicit"])
-def test_openai_runtime_codex_app_server_applies_on_every_rung(monkeypatch, rung):
-    """#115169: the opt-in was applied only inside the credential-pool rung, so the OAuth-store
-    and explicit --api-key/--base-url rungs silently resolved codex_responses."""
-    kwargs = _codex_rung(monkeypatch, rung)
-    monkeypatch.setattr(rp, "_get_model_config", lambda: {
-        "provider": "openai-codex", "default": "gpt-5.5", "openai_runtime": "codex_app_server"})
-
-    resolved = rp.resolve_runtime_provider(requested="openai-codex", **kwargs)
-
-    assert resolved["provider"] == "openai-codex"
-    assert resolved["api_mode"] == "codex_app_server"
-
-
-@pytest.mark.parametrize("rung", ["pool", "oauth", "explicit"])
 @pytest.mark.parametrize("openai_runtime", [None, "auto"])
 def test_openai_runtime_unset_keeps_wire_api_mode(monkeypatch, rung, openai_runtime):
     kwargs = _codex_rung(monkeypatch, rung)
@@ -50,19 +36,6 @@ def test_openai_runtime_unset_keeps_wire_api_mode(monkeypatch, rung, openai_runt
     monkeypatch.setattr(rp, "_get_model_config", lambda: model_cfg)
 
     assert rp.resolve_runtime_provider(requested="openai-codex", **kwargs)["api_mode"] == "codex_responses"
-
-
-def test_openai_runtime_codex_app_server_survives_the_openai_to_custom_alias_expansion(monkeypatch):
-    """``provider: openai`` expands to the anonymous ``custom`` runtime (#116055) before the overlay runs;
-    the overlay must judge the name the user configured, or the documented ``openai`` opt-in is a silent no-op."""
-    monkeypatch.setattr(rp, "load_pool", lambda _p: SimpleNamespace(has_credentials=lambda: False))
-    monkeypatch.setattr(rp, "_get_model_config", lambda: {
-        "provider": "openai", "default": "gpt-5.5-codex", "openai_runtime": "codex_app_server"})
-
-    resolved = rp.resolve_runtime_provider(requested="openai", explicit_api_key="sk-explicit")
-
-    assert resolved["provider"] == "custom"  # the alias expansion itself is unchanged
-    assert resolved["api_mode"] == "codex_app_server"
 
 
 # ── #116055: ``provider: openai`` means the same thing on both auxiliary paths ──────────────────

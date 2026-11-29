@@ -15,7 +15,6 @@ import pytest
 from agent.context_compressor import ContextCompressor
 from agent.conversation_compression import compress_context
 from agent.conversation_compression_checkpoint import CompressionCheckpointUnavailable
-from agent.transports.codex_app_server_session import TurnResult
 from hermes_cli.observability import shared_metrics_events
 from hermes_cli.observability.shared_metrics_fields import compression_fields
 from tests.fixtures.storage_seed import seed_session
@@ -171,90 +170,6 @@ def test_bypassed_attempt_does_not_leak_shared_metric_state_into_pool_saturation
                 telemetry_agent=agent,
             )
 
-    assert shared_metric_rows == []
-
-
-class _CodexSession:
-    def __init__(self, result):
-        self.result = result
-
-    def compact_thread(self):
-        if isinstance(self.result, BaseException):
-            raise self.result
-        return self.result
-
-    def close(self):
-        pass
-
-
-def _codex_agent(result, auto_mode):
-    agent = SimpleNamespace(
-        api_mode="codex_app_server", codex_app_server_auto_compaction=auto_mode, session_id="codex-session",
-        platform="cli", model="gpt-test", provider="openai-codex", _cached_system_prompt="cached prompt",
-        _codex_session=_CodexSession(result), _compression_activity_heartbeat_interval=0.1,
-        context_compressor=SimpleNamespace(
-            compression_count=0, last_compression_rough_tokens=0, last_prompt_tokens=1, last_completion_tokens=0,
-            awaiting_real_usage_after_compression=False,
-        ),
-    )
-    agent._touch_activity = lambda *_args, **_kwargs: None
-    agent._emit_status = agent._emit_warning = lambda _message: None
-    return agent
-
-
-@pytest.mark.parametrize(
-    ("auto_mode", "force", "result", "expected"),
-    [
-        ("native", False, TurnResult(thread_id="t1"), ("skipped", "codex_auto_native", "none")),
-        ("hermes", True, TurnResult(thread_id="t1", turn_id="c1"), ("committed", None, "provider")),
-        ("hermes", True, TurnResult(thread_id="t1", error="boom"), ("failed", "codex_compaction_failed", "none")),
-    ],
-)
-def test_codex_route_logs_exactly_one_record_per_exit(caplog, shared_metric_rows, auto_mode, force, result, expected):
-    agent = _codex_agent(result, auto_mode)
-
-    with caplog.at_level(logging.INFO, logger="agent.conversation_compression"):
-        compress_context(agent, [{"role": "user", "content": SECRET}], "system", approx_tokens=90_000, force=force)
-
-    [record] = _attempt_records(caplog)
-    assert (record["commit_status"], record["failure_class"], record["method"]) == expected
-    assert record["route"] == "codex_app_server"
-    assert record["trigger_source"] == ("manual" if force else "auto")
-    assert SECRET not in json.dumps(record) and "boom" not in json.dumps(record)
-    assert shared_metric_rows == []
-
-
-def test_codex_compact_that_raises_logs_one_record_and_reraises_the_same_error(caplog, shared_metric_rows):
-    error = RuntimeError(f"boom {SECRET}")
-    agent = _codex_agent(error, "hermes")
-
-    with caplog.at_level(logging.INFO, logger="agent.conversation_compression"):
-        with pytest.raises(RuntimeError) as excinfo:
-            compress_context(agent, [{"role": "user", "content": SECRET}], "system", approx_tokens=90_000, force=True)
-
-    assert excinfo.value is error
-    [record] = _attempt_records(caplog)
-    assert (record["commit_status"], record["failure_class"], record["method"]) == (
-        "aborted", "exception:RuntimeError", "none"
-    )
-    assert (record["route"], record["attempt_id"]) == ("codex_app_server", agent._compression_attempt_id)
-    assert SECRET not in json.dumps(record) and "boom" not in json.dumps(record)
-    assert shared_metric_rows == []
-
-
-def test_codex_route_refused_for_a_required_checkpoint_logs_one_record_and_raises(caplog, shared_metric_rows):
-    agent = _codex_agent(TurnResult(thread_id="t1"), "hermes")
-    agent.compression_checkpoint_required = True
-
-    with caplog.at_level(logging.INFO, logger="agent.conversation_compression"):
-        with pytest.raises(CompressionCheckpointUnavailable, match="codex_app_server"):
-            compress_context(agent, [{"role": "user", "content": SECRET}], "system", approx_tokens=90_000, force=True)
-
-    [record] = _attempt_records(caplog)
-    assert (record["commit_status"], record["failure_class"], record["route"]) == (
-        "aborted", "exception:CompressionCheckpointUnavailable", "codex_app_server"
-    )
-    assert record["attempt_id"] == agent._compression_attempt_id
     assert shared_metric_rows == []
 
 
