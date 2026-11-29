@@ -8,7 +8,9 @@ Applies on top of the root `AGENTS.md` (prompt-caching invariant, package and Py
 `client_lifecycle.py`, `stream_delivery.py`, `session_persistence.py`, `compression_facade.py`, ...).
 Construction runs `agent/agent_init.py::init_agent`; a turn is
 `agent/conversation_loop.py::run_conversation`, which `AIAgent.run_conversation` forwards to after
-taking the session turn lease (`turn_facade_lease.py`). `AIAgent.__init__` takes ~60 parameters
+taking the session turn lease (`turn_facade_lease.py`); it prepares the turn and dispatches it to the
+selected runtime (`agent/agent_runtime.py`), whose ordinary-Hermes implementation is
+`agent/hermes_runtime.py::run_turn` (primary client, loop state, model/tool iteration). `AIAgent.__init__` takes ~60 parameters
 (credentials, routing, callbacks, session context, budget, credential pool, ...) — read
 `run_agent.py` for the list; the subset you usually touch: `base_url`, `api_key`, `provider`,
 `api_mode` (`"chat_completions" | "codex_responses" | ...`), `model` (empty → resolved from
@@ -18,7 +20,7 @@ config/provider later), `max_iterations` (default 500, shared with subagents),
 `chat(message) -> str` is the simple interface; `run_conversation(user_message, system_message=None,
 conversation_history=None, task_id=None) -> dict` returns `final_response` + `messages`.
 
-## Agent loop (`agent/conversation_loop.py` + `agent/turn_*.py`)
+## Agent loop (`agent/hermes_runtime.py` + `agent/turn_*.py`)
 
 Entirely synchronous, with interrupt checks, budget tracking, and a one-turn grace call:
 

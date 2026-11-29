@@ -187,24 +187,6 @@ async def _session_stream_tool_frames(api, owner, produce):
 
 
 @pytest.mark.asyncio
-async def test_session_chat_stream_carries_the_producers_tool_verdict_and_preview(api, owner):
-    """A Codex command that exits 1 with no output is tool.failed (its result text is only "[exit 1]"),
-    and the start frame keeps Codex's own 120-character preview, as the direct progress path does."""
-    from agent.codex_runtime import make_codex_app_server_event_bridge
-
-    def produce(turn):
-        bridge = make_codex_app_server_event_bridge(_wired_agent(turn))
-        for item in ({'type': 'commandExecution', 'id': 'x1', 'command': 'echo ' + 'x' * 500, 'exitCode': 1,
-                      'aggregatedOutput': ''},
-                     {'type': 'commandExecution', 'id': 'x2', 'command': 'true', 'exitCode': 0, 'aggregatedOutput': 'ok'}):
-            bridge({'method': 'item/started', 'params': {'item': item}})
-            bridge({'method': 'item/completed', 'params': {'item': item}})
-    frames = await _session_stream_tool_frames(api, owner, produce)
-    names, preview = [name for name, _ in frames], frames[0][1]['preview'] if frames else ''
-    assert (names, len(preview)) == (['tool.started', 'tool.failed', 'tool.started', 'tool.completed'], 120)
-
-
-@pytest.mark.asyncio
 async def test_session_chat_stream_keeps_a_bounded_worker_failure(api, owner):
     """A managed worker bounds a large failing terminal result into an envelope with no exit_code;
     the stream reports the frame's own verdict, tool.failed."""

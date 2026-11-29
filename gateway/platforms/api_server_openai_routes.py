@@ -104,9 +104,9 @@ def _settled(record):
 
 
 def _responses_fingerprint_keys(body):
-    """``truncation`` joins the fingerprint only when sent, so an exact retry of a request
-    recorded before it was fingerprinted keeps matching its stored key."""
-    return _RESPONSES_FINGERPRINT_KEYS + (("truncation",) if body.get("truncation") is not None else ())
+    """``truncation`` and ``runtime`` join the fingerprint only when sent, so an exact retry of a request
+    recorded before they were fingerprinted keeps matching its stored key."""
+    return _RESPONSES_FINGERPRINT_KEYS + tuple(k for k in ("truncation", "runtime") if body.get(k) is not None)
 
 
 async def _response_identity(store, durable_key):
@@ -786,14 +786,15 @@ class OpenAICompatRoutesMixin:
         self, body: dict[str, Any], *, session_id, gateway_session_key, model_alias) -> tuple:
         """Resolve the model_routes alias + per-request overrides ->
         ``(route, agent_overrides, error_response_or_None)``."""
-        from gateway.platforms.api_server import _error_response, _request_agent_overrides
+        from gateway.platforms.api_server import _error_response, _request_agent_overrides, _unknown_runtime_error
         route = self._resolve_route(model_alias)
         overrides = _request_agent_overrides(
             body, virtual_model=self._model_name, allow_bare_model=self._direct_model_requests)
         err = self._request_route_conflict_error(
             session_id=session_id, gateway_session_key=gateway_session_key,
             requested_model=overrides.get("requested_model"),
-            requested_provider=overrides.get("requested_provider"), route=route)
+            requested_provider=overrides.get("requested_provider"), route=route
+        ) or _unknown_runtime_error(overrides.get("requested_agent_runtime"))
         return route, overrides, (_error_response(err, 400) if err else None)
 
     def _register_stream_approval(self, request, completion_id, stream_q, session_id) -> tuple:
@@ -1012,7 +1013,7 @@ class OpenAICompatRoutesMixin:
         outcome, err = await self._run_idempotent(
             request, body, _compute_completion, log_label="chat completions",
             fingerprint_keys=["model", "provider", "model_options", "messages", "tools", "tool_choice", "stream",
-                              "hermes_notification_category"],
+                              "hermes_notification_category", *(["runtime"] if body.get("runtime") is not None else [])],
             route="chat_completions",
         )
         if err is not None:

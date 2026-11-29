@@ -225,6 +225,7 @@ class SessionAuthority:
         self._loop = None
         self._stopping = False
         self._pending_retry_tasks = set()
+        self.background_leases = {}  # lease id -> BackgroundLease (gateway/session_background_lease.py)
         # session id -> end_reason of a last-viewer close still waiting for an idle FIFO
         # (gateway/session_viewer_close); a viewer attaching again cancels it.
         self.pending_closes = {}
@@ -1235,6 +1236,8 @@ class SessionAuthority:
         if handle.execution_generation != generation:
             raise AuthorityRefusal('stale_generation')
         live, agent = self.sessions[ref.session_id], None
+        # A Stop also ends the session's native background workers' claim on the approval surface.
+        self.revoke_background_leases(ref.session_id)
         if handle.execution_state == 'running':
             # Latches are written under the lock adopt_agent takes on the executor thread, BEFORE the
             # agent is called: an adoption racing the call consumes them. The agent is called outside it.
@@ -1411,6 +1414,44 @@ class SessionAuthority:
 
         self.with_running_generation(session_id, generation, register)
 
+    def open_background_lease(self, session_id, generation, route):
+        """A native background worker's own approval ownership of ``session_id``. Only the RUNNING claim that
+        launches the worker can issue it; it then outlives that claim until revoked (gateway/session_background_lease.py)."""
+        from gateway.session_background_lease import BackgroundLease
+        from approval.gate import register_gateway_notify
+        live = self.sessions[session_id]
+        with live.event_stream.lock:
+            self.check_approval_generation(session_id, generation)
+            lease = BackgroundLease(self, session_id, generation, route)
+            self.background_leases[lease.id] = lease
+        register_gateway_notify(lease.route, lease.notify)
+        return lease
+
+    def register_background_approval(self, lease, data, *, timeout_s=None):
+        live = self.sessions.get(lease.session_id)
+        if live is None:
+            raise AuthorityRefusal("stale_generation")
+        with live.event_stream.lock:
+            if not lease.valid():
+                raise AuthorityRefusal("stale_generation")
+            live.controls.register(lease.session_id, lease.route, lease.generation, data,
+                                   timeout_s=timeout_s, lease_id=lease.id)
+
+    def revoke_background_lease(self, lease):
+        """Idempotent. Waiters blocked on the lease's key are woken with no answer (denied as 'no surface');
+        its pending prompts settle."""
+        from approval.gate import unregister_gateway_notify
+        lease.revoked = True
+        self.background_leases.pop(lease.id, None)
+        unregister_gateway_notify(lease.route)
+        live = self.sessions.get(lease.session_id)
+        if live is not None:
+            live.controls.settle_lease(lease.session_id, lease.id)
+
+    def revoke_background_leases(self, session_id):
+        for lease in [l for l in self.background_leases.values() if l.session_id == session_id]:
+            self.revoke_background_lease(lease)
+
     async def respond(self, actor, ref, generation, prompt_id, response, *, kind="approval"):
         capability = {"approval": "session:approve", "clarify": "session:respond"}.get(kind)
         if capability is None:
@@ -1422,12 +1463,19 @@ class SessionAuthority:
                 raise AuthorityRefusal("permission_denied", **SUBSCRIPTION_REQUIRED)
             if type(generation) is not int:
                 raise AuthorityRefusal("stale_generation")
+            if not isinstance(prompt_id, str) or not prompt_id:
+                raise AuthorityRefusal("invalid_params")
+            lease_id = live.controls.lease_of(prompt_id)
+            if lease_id is not None:
+                # A native background worker's prompt outlives the claim that launched it: its lease owns it, not
+                # the running generation.
+                if (lease := self.background_leases.get(lease_id)) is None or not lease.valid():
+                    raise AuthorityRefusal("stale_generation")
+                return live.controls.respond(ref.session_id, generation, prompt_id, response, kind=kind)
 
         def answer():
             if actor not in live.subscribers.values():
                 raise AuthorityRefusal("permission_denied", **SUBSCRIPTION_REQUIRED)
-            if not isinstance(prompt_id, str) or not prompt_id:
-                raise AuthorityRefusal("invalid_params")
             return live.controls.respond(ref.session_id, generation, prompt_id, response, kind=kind)
 
         return await self.with_running_generation_async(ref.session_id, generation, answer)

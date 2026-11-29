@@ -84,8 +84,6 @@ class _FailingLegacyProvider(_BaseStubProvider):
         raise RuntimeError("legacy best-effort failure")
 
 
-
-
 def test_v1_providers_receive_raw_messages_and_v2_receive_evidence():
     """The historical (v1) contract is untouched: raw message list.
 
@@ -428,58 +426,6 @@ def test_native_responses_compaction_is_suppressed_when_checkpoint_required():
     )
 
 
-def test_codex_app_server_turn_fails_closed_before_codex_can_compact():
-    """checkpoint_required + app-server must never reach ``run_turn()``.
-
-    The codex agent compacts its own thread; once ``run_turn()`` executes, a
-    codex-owned compaction may already have happened with no checkpoint. The
-    turn entrypoint must raise first — the session is never even created.
-    """
-    from types import SimpleNamespace
-
-    from agent.codex_runtime import run_codex_app_server_turn
-
-    class _ExplodingSession:
-        def run_turn(self, *args, **kwargs):  # pragma: no cover - must not run
-            raise AssertionError("run_turn() must not be reached")
-
-    agent = SimpleNamespace(
-        api_mode="codex_app_server",
-        compression_checkpoint_required=True,
-        _codex_session=_ExplodingSession(),
-    )
-
-    with pytest.raises(CompressionCheckpointUnavailable, match="codex_app_server"):
-        run_codex_app_server_turn(
-            agent,
-            user_message="hello",
-            original_user_message="hello",
-            messages=[],
-            effective_task_id="t1",
-        )
-
-
-def test_agent_init_refuses_checkpoint_required_on_codex_app_server():
-    """The incompatible configuration must fail closed at init time.
-
-    In the default "native" auto-compaction mode Hermes never initiates the
-    compaction, so the compress_context() guard alone cannot cover native
-    turns — init_agent has to refuse before a turn exists.
-    """
-    from agent.conversation_compression_checkpoint import (
-        _refuse_checkpoint_required_on_codex_app_server,
-    )
-
-    with pytest.raises(RuntimeError, match="BLOCKED_MISSING_PREREQUISITE"):
-        _refuse_checkpoint_required_on_codex_app_server(True, "codex_app_server")
-
-    # Every other combination stays permitted.
-    _refuse_checkpoint_required_on_codex_app_server(True, "chat_completions")
-    _refuse_checkpoint_required_on_codex_app_server(True, "codex_responses")
-    _refuse_checkpoint_required_on_codex_app_server(False, "codex_app_server")
-    _refuse_checkpoint_required_on_codex_app_server(False, None)
-
-
 def test_turn_finalizer_never_micro_compacts_while_checkpoint_gate_armed(
     monkeypatch,
 ):
@@ -541,8 +487,6 @@ def test_turn_finalizer_never_micro_compacts_while_checkpoint_gate_armed(
     # this harness genuinely exercises the call site (the finalizer swallows
     # compressor exceptions, so a call counter is the observable signal).
     assert _run(checkpoint_required=False) == 1
-
-
 
 
 def _warn_text(caplog) -> str:

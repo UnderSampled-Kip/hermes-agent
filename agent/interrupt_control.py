@@ -148,11 +148,13 @@ def requeue_drained_steer(agent, steer_text: str) -> None:
         _set_steer_parts(agent, _steer_parts(agent) + parts)
 
 
-def _ic_codex_method(agent, name: str):
-    """Codex app-server owns its model/tool loop; return its ``name`` hook or None."""
-    if getattr(agent, "api_mode", None) != "codex_app_server":
+def _ic_runtime_session_method(agent, name: str):
+    """External runtime owns its model/tool loop; return its hook or None."""
+    from agent.agent_runtime import get_runtime_for_agent
+    runtime = get_runtime_for_agent(agent)  # the session's owner generation, even after its plugin was reloaded
+    if runtime is None or not runtime.api_mode:
         return None
-    method = getattr(getattr(agent, "_codex_session", None), name, None)
+    method = getattr(runtime.session(agent), name, None)
     return method if callable(method) else None
 
 
@@ -289,13 +291,13 @@ class InterruptControlMixin:
             )
             self._pending_redirect = None
 
-        # Codex watches a private interrupt event rather than Hermes' per-thread flag.
-        _request_interrupt = _ic_codex_method(self, "request_interrupt")
+        # A native runtime watches its own interrupt event rather than Hermes' per-thread flag.
+        _request_interrupt = _ic_runtime_session_method(self, "request_interrupt")
         if _request_interrupt is not None:
             try:
                 _request_interrupt()
             except Exception:
-                logger.debug("Failed to interrupt Codex app-server turn", exc_info=True)
+                logger.debug("Failed to interrupt the native runtime turn", exc_info=True)
 
         # Cron turns request on the conversation thread (no nested interrupt-worker deadlock); their client
         # is registered here so this cross-thread interrupt can still shut the sockets.
@@ -389,7 +391,7 @@ class InterruptControlMixin:
             return False
         cleaned = text.strip()
 
-        _native_steer = _ic_codex_method(self, "request_steer")
+        _native_steer = _ic_runtime_session_method(self, "request_steer")
         if _native_steer is not None:
             with _ic_lock(self, "_pending_redirect_lock"):
                 if self._interrupt_requested:
@@ -400,7 +402,7 @@ class InterruptControlMixin:
                     self._turn_user_intervened = True
                 return accepted
             except Exception:
-                logger.debug("Codex app-server turn/steer failed", exc_info=True)
+                logger.debug("native runtime steer failed", exc_info=True)
                 return False
 
         # Never kill a tool to deliver guidance; the steer drain puts it on the final tool result.

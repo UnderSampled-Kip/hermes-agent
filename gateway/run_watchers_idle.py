@@ -90,12 +90,12 @@ def idle_admitted(agent: Any, history: list) -> bool:
     post-compaction floor, grown since the last compaction, no failure cooldown. The gap is measured
     from the transcript, so a row another process wrote since the claim counts as activity."""
     from agent.turn_context_compaction import (
-        _codex_native_auto_compaction, idle_compaction_admission, idle_reference_timestamp,
+        _runtime_native_auto_compaction, idle_compaction_admission, idle_reference_timestamp,
     )
 
-    # A Codex app-server thread compacts itself unless ``codex_app_server_auto: hermes``; the gateway's
+    # A native runtime compacts its own session unless ``compression.auto: hermes``; the gateway's
     # compaction path would force it, as ``/compress`` does.
-    if _codex_native_auto_compaction(agent):
+    if _runtime_native_auto_compaction(agent):
         return False
     reference = idle_reference_timestamp(history, None) or getattr(agent, "_last_activity_ts", None) or time.time()
     gap = time.time() - reference

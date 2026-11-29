@@ -104,17 +104,50 @@ def _gateway_runner():
     return runner
 
 
-def _run_turn(runner, admission_id="adm-1"):
+def _run_turn(runner, admission_id="adm-1", agent_factory=_RecordingAgent):
     from gateway.run_turn_runner import TurnRunner
     from gateway.session import SessionSource
     from gateway.turn_context import TurnContext
     ctx = TurnContext(
         source=SessionSource(platform=Platform.LOCAL, chat_id="c", user_id="u"),
         message="clean text", history=[], session_id="sid", session_key="key", user_config={},
-        inbound_message_id=admission_id, AIAgent=_RecordingAgent, resolve_display_setting=lambda *_a: False,
+        inbound_message_id=admission_id, AIAgent=agent_factory, resolve_display_setting=lambda *_a: False,
         _run_still_current=lambda: True, _hooks_ref=SimpleNamespace(loaded_hooks=False))
     result = TurnRunner(runner, ctx).run_sync()
     return result, ctx.agent_holder[0]
+
+
+def test_persistent_gateway_turn_retains_a_session_whose_runtime_reports_pending_work(monkeypatch):
+    from gateway import run_turn_runner
+    from agent import agent_runtime as nr
+
+    monkeypatch.setattr(run_turn_runner, "_finite_viewer_turn", lambda: False)
+    closed = []
+
+    class Owning(nr.AgentRuntime):
+        name = api_mode = "gw_owning_rt"
+        session_attr = "_gw_session"
+        post_final_work = "runtime"
+
+        def eligible(self, provider, requested_provider=""):
+            return True
+
+        def pending_work(self, agent):
+            return ("job-1",)
+
+        def close_session(self, agent):
+            closed.append(1)
+
+    rt = Owning()
+    monkeypatch.setitem(nr._REGISTRY, rt.name, rt)
+
+    class OwningAgent(_RecordingAgent):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._gw_session = object()
+
+    result, agent = _run_turn(_gateway_runner(), agent_factory=OwningAgent)
+    assert result["final_response"] == "ok" and closed == [] and agent._gw_session is not None
 
 
 def test_the_turn_sends_api_text_persists_the_clean_text_and_runs_the_one_turn_model():

@@ -857,31 +857,6 @@ def test_bare_custom_uses_loopback_model_base_url_when_provider_not_custom(monke
     assert resolved["api_key"] == "no-key-required"
 
 
-def test_codex_app_server_opt_in_routes_only_named_custom_providers(monkeypatch):
-    """#75186: ``model.openai_runtime: codex_app_server`` reaches a configured ``providers.<name>``
-    entry (codex selects it by id from its own config); anonymous ``custom`` has no stable id and
-    stays on chat_completions, as does the named entry without the opt-in."""
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    config = {
-        "model": {"provider": "custom:my-gateway", "default": "gpt-5.4", "openai_runtime": "codex_app_server"},
-        "providers": {"my-gateway": {"api": "https://gateway.example.com/v1", "api_key": "test-key", "default_model": "gpt-5.4"}},
-    }
-    monkeypatch.setattr(rp, "load_config", lambda: config)
-
-    resolved = rp.resolve_runtime_provider(requested="custom:my-gateway")
-    assert (resolved["provider"], resolved["requested_provider"], resolved["api_mode"]) == (
-        "custom", "custom:my-gateway", "codex_app_server")
-    assert resolved["api_key"] == "test-key"  # Hermes' own aux/fallback client keeps the credential
-
-    anonymous = rp.resolve_runtime_provider(requested="custom", explicit_base_url="https://gateway.example.com/v1",
-                                            explicit_api_key="k")
-    assert anonymous["api_mode"] == "chat_completions"
-
-    config["model"].pop("openai_runtime")
-    assert rp.resolve_runtime_provider(requested="custom:my-gateway")["api_mode"] == "chat_completions"
-
-
 def test_named_custom_provider_uses_saved_credentials(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
@@ -1181,10 +1156,6 @@ def test_named_custom_provider_falls_back_to_openai_api_key(monkeypatch):
     assert resolved["requested_provider"] == "custom:local-llm"
 
 
-
-
-
-
 def test_named_custom_provider_wins_over_builtin_alias(monkeypatch):
     """A custom_providers entry named after a built-in *alias* (not a canonical
     provider name) must win over the built-in.  Regression guard for #15743:
@@ -1309,13 +1280,7 @@ def test_explicit_openrouter_config_mirror_bypasses_pool(monkeypatch):
     assert custom["base_url"] == "http://localhost:11434/v1" and custom["api_key"] != "router-key"
 
 
-
-
-
-
 # ── api_mode config override tests ──────────────────────────────────────
-
-
 
 
 def test_minimax_config_base_url_overrides_hardcoded_default(monkeypatch):
@@ -1418,10 +1383,6 @@ def test_opencode_go_explicit_key_matches_env_key_route(monkeypatch, model):
 # ------------------------------------------------------------------
 
 
-
-
-
-
 def test_auto_detected_nous_auth_failure_falls_through_to_openrouter(monkeypatch):
     """When auto-detect picks Nous but credentials are revoked, fall through to OpenRouter."""
     from hermes_cli.auth import AuthError
@@ -1456,8 +1417,6 @@ def test_auto_detected_nous_auth_failure_falls_through_to_openrouter(monkeypatch
 # ------------------------------------------------------------------
 # fix #7828 — custom_providers model field must propagate to runtime
 # ------------------------------------------------------------------
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -1532,7 +1491,6 @@ class TestOllamaUrlSubstringLeak:
         resolved = rp.resolve_runtime_provider(requested="custom")
 
         assert resolved["api_key"] == "ol-legit-key"
-
 
 
 # =============================================================================
@@ -1714,7 +1672,6 @@ class TestProviderEntryApiKeyEnvAlias:
         assert normalized.get("key_env") == "MY_VENDOR_KEY"
 
 
-
     def test_extra_body_is_supported_schema(self):
         from hermes_cli.config import (
             _VALID_CUSTOM_PROVIDER_FIELDS,
@@ -1735,7 +1692,6 @@ class TestProviderEntryApiKeyEnvAlias:
 # =============================================================================
 # Tencent TokenHub — API-key provider runtime resolution
 # =============================================================================
-
 
 
 # ---------------------------------------------------------------------------
@@ -1822,10 +1778,6 @@ def test_minimax_oauth_pool_forces_anthropic_messages_despite_stale_config(monke
 # ----------------------------------------------------------------------
 
 
-
-
-
-
 def test_openai_key_only_sent_to_openai_host(monkeypatch):
     """OPENAI_API_KEY must only be forwarded to api.openai.com, not to
     arbitrary custom endpoints (issue #28660)."""
@@ -1871,18 +1823,12 @@ def test_openai_key_reaches_openai_host(monkeypatch):
     assert resolved["api_key"] == "sk-openai-secret"
 
 
-
-
 # ----------------------------------------------------------------------
 # Issue #28660 — bonus: `<VENDOR>_API_KEY` derivation from host.
 # After the host-gating fix, users with a `DEEPSEEK_API_KEY` set and
 # `base_url: https://api.deepseek.com/v1` should get the key picked up
 # without needing to configure custom_providers.key_env first.
 # ----------------------------------------------------------------------
-
-
-
-
 
 
 def test_host_derived_key_does_not_leak_to_lookalike_host(monkeypatch):
@@ -1934,8 +1880,6 @@ def test_host_derived_key_skips_already_handled_vendors(monkeypatch):
     # example.com has no EXAMPLE_API_KEY set, and OPENAI/OPENROUTER are gated
     # on their own hosts — chain falls through to no-key-required.
     assert resolved["api_key"] == "no-key-required"
-
-
 
 
 def _patch_bedrock(monkeypatch, config_default=""):
@@ -2080,10 +2024,6 @@ def test_auto_provider_lookalike_cloud_host_does_not_bypass_to_cloud(monkeypatch
 # ---------------------------------------------------------------------------
 # extra_headers support for named custom providers (#3526 salvage)
 # ---------------------------------------------------------------------------
-
-
-
-
 
 
 def test_resolve_named_custom_runtime_pool_result_includes_extra_headers(monkeypatch):

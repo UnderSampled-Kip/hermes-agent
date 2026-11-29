@@ -6,7 +6,7 @@ description: "Detailed walkthrough of AIAgent execution, API modes, tools, callb
 
 # Agent Loop Internals
 
-The core orchestration engine is the `AIAgent` class. `run_agent.py` is now a thin facade: the loop itself lives in `agent/conversation_loop.py`, each turn phase in `agent/turn_*.py` (iteration prep, API call, API error, overflow, truncation, recovery), constructor wiring in `agent/agent_init.py`, and everything from prompt assembly to tool dispatch to provider failover in focused `agent/*.py` modules mixed into `AIAgent`.
+The core orchestration engine is the `AIAgent` class. `run_agent.py` is now a thin facade: turn preparation and runtime dispatch live in `agent/conversation_loop.py`, the ordinary Hermes loop in `agent/hermes_runtime.py` (run by `HermesRuntime`), each turn phase in `agent/turn_*.py` (iteration prep, API call, API error, overflow, truncation, recovery), constructor wiring in `agent/agent_init.py`, and everything from prompt assembly to tool dispatch to provider failover in focused `agent/*.py` modules mixed into `AIAgent`.
 
 ## Core Responsibilities
 
@@ -224,7 +224,8 @@ After each turn:
 | File | Purpose |
 |------|---------|
 | `run_agent.py` | `AIAgent` facade — public entry points; loop and turn phases live in `agent/` |
-| `agent/conversation_loop.py` | The agent loop (`run_conversation()` body) |
+| `agent/conversation_loop.py` | Turn preparation and runtime dispatch (`run_conversation()` body) |
+| `agent/hermes_runtime.py` | The ordinary Hermes loop, run by `HermesRuntime` (loop state, model/tool iteration) |
 | `agent/turn_*.py` | Turn phases: iteration_prep, api_call, api_error, overflow, truncation, recovery |
 | `agent/tool_executor.py` | Tool-call execution and agent-level tool interception |
 | `agent/prompt_builder.py` | System prompt assembly from memory, skills, context files, personality |

@@ -175,7 +175,8 @@ def _attempt_trigger(trigger_source: Any) -> tuple[Any, str | None]:
 
 def attempt_payload(record: dict[str, Any], *, compression_count: Any = None) -> dict[str, Any]:
     """Map one attempt telemetry record (the attempt log line's dict) onto the v1 schema."""
-    codex = record.get("route") == "codex_app_server"
+    from agent.agent_runtime import is_external_api_mode
+    codex = is_external_api_mode(record.get("route"))  # a runtime-native compaction (its route is the runtime)
     failure = failure_class(record.get("failure_class"))
     split_status = _closed(record.get("split_status"), _SPLIT_STATUSES)
     outcome = _attempt_outcome(record.get("commit_status"), failure, record.get("history_rewritten"))

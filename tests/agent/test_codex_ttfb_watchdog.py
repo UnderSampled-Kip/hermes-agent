@@ -266,7 +266,7 @@ def test_ttfb_does_not_kill_when_events_flow(tmp_path, monkeypatch):
     def fake_stream(api_kwargs, client=None, on_first_delta=None):
         # A parsed event marks stream activity right away; then keep generating
         # past the 0.4s TTFB cutoff before returning a real response.
-        from agent.codex_runtime import _codex_watchdog_state_var
+        from agent.responses_stream import _codex_watchdog_state_var
 
         now = time.time()
         state = _codex_watchdog_state_var.get()

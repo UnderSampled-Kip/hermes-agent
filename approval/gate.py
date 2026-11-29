@@ -1255,20 +1255,28 @@ def _presence(approval_callback=None) -> tuple:
     is_ask = env_var_enabled("HERMES_EXEC_ASK")
     if _is_single_query_approval_context() or _is_cron_approval_context() or _is_unattended_turn_approval_context():
         is_cli = is_gateway = is_ask = False
-    elif is_ask and _is_unattended_platform_approval_context() \
-            and (_gateway_notify_cb(get_current_session_key()) is None
-                 or _get_session_platform() in approval_context._NOTIFIER_BLIND_APPROVAL_PLATFORMS
-                 or approval_context.is_api_turn_without_approver()):
-        # start_gateway() sets HERMES_EXEC_ASK process-wide, so an api_server/webhook turn
-        # inside that gateway still reads as "ask" here even though _is_gateway_approval_context()
-        # already excluded the platform. /v1/runs and streaming chat register their notify
-        # callback before the turn runs; a session with none has no surface that can resolve an
-        # approval. webhook/msgraph_webhook are notifier-blind: the generic TurnRunner lane
-        # registers one for every turn while the adapter has no ``send_exec_approval`` and the
-        # POST -> 202 lane has no reader, so a registered callback there answers nothing either
-        # — resolve from approvals.unattended_mode, never a pending no one can answer.
+    elif is_ask and _is_unattended_platform_approval_context() and not unattended_notifier_answers():
+        # start_gateway() sets HERMES_EXEC_ASK process-wide, so an api_server/webhook turn inside that gateway
+        # still reads as "ask" here even though _is_gateway_approval_context() already excluded the platform.
+        # Without an answerable notifier, resolve from approvals.unattended_mode, never a pending no one can answer.
         is_ask = False
     return approval_callback, is_cli, is_gateway, is_ask
+
+
+def unattended_notifier_answers() -> bool:
+    """True when an unattended-platform turn (api_server) has a registered notifier a client can answer through.
+
+    /v1/runs and streaming chat register their notify callback before the turn runs; a session with none has no
+    surface that can resolve an approval. webhook/msgraph_webhook are notifier-blind: the generic TurnRunner lane
+    registers one for every turn while the adapter has no ``send_exec_approval`` and the POST -> 202 lane has no
+    reader, so a registered callback there answers nothing either. An API turn without an approver, single-query,
+    cron and unattended turns never qualify."""
+    return (env_var_enabled("HERMES_EXEC_ASK") and _is_unattended_platform_approval_context()
+            and not _is_single_query_approval_context() and not _is_cron_approval_context()
+            and not _is_unattended_turn_approval_context()
+            and _get_session_platform() not in approval_context._NOTIFIER_BLIND_APPROVAL_PLATFORMS
+            and not approval_context.is_api_turn_without_approver()
+            and _gateway_notify_cb(get_current_session_key()) is not None)
 
 
 def _run_approval_gate(

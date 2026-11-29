@@ -270,6 +270,8 @@ class CompressionSettings(SimpleNamespace):
 
 _EXPLICIT_API_MODES = {
     "chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse",
+    # A runtime id, not a transport: kept explicit so a selection whose plugin is missing stays stamped and fails
+    # closed at dispatch (``turn_runtime``) instead of becoming the provider's ordinary transport.
     "codex_app_server",
 }
 
@@ -281,7 +283,7 @@ def _resolve_api_mode(agent, api_mode, provider_name, base_url):
     host, url = agent._base_url_hostname, agent._base_url_lower
     if is_actual_route(agent.provider, base_url):
         agent.api_mode = "chat_completions"
-    elif api_mode in _EXPLICIT_API_MODES or (api_mode and api_mode in registered_api_modes()):
+    elif api_mode in _EXPLICIT_API_MODES or (api_mode and (api_mode in registered_api_modes() or api_mode in __import__("agent.agent_runtime", fromlist=["x"]).external_api_modes())):
         # A provider plugin's own dialect (``register_transport(api_mode, cls)``) is as explicit
         # as the in-tree modes; rewriting it to chat_completions silently dropped its transport.
         agent.api_mode = api_mode
@@ -887,7 +889,7 @@ def _init_openai_client(agent, api_key, base_url, fallback_model, _provider_time
     agent.api_key = client_kwargs.get("api_key", "")
     agent.base_url = client_kwargs.get("base_url", agent.base_url)
     try:
-        agent.client = agent._create_openai_client(client_kwargs, reason="agent_init", shared=True)
+        agent._install_primary_openai_client(client_kwargs, reason="agent_init")
         if not agent.quiet_mode:
             print(f"🤖 AI Agent initialized with model: {agent.model}")
             if base_url:
@@ -1301,16 +1303,8 @@ def _compression_threshold(agent, cfg: dict[str, Any]) -> tuple[float, bool]:
     return threshold, notice_enabled
 
 
-def _compression_codex_settings(cfg: dict[str, Any]) -> tuple[str, bool, Optional[int]]:
-    """``codex_app_server_auto`` / ``codex_responses_native`` / ``codex_responses_compact_threshold``."""
-    app_server_auto = str(cfg.get("codex_app_server_auto", "native") or "native").lower()
-    if app_server_auto not in {"native", "hermes", "off"}:
-        _ra().logger.warning(
-            "Invalid compression.codex_app_server_auto=%r; using 'native'. "
-            "Valid values are: native, hermes, off.",
-            app_server_auto,
-        )
-        app_server_auto = "native"
+def _compression_codex_settings(cfg: dict[str, Any]) -> tuple[bool, Optional[int]]:
+    """Native Responses opt-in and threshold; runtime compaction uses the shared policy."""
     # Native Responses server-side compaction (opt-in; gate in agent/native_compaction.py).
     # Truthy coercion so "false"/"off" strings stay disabled.
     responses_native = is_truthy_value(cfg.get("codex_responses_native", False))
@@ -1324,12 +1318,14 @@ def _compression_codex_settings(cfg: dict[str, Any]) -> tuple[str, bool, Optiona
                 "using the automatic threshold derived from local compression.",
                 _raw,
             )
-    return app_server_auto, responses_native, compact_threshold
+    return responses_native, compact_threshold
 
 
 def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
     """Parse the ``compression`` section. Defaults here MUST match DEFAULT_CONFIG."""
     cfg = _cfg_dict(_agent_cfg, "compression")
+    from agent.auto_compaction import resolve_policy
+    auto_policy = resolve_policy(cfg, getattr(agent, "api_mode", ""))
     threshold, autoraise_notice_enabled = _compression_threshold(agent, cfg)
     # Plain int()/float() coercions raise on garbage; evaluated up front, in config order.
     target_ratio = float(cfg.get("target_ratio", 0.20))
@@ -1348,13 +1344,14 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
     # legitimate "system prompt + summary + tail".
     protect_first = max(0, int(cfg.get("protect_first_n", 3)))
     checkpoint_required = is_truthy_value(cfg.get("checkpoint_required"), default=False)
-    from agent.conversation_compression_checkpoint import _refuse_checkpoint_required_on_codex_app_server
-    _refuse_checkpoint_required_on_codex_app_server(checkpoint_required, getattr(agent, "api_mode", None))
-    app_server_auto, responses_native, compact_threshold = _compression_codex_settings(cfg)
+    from agent.conversation_compression_checkpoint import _refuse_checkpoint_required_on_external_runtime
+    _refuse_checkpoint_required_on_external_runtime(checkpoint_required, getattr(agent, "api_mode", None))
+    responses_native, compact_threshold = _compression_codex_settings(cfg)
     # Opt-in idle compaction: compact up front when a session resumes after this many
     # seconds idle (0 = disabled). Consumed by build_turn_context().
     idle_compact_after_seconds = max(0, int(cfg.get("idle_compact_after_seconds", 0)))
     return CompressionSettings(
+        auto_policy=auto_policy,
         threshold=threshold,
         autoraise_notice_enabled=autoraise_notice_enabled,
         enabled=_cfg_flag(cfg, "enabled", True),
@@ -1397,7 +1394,6 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
         micro_compact_defrag_tokens=max(
             1, _parse_config_int(cfg.get("micro_compact_defrag_threshold_tokens", 2000), 2000)
         ),
-        codex_app_server_auto=app_server_auto,
         codex_responses_native=responses_native,
         codex_responses_compact_threshold=compact_threshold,
         idle_compact_after_seconds=idle_compact_after_seconds,
@@ -1826,7 +1822,7 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
         with suppress(Exception):
             _bind_session_state(session_db=context_engine_session_db(agent, session_db), session_id=agent.session_id,
                                 **context_engine_persistence(_bind_session_state, persistence))
-    agent.compression_enabled = cs.enabled
+    agent.compression_enabled = cs.enabled and cs.auto_policy.mode != "off"
     agent.compression_in_place = cs.in_place
     _cc = agent.context_compressor
     # Micro-compaction has no pre-compress checkpoint hook; suppress it while the gate is
@@ -1851,7 +1847,8 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
     agent.compression_checkpoint_required = cs.checkpoint_required
     from agent.conversation_compression_checkpoint import _warn_checkpoint_required_without_capable_provider
     _warn_checkpoint_required_without_capable_provider(agent)
-    agent.codex_app_server_auto_compaction = cs.codex_app_server_auto
+    agent.auto_compaction_policy = cs.auto_policy
+    agent.codex_app_server_auto_compaction = cs.auto_policy.mode
     agent.codex_responses_native_compaction = cs.codex_responses_native
     agent.codex_responses_compact_threshold = cs.codex_responses_compact_threshold
     from agent.native_compaction import resolve_native_compaction_capabilities

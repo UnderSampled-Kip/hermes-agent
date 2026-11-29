@@ -7,7 +7,7 @@ must resolve identically on every surface that consults them:
     ``approval.context._get_approval_timeout``
   - the TUI gateway: ``tui_gateway.server._load_approval_mode`` (delegates
     to the core as of the decision-core migration)
-  - the codex app-server surface: ``agent/codex_runtime.py`` feeds
+  - the codex app-server surface (the codex-runtime plugin, through ``NativeHost.approval_bypass``) feeds
     ``auto_approve_*`` from ``approval.gate.is_approval_bypass_active()``,
     which itself reads the core resolver — so parity there reduces to
     ``is_approval_bypass_active() == (mode == "off")`` when no yolo

@@ -40,6 +40,8 @@ from agent.provider_error_resets import (
 from agent.retry_utils import reset_delay_from_message
 from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
 from agent.primary_runtime_snapshot import _build_primary_runtime_snapshot, live_pool_entry
+from agent.agent_runtime_helpers_switch import _persist_switch_billing_route, _retire_stale_runtime_sessions
+from agent.model_switch_helpers import _apply_switched_provider_request_overrides
 from utils import base_url_host_matches, base_url_hostname, env_var_enabled, atomic_json_write
 from session_rules.turns import _msg_has_payload, repair_message_sequence
 logger = logging.getLogger(__name__)
@@ -727,7 +729,7 @@ def _rebuild_primary_client(agent, rt: dict[str, Any], *, reason: str) -> None:
     elif agent.api_mode == "anthropic_messages":
         _build_anthropic_client_from_runtime(agent, rt)
     else:
-        agent.client = agent._create_openai_client(dict(rt["client_kwargs"]), reason=reason, shared=True)
+        agent._install_primary_openai_client(dict(rt["client_kwargs"]), reason=reason)
 
 
 def try_recover_primary_transport(
@@ -1582,37 +1584,13 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     return client
 
 
-def _apply_switched_provider_request_overrides(agent, new_provider):
-    """Re-derive the switched-to provider's ``request_overrides`` (custom_providers ``extra_body``).
-    Matches by provider key, base_url AND model (same rule as
-    ``agent_init._merge_custom_provider_extra_body``) so a different model at the same endpoint
-    never inherits another's ``extra_body``. Stale ``extra_body`` cleared; ``service_tier``/``speed`` kept."""
-    from agent.agent_init import _custom_provider_extra_body_for_agent
-    # Prefer the init-time cache (agent._custom_providers); reload only if absent.
-    custom_providers = getattr(agent, "_custom_providers", None)
-    if custom_providers is None:
-        try:
-            from hermes_cli.config import load_config, get_compatible_custom_providers
-            custom_providers = get_compatible_custom_providers(load_config())
-        except Exception:
-            custom_providers = []
-    new_extra_body = _custom_provider_extra_body_for_agent(
-        provider=new_provider, model=getattr(agent, "model", "") or "",
-        base_url=getattr(agent, "base_url", "") or "", custom_providers=custom_providers or [],
-    )
-    overrides = dict(getattr(agent, "request_overrides", {}) or {})
-    overrides.pop("extra_body", None)  # always drop the previous provider's extra_body
-    if new_extra_body:
-        overrides["extra_body"] = dict(new_extra_body)
-    agent.request_overrides = overrides
-
-
 # Pool reload is part of the switch and must be reversible on rollback, hence the pool fields.
 _SWITCH_SNAPSHOT_FIELDS = (
     "model", "provider", "requested_provider", "base_url", "api_mode", "api_key", "client",
     "_anthropic_client", "_anthropic_api_key", "_anthropic_base_url", "_is_anthropic_oauth",
     "_config_context_length", "_reasoning_echo_flag", "runtime_capabilities",
     "_credential_pool", "_credential_pool_entry_id", *ROUTE_VERDICT_FIELDS,
+    "auto_compaction_policy", "codex_app_server_auto_compaction",
 )
 _MISSING = object()
 
@@ -1745,7 +1723,7 @@ def _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new
     # Reapply provider headers (OpenRouter HTTP-Referer/X-Title) lost when _client_kwargs was
     # rebuilt; otherwise attribution shows "Unknown".
     agent._apply_client_headers_for_base_url(effective_base)
-    agent.client = agent._create_openai_client(dict(agent._client_kwargs), reason="switch_model", shared=True)
+    agent._install_primary_openai_client(dict(agent._client_kwargs), reason="switch_model")
 
 
 def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_mode, old_provider, old_norm, new_norm) -> None:
@@ -1885,21 +1863,6 @@ def _finish_switch(agent, new_provider, old_norm, new_norm) -> None:
         logger.debug("switch_model: request_overrides re-derivation failed", exc_info=True)
 
 
-def _persist_switch_billing_route(agent) -> None:
-    """Persist the billing route so dashboard Model cards show the post-switch provider."""
-    # _session_db / session_id may be unset (tests, bare agents).
-    session_db, session_id = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
-    if session_db is None or not session_id:
-        return
-    try:
-        store = agent_interface(agent)
-        (store.usage.set_billing_route if store is not None else session_db.update_session_billing_route)(
-            session_id, provider=agent.provider, base_url=agent.base_url, billing_mode=getattr(agent, "api_mode", None),
-        )
-    except Exception:
-        logger.warning("Failed to persist billing route after model switch", exc_info=True)
-
-
 def switch_model(
     agent, new_model, new_provider, api_key='', base_url='', api_mode='', capabilities=None
 ):
@@ -1920,11 +1883,18 @@ def switch_model(
     api_mode, base_url, destination_capabilities = _resolve_switch_destination(
         agent, new_model, new_provider, base_url, api_mode, capabilities, old_norm, new_norm
     )
+    # Refuse an incompatible runtime/policy pair before the route, session binding,
+    # credentials, or provider client are touched. Do not accept a /model switch and
+    # defer this ValueError until the next turn's policy lookup.
+    from agent.auto_compaction import policy_for_switch
+    destination_auto_policy = policy_for_switch(agent, api_mode)
     snapshot = _snapshot_switch_state(agent)
     try:
         _swap_switch_runtime(
             agent, new_model, new_provider, api_key, base_url, api_mode, old_provider, old_norm, new_norm
         )
+        agent.auto_compaction_policy = destination_auto_policy
+        agent.codex_app_server_auto_compaction = destination_auto_policy.mode
     except Exception:
         _restore_switch_snapshot(agent, snapshot)
         raise
@@ -1959,6 +1929,7 @@ def switch_model(
     from agent.chat_completion_helpers import _reset_stale_streak
     _reset_stale_streak(agent)
     agent._primary_runtime = _build_primary_runtime_snapshot(agent, api_mode)
+    _retire_stale_runtime_sessions(agent, snapshot["api_mode"])
     _finish_switch(agent, new_provider, old_norm, new_norm)
     agent._reconcile_credits_after_switch()  # Nous credits lines leave with the Nous route
     logger.info("Model switched in-place: %s (%s) -> %s (%s)", old_model, old_provider, new_model, new_provider)

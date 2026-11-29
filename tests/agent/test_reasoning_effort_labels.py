@@ -11,7 +11,7 @@ def test_supported_level_label_is_the_level_itself():
     assert effort_display_label("", None, None) == ""
 
 
-def test_codex_app_server_sends_ultra_verbatim_only_where_the_model_reaches_max():
-    assert effort_display_label("ultra", "openai-codex", "gpt-5.6-sol", "codex_app_server") == "ultra"
+def test_ultra_is_clamped_where_no_runtime_runs_it_verbatim():
     assert effort_display_label("ultra", "openai-codex", "gpt-5.6-sol").startswith("ultra (sends max")
-    assert effort_display_label("ultra", "openai-codex", "gpt-5.5", "codex_app_server").startswith("ultra (sends xhigh")
+    assert effort_display_label("ultra", "openai-codex", "gpt-5.6-sol", "codex_app_server").startswith(
+        "ultra (sends max")  # no Codex runtime registered: its harness word is not on this route

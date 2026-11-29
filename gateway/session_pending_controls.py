@@ -16,7 +16,7 @@ class PendingControls:
         self.pending = PromptTable()  # a prompt leaving it is settled for observers
         self.remote_responders = {}
 
-    def register(self, session_id, route, generation, data, *, timeout_s=None):
+    def register(self, session_id, route, generation, data, *, timeout_s=None, lease_id=None):
         from gateway.run import _redact_approval_command
         with self.events.lock:
             prompt_id = data['request_id']
@@ -35,6 +35,9 @@ class PendingControls:
                 prompt['choices'] = ['once', 'deny']
             if timeout_s is not None:
                 prompt['timeout_s'] = timeout_s
+            if lease_id is not None:
+                # A native background worker's prompt: fenced by its lease, not by a running generation.
+                prompt['lease_id'] = lease_id
             self.pending[prompt_id] = (route, prompt)
             self.events.publish(session_id, prompt, event_type='approval.request')
 
@@ -59,6 +62,19 @@ class PendingControls:
                            if prompt_id in self.remote_responders or (
                                not route.event.is_set() if prompt['kind'] == 'clarify' else
                                any(p['request_id'] == prompt_id for p in list_gateway_approvals(route)))})
+    def lease_of(self, prompt_id):
+        entry = self.pending.get(prompt_id)
+        return entry[1].get('lease_id') if entry else None
+
+    def settle_lease(self, session_id, lease_id):
+        """A revoked lease's prompts are gone: tell the viewers."""
+        with self.events.lock:
+            for prompt_id, (_route, prompt) in list(self.pending.items()):
+                if prompt.get('lease_id') == lease_id:
+                    del self.pending[prompt_id]
+                    self.remote_responders.pop(prompt_id, None)
+                    self.events.publish(session_id, {'prompt_id': prompt_id,
+                        'execution_generation': prompt['execution_generation']}, event_type='approval.settled')
 
     def snapshot(self, session_id, generation):
         with self.events.lock:
@@ -66,7 +82,7 @@ class PendingControls:
                 active = (prompt_id in self.remote_responders or
                           (not route.event.is_set() if prompt['kind'] == 'clarify' else
                            any(p['request_id'] == prompt_id for p in list_gateway_approvals(route))))
-                if prompt['execution_generation'] != generation or not active:
+                if (prompt['execution_generation'] != generation and 'lease_id' not in prompt) or not active:
                     del self.pending[prompt_id]
                     self.remote_responders.pop(prompt_id, None)
                     self.events.publish(session_id, {'prompt_id': prompt_id,

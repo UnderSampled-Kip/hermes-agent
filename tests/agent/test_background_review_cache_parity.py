@@ -379,10 +379,6 @@ def test_review_fork_pins_session_start_and_session_id():
     )
 
 
-
-
-
-
 def test_routed_review_fork_does_not_inherit_reasoning_config():
     """Routed aux path: the fork must NOT inherit the parent's reasoning_config.
 

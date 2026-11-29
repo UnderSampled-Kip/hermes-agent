@@ -6574,11 +6574,26 @@ export interface BillingStepUpVerificationPayload {
   verification_url: string
   user_code: string
 }
-/** ``methods_prompt._spawn_side_agent``: ``{task_id, **extra, text}``; btw adds ``question``. */
+/** ``methods_prompt._spawn_side_agent`` and native runtime completions. */
 export interface SideAgentCompletePayload {
   task_id: string
   text: string
   question?: string | null
+  runtime?: string | null
+  native_session_id?: string | null
+  native_result_id?: string | null
+  origin?: Record<string, unknown> | null
+  subtype?: string | null
+  errors?: string[]
+  terminal_reason?: string | null
+  num_turns?: number | null
+  kind?: string | null
+  task_status?: string | null
+  task_type?: string | null
+  tool_use_id?: string | null
+  output_file?: string | null
+  description?: string | null
+  async_event_id?: string | null
 }
 /** ``methods_prompt`` restart body + ``agent_callbacks._preview_restart_callbacks``. */
 export interface PreviewRestartProgressPayload {

@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from gateway.run import GatewayRunner, run_codex_hygiene_compaction
+from gateway.run import GatewayRunner, run_native_hygiene_compaction
 
 
 def _recording_agent(labels: list) -> SimpleNamespace:
@@ -29,12 +29,6 @@ def _history() -> list:
     return [{"role": "user", "content": f"m{i}"} for i in range(4)]
 
 
-async def _drive_codex_hygiene(agent: SimpleNamespace) -> None:
-    gateway = SimpleNamespace(_agent_cache={"tg:1": (agent, 0.0)}, _agent_cache_lock=None)
-    await run_codex_hygiene_compaction(
-        gateway, "tg:1", "sess-1", auto_mode="hermes", history=_history(),
-        approx_tokens=100_000, timeout_seconds=5.0,
-    )
 
 
 async def _drive_detached_hygiene(agent: SimpleNamespace) -> None:
@@ -66,7 +60,6 @@ async def _drive_detached_hygiene(agent: SimpleNamespace) -> None:
 @pytest.mark.parametrize(
     "drive",
     [
-        pytest.param(_drive_codex_hygiene, id="codex_live_agent"),
         pytest.param(_drive_detached_hygiene, id="detached_agent"),
     ],
 )

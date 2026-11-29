@@ -44,6 +44,16 @@ approval:
     second_one: "{count} second"
     second_other: "{count} seconds"
 
+compression:
+  auto:
+    off: "Automatic compaction: off (manual /compress remains available)"
+    legacy_off: "Hermes automatic triggers: off; Codex native auto-compaction is unchanged (deprecated setting)"
+    native_disabled: "{runtime} auto-compaction: disabled by native launch environment"
+    native_unknown: "Auto-compaction: {runtime} native policy; token threshold not reported by runtime"
+    hermes_limit: "Auto-compaction: Hermes compressor, effective threshold {tokens} ({source})"
+    native_limit: "Auto-compaction: {runtime} native, configured token limit {tokens} ({source}); runtime may compact earlier"
+    native_window: "Auto-compaction: {runtime} native, compaction window {tokens} ({source}); native safety margin applies"
+
 gateway:
   approval_expired: "⚠️ Approval expired (agent is no longer waiting). Ask the agent to try again."
   draining: "⏳ Draining {count} active agent(s) before restart..."

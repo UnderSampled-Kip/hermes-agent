@@ -402,3 +402,102 @@ async def test_global_switch_reports_failed_stale_override_cleanup(tmp_path, mon
     assert "store locked" in confirmation
     assert "Saved to config.yaml" not in confirmation
     assert runner._session_model_override(session_key)["model"] == "gpt-5.5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "picker,event_text",
+    [(False, "/model gpt-5.5"), (False, "/model gpt-5.5 --global"), (True, "/model --global")],
+    ids=["typed-session", "typed-global", "picker-global"],
+)
+async def test_uncached_model_switch_accepts_native_policy_on_an_ordinary_route(
+    tmp_path, monkeypatch, picker, event_text
+):
+    """`auto: native` on an ordinary Hermes route resolves to Hermes' own compactor, so a cold /model commits."""
+    from dataclasses import replace
+
+    cfg_path = _setup_isolated_home(
+        tmp_path,
+        monkeypatch,
+        {"default": "old-model", "provider": "openrouter"},
+    )
+    config = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    config["compression"] = {"auto": "native"}
+    cfg_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    result = replace(_fake_switch_result(), api_mode="chat_completions")
+    monkeypatch.setattr("hermes_cli.model_switch.switch_model", lambda **_kw: result)
+
+    runner = _make_store_runner(_FakePickerAdapter(), tmp_path / "sessions", monkeypatch)
+    source = _make_event("x").source
+    session_key = runner._session_key_for_source(source)
+    runner.session_store.get_or_create_session(source)
+    assert runner._cached_agent_for(session_key) is None
+
+    if picker:
+        reply = await _picker_global(runner, event_text)
+    else:
+        reply = await _typed_global(runner, event_text)
+
+    assert "Cannot switch" not in reply
+    if "--global" in event_text:
+        assert yaml.safe_load(cfg_path.read_text(encoding="utf-8"))["model"]["default"] == "gpt-5.5"
+    else:
+        assert runner._session_model_override(session_key)["model"] == "gpt-5.5"
+        assert runner.session_store.get_model_override(session_key)["model"] == "gpt-5.5"
+
+
+async def assert_cold_switch_refused(load_plugin, tmp_path, monkeypatch, picker, event_text, compression, api_mode, expected):
+    """A runtime plugin's half: the real /model commit boundary validates even when eviction left no agent cached, and
+    a refusal changes neither config.yaml nor the session's override. ``load_plugin(home)`` loads it for the test's profile."""
+    from dataclasses import replace
+
+    cfg_path = _setup_isolated_home(tmp_path, monkeypatch, {"default": "old-model", "provider": "openrouter"})
+    # The patched home is this test's profile: plugins are per profile, so bind it and load the plugin there.
+    monkeypatch.setenv("HERMES_HOME", str(cfg_path.parent))
+    load_plugin(cfg_path.parent)
+    config = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    config["compression"] = compression
+    cfg_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    result = replace(_fake_switch_result(), api_mode=api_mode)
+    monkeypatch.setattr("hermes_cli.model_switch.switch_model", lambda **_kw: result)
+
+    runner = _make_store_runner(_FakePickerAdapter(), tmp_path / "sessions", monkeypatch)
+    source = _make_event("x").source
+    session_key = runner._session_key_for_source(source)
+    runner.session_store.get_or_create_session(source)
+    prior = {"model": "prior-model", "provider": "openrouter"}
+    runner.session_store.set_model_override(session_key, prior)
+    runner._session_model_overrides[session_key] = dict(prior)
+    assert runner._cached_agent_for(session_key) is None
+
+    reply = await (_picker_global if picker else _typed_global)(runner, event_text)
+
+    assert "Cannot switch" in reply and expected in reply
+    assert yaml.safe_load(cfg_path.read_text(encoding="utf-8")) == config
+    assert runner._session_model_override(session_key) == prior
+    assert runner.session_store.get_model_override(session_key) == prior
+
+
+@pytest.mark.asyncio
+async def test_uncached_model_switch_accepts_compatible_compaction_policy(tmp_path, monkeypatch):
+    """The uncached guard refuses only incompatible routes, preserving normal /model commits."""
+    from dataclasses import replace
+
+    result = replace(_fake_switch_result(), api_mode="chat_completions")
+    monkeypatch.setattr("hermes_cli.model_switch.switch_model", lambda **_kw: result)
+    cfg_path = _setup_isolated_home(
+        tmp_path,
+        monkeypatch,
+        {"default": "old-model", "provider": "openrouter"},
+    )
+    runner = _make_store_runner(_FakePickerAdapter(), tmp_path / "sessions", monkeypatch)
+    source = _make_event("x").source
+    session_key = runner._session_key_for_source(source)
+    runner.session_store.get_or_create_session(source)
+
+    reply = await _typed_global(runner, "/model gpt-5.5")
+
+    assert "gpt-5.5" in reply
+    assert runner._session_model_override(session_key)["model"] == "gpt-5.5"
+    assert runner.session_store.get_model_override(session_key)["model"] == "gpt-5.5"
+    assert yaml.safe_load(cfg_path.read_text(encoding="utf-8"))["model"]["default"] == "old-model"

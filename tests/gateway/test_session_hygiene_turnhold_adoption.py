@@ -108,6 +108,10 @@ def _build_runner(gateway_run, adapter, fake_db):
     runner._session_db = SimpleNamespace(_db=fake_db)
     runner._is_user_authorized = lambda _source: True
     runner._set_session_env = lambda _context: None
+    # Post-turn /goal and /loop bookkeeping is not under test. Left real, its first run in a process opens a
+    # real state.db under HERMES_HOME inside ``_handle_message``; that schema init is fsync-bound (seconds on a
+    # loaded disk) and was being charged to the turn-hold budget and the wait_for timeouts below.
+    runner._run_post_turn_hooks = AsyncMock()
     runner._run_agent = AsyncMock(
         return_value={
             "final_response": "ok",

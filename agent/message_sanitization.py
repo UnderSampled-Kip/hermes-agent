@@ -545,7 +545,7 @@ __all__ = [
 
 
 # -- call_id policy: hash synthesis, ``call_id or id`` coalescing, duplicate-id repair ----
-# NOT merged with codex_event_projector._deterministic_call_id (maps app-server ITEM ids,
+# NOT merged with the codex-runtime plugin's projector ``_deterministic_call_id`` (maps app-server ITEM ids,
 # not chat tool-call content; merging would change ids and invalidate caches).
 # HARD INVARIANT: deterministic (never uuid4) and byte-identical for existing inputs —
 # these ids feed prompt-cache prefixes.
@@ -562,7 +562,7 @@ def _tc_set(tc: Any, key: str, value: Any) -> None:
 # run_agent.AIAgent._get_tool_call_id_static — `call_id or id` coalescing for dicts and SDK objects. *
 # run_agent.AIAgent._uniquify_tool_call_ids — duplicate-id repair with deterministic `_d<n>` suffixes
 # (#58327 loss class). NOT consolidated (different scheme on purpose):
-# agent/transports/codex_event_projector._deterministic_call_id maps codex app-server ITEM ids
+# the codex-runtime plugin's projector ``_deterministic_call_id`` maps codex app-server ITEM ids
 # (`codex_<type>_<item_id>`), not chat tool-call content; merging the two would change ids and invalidate
 # prompt caches. HARD INVARIANT: everything here must stay deterministic (never uuid4) and byte-identical
 # for existing inputs — these ids feed prompt-cache prefixes.

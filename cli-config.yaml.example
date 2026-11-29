@@ -764,13 +764,14 @@ compression:
   # the request estimate under the threshold. Validated >= 1, hard cap 10.
   max_attempts: 3
 
-  # Codex app-server (codex CLI runtime) thread-compaction mode. The codex
-  # agent owns the real thread context on this runtime, so Hermes' summarizer
-  # cannot shrink it — compaction goes through the app server instead.
-  #   native = let Codex decide when to compact its own thread (default)
-  #   hermes = let Hermes threshold trigger Codex thread/compact/start
-  #   off    = Hermes will not auto-trigger compaction; Codex may still compact natively
-  codex_app_server_auto: native
+  # Automatic compaction for the conversation's runtime. Unset inherits the
+  # runtime's own automatic compactor (ordinary Hermes: hermes).
+  #   native = the runtime's own compactor decides when to compact
+  #   hermes = Hermes' threshold triggers the runtime's compaction
+  #   off    = no automatic passes
+  # codex_app_server_auto is the deprecated Codex-only spelling, read only when
+  # auto is unset.
+  # auto: native
 
   # Native OpenAI Responses server-side compaction (default: false). When true,
   # gpt-5.6-family models on the DIRECT OpenAI API (api.openai.com) or a ChatGPT

@@ -1,7 +1,7 @@
 """Fake ``codex app-server``: newline-delimited JSON-RPC over stdio, validated against the protocol.
 
 Run as a script (``python codex_app_server.py --state-dir DIR app-server``) it plays the codex side of
-the wire that ``agent/transports/codex_app_server.py`` speaks. Imported, it offers the test-side
+the wire that the codex-runtime plugin's ``client.py`` speaks. Imported, it offers the test-side
 harness (:class:`FakeCodex`) that installs an executable wrapper and reads the recorded transcript.
 
 Protocol truth is the schema bundle emitted by ``codex app-server generate-json-schema`` (codex-cli
@@ -173,9 +173,12 @@ REQUEST_PARAMS: dict[str, Spec] = {
             "optOutNotificationMethods": nullable(array(STR)), "requestAttestation": BOOL})),
     }),
     "thread/start": obj(optional={**_THREAD_SETTINGS, "ephemeral": nullable(BOOL), "serviceName": nullable(STR),
+                                  "dynamicTools": nullable(array(obj({"name": STR, "description": STR, "inputSchema": ANY},
+                                                                     {"deferLoading": nullable(BOOL)}))),
                                   "sessionStartSource": nullable(enum("startup", "clear")),
                                   "threadSource": nullable(STR)}),
     "thread/resume": obj({"threadId": STR}, _THREAD_SETTINGS),
+    "config/read": obj({"cwd": STR, "includeLayers": BOOL}),
     "turn/start": obj({"threadId": STR, "input": array(USER_INPUT)}, {
         "approvalPolicy": _ASK_FOR_APPROVAL, "approvalsReviewer": _THREAD_SETTINGS["approvalsReviewer"],
         "clientUserMessageId": nullable(STR), "cwd": nullable(STR), "effort": nullable(STR), "model": nullable(STR),
@@ -200,6 +203,7 @@ SERVER_REQUEST_RESULTS: dict[str, Spec] = {
         {"scope": enum("turn", "session"), "strictAutoReview": nullable(BOOL)}),
     "mcpServer/elicitation/request": obj({"action": enum("accept", "decline", "cancel")},
                                          {"content": ANY, "_meta": ANY}),
+    "item/tool/call": obj({"contentItems": array(ANY), "success": BOOL}),
 }
 
 
@@ -393,6 +397,9 @@ class FakeAppServer:
         self.thread_id = thread_id
         self.send({"id": rid, "result": self._thread_response(thread_id, data)})
 
+    def _config_read(self, rid: Any, params: dict) -> None:
+        self.send({"id": rid, "result": {"config": {}}})
+
     def _turn_start(self, rid: Any, params: dict) -> None:
         data = self.store.load()
         thread_id = params["threadId"]
@@ -430,6 +437,7 @@ class FakeAppServer:
 
     _HANDLERS: dict[str, Callable[..., None]] = {
         "initialize": _initialize, "thread/start": _thread_start, "thread/resume": _thread_resume,
+        "config/read": _config_read,
         "turn/start": _turn_start, "turn/interrupt": _turn_interrupt, "turn/steer": _turn_steer,
         "thread/compact/start": _compact_start,
     }
@@ -526,6 +534,16 @@ def _step_message(ctx: _TurnCtx, step: dict) -> None:
     ctx.completed({"type": "agentMessage", "id": item_id, "text": text})
 
 
+def _step_dynamic_tool(ctx: _TurnCtx, step: dict) -> None:
+    """A host-provided dynamic tool call (``item/tool/call`` server request); Hermes' reply is the tool result."""
+    base = {"type": "dynamicToolCall", "id": step["call_id"], "tool": step["tool"], "arguments": step["arguments"]}
+    ctx.started({**base, "status": "inProgress"})
+    reply = (ctx.server.server_request("item/tool/call", ctx.scope(
+        callId=step["call_id"], tool=step["tool"], arguments=step["arguments"])).get("result")) or {}
+    ctx.completed({**base, "status": "completed" if reply.get("success") else "failed",
+                   "contentItems": reply.get("contentItems"), "success": bool(reply.get("success"))})
+
+
 def _step_message_partial(ctx: _TurnCtx, step: dict) -> None:
     """An agentMessage that streams deltas but never reaches item/completed (dies mid-item)."""
     item_id = ctx.new_id()
@@ -599,7 +617,7 @@ def _step_grandchild(ctx: _TurnCtx, step: dict) -> None:
 
 STEPS: dict[str, Callable[[_TurnCtx, dict], None]] = {
     "reasoning": _step_reasoning, "command": _step_command, "message": _step_message, "usage": _step_usage,
-    "message_partial": _step_message_partial,
+    "message_partial": _step_message_partial, "dynamic_tool": _step_dynamic_tool,
     "compaction": _step_compaction, "error_note": _step_error_note, "fail": _step_fail, "crash": _step_crash,
     "progress": _step_progress, "permissions": _step_permissions, "grandchild": _step_grandchild,
 }
@@ -721,10 +739,11 @@ class CodexRun:
 
 
 def run_codex_scenario(root: Path, turns: list[dict], runs: list[dict], *, config: Optional[dict] = None,
-                       **scenario: Any) -> CodexRun:
+                       prepare_home: Optional[Callable[[Path], Any]] = None, **scenario: Any) -> CodexRun:
     """Real ``hermes chat -q`` runs (``--resume`` after the first) against a fresh fake codex install.
 
-    ``runs``: ``{"prompt", "args": [...], "then": {scenario changes applied after this run}}``."""
+    ``runs``: ``{"prompt", "args": [...], "then": {scenario changes applied after this run}}``. ``prepare_home``
+    runs on the Hermes home before the first run (the codex-runtime plugin's suite installs the plugin there)."""
     from tests.e2e.core.providers._native_helpers import latest_session, make_home, run_chat
 
     fake = FakeCodex(root, turns, **scenario)
@@ -732,6 +751,8 @@ def run_codex_scenario(root: Path, turns: list[dict], runs: list[dict], *, confi
              "codex_bin": str(fake.bin)}
     # The app-server owns auth; the key only satisfies Hermes' provider resolution and never leaves.
     home = make_home(root, model, env_file={"OPENAI_API_KEY": "sk-fake-codex-e2e"}, extra_config=config)
+    if prepare_home is not None:
+        prepare_home(home.hermes_home)
     results, session_id = [], None
     for run in runs:
         result = run_chat(home, run["prompt"], args=tuple(run.get("args", ())), resume=session_id,

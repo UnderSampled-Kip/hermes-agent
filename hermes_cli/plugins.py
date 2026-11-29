@@ -495,10 +495,11 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # ``on_plugins_reloaded`` reports previously-loaded plugins whose module was replaced or unloaded
             # so live adapters re-wire even when no newcomer appeared (#166360).
             loaded_before = {k: p.module for k, p in self._plugins.items() if not p.error and not p.deferred}
-            # Read before the scan: a tree that moves while the sweep runs differs at the next compare.
+            if force and not self.unload() and self.unload_refusals:  # the ledger owns registry teardown
+                return  # a plugin owns live work: the loaded set stays as it was; reload once it settles
+            # Read before the scan (and after a refused unload, which keeps the old one so the tree still differs):
+            # a tree that moves while the sweep runs differs at the next compare.
             self.tree_signature = plugin_tree_signature()
-            if force:
-                self.unload()  # the ledger owns teardown of process-global registries
             if env_var_enabled("HERMES_SAFE_MODE"):
                 logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
                 self._discovered = True

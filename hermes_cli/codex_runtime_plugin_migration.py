@@ -323,12 +323,16 @@ def _query_codex_plugins(
     delisted) are skipped — we write config.toml directly, so they would surface as a codex
     error on the first turn. ``enabled`` is carried forward as reported.
     """
+    # The codex JSON-RPC client is the codex-runtime plugin's (core imports none of it): reached only through the
+    # registered runtime; without the plugin, discovery is skipped like any unavailable transport.
+    from agent.agent_runtime import get_runtime
+    from hermes_cli.plugins import discover_plugins
+    discover_plugins()
+    runtime = get_runtime("codex_app_server")
+    if runtime is None:
+        return [], "transport unavailable: the codex-runtime plugin is not installed or enabled"
     try:
-        from agent.transports.codex_app_server import CodexAppServerClient
-    except Exception as exc:
-        return [], f"transport unavailable: {exc}"
-    try:
-        with CodexAppServerClient(codex_bin=codex_bin, codex_home=str(codex_home) if codex_home else None) as client:
+        with runtime.native_client(binary=codex_bin, home=str(codex_home) if codex_home else None) as client:
             client.initialize(client_name="hermes-migration")
             resp = client.request("plugin/list", {}, timeout=timeout)
     except Exception as exc:

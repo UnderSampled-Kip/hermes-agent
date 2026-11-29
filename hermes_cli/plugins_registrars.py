@@ -90,6 +90,12 @@ _SCOPED_PROVIDER_REGISTRARS: tuple[tuple[str, str, str, str, str, str, dict[str,
      "``delegation.backend``. It decides each ``delegate_task`` task's route (model/provider or a Hermes "
      "profile) and may add per-task schema parameters; core keeps the subagent lifecycle.",
      {"normalize": "lower"}),
+    ("register_runtime_provider", "runtime_provider", "agent.agent_runtime",
+     "agent.agent_runtime:AgentRuntime", "agent runtime",
+     "Register an :class:`agent.native_runtime_host.NativeRuntime` that leaves every agent-taking hook to the "
+     "host (anything else is refused with ``ValueError``); ``runtime.name`` selects it and ``runtime.api_mode`` "
+     "dispatches its turns. Runtime registrations are profile-scoped.",
+     {"register": "register_runtime_provider", "normalize": "lower"}),
 )
 
 _NAME_NORMALIZERS: dict[Optional[str], Optional[Callable[[str], str]]] = {

@@ -6,11 +6,12 @@ from __future__ import annotations
 
 import logging
 import weakref
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Union
 
-from registration_lifecycle import replacement_coordinator
+from registration_lifecycle import UnloadGuard, replacement_coordinator
 from hermes_cli.plugins_loader import _plugin_home_scope
 from hermes_cli.plugins_manifest import PluginManifest, manifest_key
 
@@ -46,6 +47,8 @@ class PluginRegistration:
     # Staged change applied only once the plugin's load succeeded (``_publish_staged_registrations``); a failed
     # or timed-out load disposes the handle first, so the change is never applied.
     publish: Optional[Callable[[], Any]] = None
+    # Optional veto: a registration whose provider owns live work refuses the plugin's teardown (see ``_unload_scoped``).
+    guard: Optional[UnloadGuard] = None
     _disposed: bool = field(default=False, init=False, repr=False)
     _on_dispose: Optional[Callable[[PluginRegistration], None]] = field(default=None, init=False, repr=False)
 
@@ -69,10 +72,13 @@ class PluginRegistration:
 class PluginLedgerMixin:
     _hooks: dict[str, list[Callable]]
     _hook_owners: dict[tuple[str, int], str]
+    # Plugin key -> work that refused the latest unload covering it. Always rebound, never mutated in place, so the
+    # class-level empty default is never shared state.
+    _unload_refusals: dict[str, tuple[str, ...]] = {}
 
     def _track_registration(
         self, manifest: PluginManifest, kind: str, key: str, release: Callable[[], None], *,
-        persistent: bool = False,
+        persistent: bool = False, guard: Optional[UnloadGuard] = None,
     ) -> PluginRegistration:
         """Record one registration under its canonical plugin key. ``persistent`` ones (process-global host
         infrastructure) stay in the ownership ledger for attribution but NOT in ``_registration_order``, so a
@@ -81,7 +87,8 @@ class PluginLedgerMixin:
         See #91701.
         """
         registration = PluginRegistration(
-            kind=kind, key=key, release=release, plugin_key=manifest_key(manifest), persistent=persistent)
+            kind=kind, key=key, release=release, plugin_key=manifest_key(manifest), persistent=persistent,
+            guard=guard)
         registration._on_dispose = lambda disposed: self._forget_registrations([disposed])
         self._ownership_ledger.setdefault(registration.plugin_key, []).append(registration)
         if not persistent:
@@ -101,7 +108,10 @@ class PluginLedgerMixin:
             restore=lambda replacement: registry.restore_registration(name, current, replacement, scope=scope),
             finalize=finalize,
         )
-        return self._track_registration(manifest, kind, name, lease.dispose)
+        # A registry that can name live work its providers own (``unload_guard(provider)``) may veto the unload.
+        make_guard = getattr(registry, "unload_guard", None)
+        return self._track_registration(manifest, kind, name, lease.dispose,
+                                        guard=make_guard(current) if make_guard is not None else None)
 
     def _track_context_reference(
         self, manifest: PluginManifest, provider: Any, register: Callable[..., Any],
@@ -259,14 +269,42 @@ class PluginLedgerMixin:
 
     def unload(self, plugin: str | PluginManifest | LoadedPlugin | None = None) -> bool:
         """Unload registrations while excluding discovery/deferred loading. Unloading stops plugin work, so it still
-        runs once no profile name leads to the directory (``owner_home`` refuses then), under the directory."""
+        runs once no profile name leads to the directory (``owner_home`` refuses then), under the directory.
+        ``False`` when nothing was found OR a guarded registration refused (``unload_refusals`` says which plugins and
+        why; nothing was disposed)."""
         with self._discovery_lock, _plugin_home_scope(self._name_leading_here() or self.home_path):
             return self._unload_scoped(plugin)
+
+    @property
+    def unload_refusals(self) -> dict[str, tuple[str, ...]]:
+        """Plugin key -> owned work that refused the most recent unload attempt covering it."""
+        return dict(self._unload_refusals)
+
+    @staticmethod
+    def _retire_guarded(registrations: list[PluginRegistration]) -> dict[str, tuple[str, ...]]:
+        """Before anything is disposed: freeze admission on every guarded registration, collect the owned work that
+        vetoes teardown and, when there is none, retire every guarded provider so it never admits work again. The
+        holds are released before teardown, so ``on_unload`` callbacks never run under a registry's admission lock."""
+        guarded = [r for r in registrations if r.guard is not None and r.active]
+        with ExitStack() as held:
+            for registration in guarded:
+                held.enter_context(registration.guard.hold())
+            refusals: dict[str, tuple[str, ...]] = {}
+            for registration in guarded:
+                work = registration.guard.active_work()
+                if work:
+                    refusals[registration.plugin_key] = refusals.get(registration.plugin_key, ()) + tuple(work)
+            if not refusals:
+                for registration in guarded:
+                    registration.guard.retire()
+        return refusals
 
     def _unload_scoped(self, plugin: str | PluginManifest | LoadedPlugin | None = None) -> bool:
         """Unload one plugin (or all when ``plugin=None``, as force rediscovery does). Every ledger registration
         — including on_unload callbacks and supervised tasks — is disposed in reverse acquisition order with
-        identity-conditional inverses. Returns ``True`` when anything was found."""
+        identity-conditional inverses. A registration whose provider still owns live work refuses the WHOLE
+        unload before anything is disposed: ``on_unload`` failures are logged, never vetoes, so teardown must not
+        start. Returns ``True`` when anything was found and unloaded."""
         unload_all = plugin is None
         if unload_all:
             target_keys = set(self._ownership_ledger) | set(self._plugins)
@@ -282,6 +320,16 @@ class PluginLedgerMixin:
                 r for key in target_keys for r in self._ownership_ledger.get(key, []) if r.persistent and r.active
             )
         found = bool(target_keys or registrations)
+        refusals = self._retire_guarded(registrations)
+        if unload_all:
+            self._unload_refusals = refusals
+        else:
+            kept = {k: v for k, v in self._unload_refusals.items() if k not in target_keys}
+            self._unload_refusals = {**kept, **refusals}
+        if refusals:
+            logger.warning("Plugin unload refused: %s still own active work and were left loaded",
+                           "; ".join(f"{key} ({', '.join(work)})" for key, work in refusals.items()))
+            return False
         self._dispose_registrations(registrations)
         self._forget_registrations(registrations)
         if unload_all:

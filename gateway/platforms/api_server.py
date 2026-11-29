@@ -254,7 +254,8 @@ def _clean_request_string(value: Any) -> Optional[str]:
 # model_options decoding lives in the topical sibling (line-cap offset);
 # re-exported here so importers are unaffected.
 from gateway.platforms.api_server_request_options import (
-    _request_agent_overrides, _request_reasoning_config, _request_service_tier)
+    _request_agent_overrides, _request_reasoning_config, _request_relay_metadata, _request_service_tier,
+    _resolve_request_runtime_agent_kwargs, _unknown_runtime_error)
 
 
 def _apply_runtime_agent_overrides(
@@ -270,32 +271,6 @@ def _apply_runtime_agent_overrides(
     return runtime_kwargs
 
 
-def _resolve_request_runtime_agent_kwargs(provider: str, target_model: Optional[str] = None) -> dict[str, Any]:
-    """gateway.run._resolve_runtime_agent_kwargs() for an explicit provider/model, so an API
-    caller uses the same authenticated provider catalog without mutating config.yaml."""
-    from hermes_cli.runtime_provider import resolve_runtime_provider, format_runtime_provider_error, _get_model_config
-    try:
-        runtime = resolve_runtime_provider(requested=provider, target_model=target_model)
-    except Exception as exc:
-        raise RuntimeError(format_runtime_provider_error(exc)) from exc
-
-    return {
-        **{k: runtime.get(k) for k in ("api_key", "base_url", "provider", "api_mode", "command")},
-        "args": list(runtime.get("args") or []),
-        "credential_pool": runtime.get("credential_pool"),
-        # The selected provider's own: a selected turn no longer inherits the default's.
-        "capabilities": dict(runtime.get("capabilities") or {}),
-        "request_overrides": dict(runtime.get("request_overrides") or {})}
-
-
-def _request_relay_metadata(body: Any) -> dict[str, Any]:
-    """Extract Relay metadata from an OpenAI request body."""
-    if not isinstance(body, dict):
-        return {}
-    metadata = body.get("metadata")
-    if not isinstance(metadata, dict):
-        return {}
-    return dict(metadata)
 
 
 def _is_compressed_summary_message(message: Any) -> bool:
@@ -2166,7 +2141,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         status_callback=None, gateway_session_key: Optional[str] = None,
         requested_model: Optional[str] = None, requested_provider: Optional[str] = None,
         model_options: Optional[dict[str, Any]] = None, route: Optional[dict[str, Any]] = None,
-        session_model: Optional[str] = None, confirmed_runtime_lock: bool = False,
+        requested_agent_runtime: Optional[str] = None, session_model: Optional[str] = None, confirmed_runtime_lock: bool = False,
         room_dispatch: Optional[dict[str, Any]] = None,
         room_execution_policy: Optional[dict[str, Any]] = None) -> Any:
         """Create an AIAgent from the gateway runtime config + platform toolsets.
@@ -2207,6 +2182,12 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             session_model=session_model, confirmed_runtime_lock=confirmed_runtime_lock,
             gateway_session_key=gateway_session_key, session_id=session_id,
             require_selected_provider=bool(selected_provider))
+        if requested_agent_runtime:
+            # Per-run execution runtime: only api_mode changes; provider/credentials/endpoint/model stay as resolved above.
+            from hermes_cli.runtime_provider import select_runtime
+            runtime_kwargs["api_mode"] = select_runtime(
+                provider=runtime_kwargs.get("provider") or "", api_mode=runtime_kwargs.get("api_mode") or "",
+                explicit=requested_agent_runtime, base_url=runtime_kwargs.get("base_url") or "")
         user_config = _load_gateway_config()
         enabled_toolsets = sorted(_get_platform_tools(user_config, "api_server"))
         # Same gate the messaging gateway and TUI apply: ``display.interim_assistant_messages``
@@ -2789,6 +2770,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         system_prompt = body.get("system_message") or body.get("instructions")
         if system_prompt is not None and not isinstance(system_prompt, str):
             return None, _error_response("system_message must be a string", 400, code="invalid_system_message")
+        agent_runtime = _clean_request_string(body.get("runtime"))   # a model lock pins model/provider, not the runtime
+        if runtime_error := _unknown_runtime_error(agent_runtime):
+            return None, _error_response(runtime_error, 400)
         runtime_request = self._effective_session_runtime_request(session=session, body=body)
         lock_error = self._runtime_lock_error(runtime_request)
         if lock_error is not None:
@@ -2807,6 +2791,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     agent_overrides[dst_key] = requested[src_key]
             if runtime_request.get("model_options"):
                 agent_overrides["model_options"] = runtime_request["model_options"]
+            agent_overrides["requested_agent_runtime"] = agent_runtime
         else:
             stored_model = self._stored_session_model(session)
             stored_route = self._resolve_route(stored_model)
@@ -3599,7 +3584,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         session_history_delivery: str = "", turn_author: Optional[dict[str, Any]] = None,
         relay_metadata: Optional[dict[str, Any]] = None, notification_category: str = "result",
         resume_unanswered_turn: bool = False, approval_notify_callback=None,
-        approval_session_key: Optional[str] = None, walked_from: Optional[str] = None, stop_on_cancel=False) -> tuple:
+        approval_session_key: Optional[str] = None, walked_from: Optional[str] = None, stop_on_cancel=False,
+        requested_agent_runtime: Optional[str] = None) -> tuple:
         """Create an agent and run one turn in a thread executor -> ``(result, usage)``.
         ``approval_notify_callback`` (with ``approval_session_key``) routes dangerous-command
         approval requests to the caller's stream, keyed like ``/v1/runs`` approvals (#51871).
@@ -3654,7 +3640,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         reasoning_callback=reasoning_callback, status_callback=status_callback,
                         gateway_session_key=gateway_session_key, requested_model=requested_model,
                         requested_provider=requested_provider, model_options=model_options, route=route,
-                        session_model=session_model, confirmed_runtime_lock=confirmed_runtime_lock)
+                        session_model=session_model, confirmed_runtime_lock=confirmed_runtime_lock, requested_agent_runtime=requested_agent_runtime)
                     if agent_ref is not None:
                         agent_ref[0] = agent
                     if resume_unanswered_turn:

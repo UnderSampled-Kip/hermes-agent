@@ -632,6 +632,36 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         agent.event_callback = ctx._event_callback_sync
         from gateway.session_usage import idle_usage_publisher  # kept past the turn: keep-alives fire between turns
         agent.prompt_cache_callback = idle_usage_publisher(self._approval_owner, agent) if local_viewer_turn(self) else None
+        # A native runtime's persistent reader can receive autonomous native results after this human turn has
+        # settled. The runtime shapes them; the host delivers them as attributed session events on the owning
+        # session (never a synthetic user/assistant turn or a new model invocation), or reports that session gone.
+        agent._native_background_publish = None
+        agent._native_background_lease_factory = None
+        if self._approval_owner is not None:
+            authority, owner_session_id, _generation = self._approval_owner
+
+            def publish_native_background(payload, *, _authority=authority, _session_id=owner_session_id):
+                live = _authority.sessions.get(_session_id)
+                if live is None:
+                    return None
+                return live.event_stream.publish(_session_id, payload, event_type="background.complete")
+
+            agent._native_background_publish = publish_native_background
+            # A native background worker may need consent after this turn's final. Canonical viewers
+            # (Desktop/TUI/API observers on the session's control stream) can answer it on the worker's own
+            # session lease; messaging adapters render prompts through this turn's stream, so they get none
+            # and the worker's ask is refused as "no approval surface".
+            from gateway import local_viewer_events
+            from gateway.run_turn_progress import local_viewer_turn
+            if local_viewer_turn(self):
+                def open_native_background_lease(*, _authority=authority, _session_id=owner_session_id,
+                                                 _generation=_generation, _route=self._ctx.session_key or "",
+                                                 _timeout=lambda: local_viewer_events.prompt_timeout_s(self, "approval")):
+                    lease = _authority.open_background_lease(_session_id, _generation, _route)
+                    lease.timeout_s = _timeout()
+                    return lease
+
+                agent._native_background_lease_factory = open_native_background_lease
         agent.reasoning_config, agent.service_tier = reasoning_config, turn_route.get("service_tier")
         _load_daybreak = getattr(runner, "_load_daybreak", None)  # absent on minimal test runners
         agent.daybreak = callable(_load_daybreak) and _load_daybreak(ctx.source) is True
@@ -1589,12 +1619,13 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 publish_settled_info(self, agent)
         persisted_turn = _persisted_turn(agent, agent_history, result, compressions)
         self._finish_stream_consumer(result, agent_history, stream_consumer)
-        if _finite_viewer_turn() and getattr(agent, "_codex_session", None) is not None:
-            # The classic `chat -q` process exit bounded the codex app-server child; a finite turn
-            # hosted here must too, or every one-shot leaves one running until the idle-TTL sweep.
-            # Like a fresh process, the next turn respawns it and resumes the stored thread.
-            agent._close_codex_session()
-            agent._codex_session_prompt = None
+        # A persistent gateway agent may be reused, but another frontend can rebuild the same Hermes session and resume
+        # its stored native thread. Each runtime releases what it can between turns (an exclusive session releases its
+        # single-writer child) but never a session whose runtime still owns pending post-final work. The classic
+        # `chat -q` process exit bounded a native child; a finite turn hosted here lets each runtime retire what that
+        # exit would, or every one-shot leaves one running until the idle-TTL sweep.
+        from agent.agent_runtime import release_after_turn
+        release_after_turn(agent, finite=_finite_viewer_turn())
         # The streaming-TTS consumer's finish() runs on the outer loop thread after the executor
         # returns, so early run_sync returns are also finalised.
         # See the outer finally/completion section below. See #60671.
@@ -1684,8 +1715,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             "response_previewed": previewed,
             "response_transformed": result.get("response_transformed", False),
             "response_reused": result.get("response_reused", False),
-            # Lets the persistence block tell whether the codex app-server path self-persisted (it
-            # didn't — see codex_runtime.py); default keeps skip-db for a standard runtime that
-            # actually holds a session DB handle.
+            # Lets the persistence block tell whether a native runtime self-persisted (runtime plugins report
+            # it on their turn result); default keeps skip-db for a standard runtime that actually holds a
+            # session DB handle.
             "agent_persisted": _agent_persisted_flag(result, agent),
         }

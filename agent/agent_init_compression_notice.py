@@ -89,7 +89,11 @@ def _emit_compression_summary(agent, cs):
 
     if not agent.quiet_mode:
         _cc = agent.context_compressor
-        if cs.enabled:
+        from agent.auto_compaction import status_line
+        _native_status = status_line(agent)
+        if _native_status:
+            print(f"📊 Context limit: {_cc.context_length:,} tokens ({_native_status})")
+        elif cs.enabled:
             # The active engine's own threshold — a plugin's differs from cs.threshold.
             _pct = getattr(_cc, "threshold_percent", cs.threshold)
             _cap = getattr(_cc, "threshold_tokens_cap", None)

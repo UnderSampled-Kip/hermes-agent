@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 
 from agent.turn_context_compaction import (
     CompactionOutcome,
-    _codex_native_auto_compaction,
+    _runtime_native_auto_compaction,
     run_turn_start_compaction,
 )
 
@@ -22,17 +22,6 @@ def _agent(**kw):
     base.update(kw)
     return SimpleNamespace(**base)
 
-def test_codex_native_auto_compaction_gate():
-    assert _codex_native_auto_compaction(
-        SimpleNamespace(api_mode="codex_app_server", codex_app_server_auto_compaction="native")
-    )
-    assert _codex_native_auto_compaction(
-        SimpleNamespace(api_mode="codex_app_server", codex_app_server_auto_compaction="OFF")
-    )
-    assert not _codex_native_auto_compaction(
-        SimpleNamespace(api_mode="codex_app_server", codex_app_server_auto_compaction="hermes")
-    )
-    assert not _codex_native_auto_compaction(SimpleNamespace(api_mode="chat_completions"))
 
 def test_disabled_compression_rearms_overflow_warn_when_under_window():
     agent = _agent()

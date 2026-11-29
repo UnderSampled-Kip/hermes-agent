@@ -70,6 +70,8 @@ class GatewayTurnHygieneMixin:
         if not isinstance(_comp_cfg, dict):
             return
         hs.compression_enabled = str(_comp_cfg.get("enabled", True)).lower() in {"true", "1", "yes"}
+        _auto_policy = _comp_cfg.get("auto")
+        hs.compression_enabled = hs.compression_enabled and _auto_policy is not False and str(_auto_policy).lower() != "off"
 
         def _knob(key, current, cast, allow_zero=False):
             raw = _comp_cfg.get(key)
@@ -650,19 +652,18 @@ class GatewayTurnHygieneMixin:
                 "aux-model-fallback notice",
             )
 
-    async def _hmwa_hygiene_codex_compaction(self, hs, plan, history, session_entry, session_key, _hyg_runtime):
+    async def _hmwa_hygiene_native_compaction(self, hs, plan, history, session_entry, session_key, _hyg_runtime):
         """codex app-server runtime: the real context is the server-side thread, not the transcript
         mirror. The detached-agent path would only rewrite the mirror and its finally-eviction
         would destroy the live thread (next turn starts blank), so use the cached agent's
         thread/compact/start and KEEP it cached."""
-        from gateway.run import run_codex_hygiene_compaction
+        from gateway.run import run_native_hygiene_compaction
         # codex app-server runtime: the model's real context is the app-server's server-side thread, not the
         # transcript mirror. See #73503.
-        _hyg_codex_auto = "native"
+        from agent.auto_compaction import resolve_policy
         _hyg_comp_cfg = hs.data.get("compression") if isinstance(hs.data, dict) else None
-        if isinstance(_hyg_comp_cfg, dict):
-            _hyg_codex_auto = str(_hyg_comp_cfg.get("codex_app_server_auto", "native") or "native")
-        _hyg_codex_outcome = await run_codex_hygiene_compaction(
+        _hyg_codex_auto = resolve_policy(_hyg_comp_cfg or {}, str(_hyg_runtime.get("api_mode") or "")).mode
+        _hyg_codex_outcome = await run_native_hygiene_compaction(
             self, session_key, session_entry.session_id, auto_mode=_hyg_codex_auto, history=history,
             approx_tokens=plan.approx_tokens, timeout_seconds=hs.total_ceiling_seconds,
             failure_cooldown_seconds=hs.failure_cooldown_seconds,
@@ -757,7 +758,7 @@ class GatewayTurnHygieneMixin:
             )
             # Register the live worker with shutdown NOW, not only once it is deferred: the default
             # executor is outside self._executor's quiesce, so an untracked in-flight summary would let
-            # stop() close/checkpoint state.db under its late write (mirrors run_codex_hygiene_compaction).
+            # stop() close/checkpoint state.db under its late write (mirrors run_native_hygiene_compaction).
             self._track_deferred_agent_worker(attempt.future, _hyg_agent)
             attempt.wait_started = time.monotonic()
             try:
@@ -807,8 +808,13 @@ class GatewayTurnHygieneMixin:
                 source=source, session_key=session_key,
                 user_config=hs.data if isinstance(hs.data, dict) else None,
             )
-            if str(_hyg_runtime.get("api_mode") or "").lower() == "codex_app_server":
-                await self._hmwa_hygiene_codex_compaction(hs, plan, history, session_entry, session_key, _hyg_runtime)
+            from agent.agent_runtime import exclusive_api_mode, is_external_api_mode
+            if exclusive_api_mode(_hyg_runtime.get("api_mode")):
+                await self._hmwa_hygiene_native_compaction(hs, plan, history, session_entry, session_key, _hyg_runtime)
+            elif is_external_api_mode(_hyg_runtime.get("api_mode")):
+                # A native runtime's session is authoritative. Its host-trigger mode runs in
+                # agent preflight; detached hygiene must never rewrite just its mirror.
+                return history
             elif _hyg_runtime.get("api_key"):
                 # Pass the FULL transcript (tool results included) as the agent loop does: filtering
                 # to user/assistant starved the compressor (tool results are the bulk of context).

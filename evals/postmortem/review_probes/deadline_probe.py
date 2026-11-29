@@ -24,7 +24,6 @@ import agent.tool_executor as te
 import agent.turn_usage as tu
 import agent.subagents.results as dr
 import agent.usage_pricing as up
-import agent.codex_runtime as cr
 from run_agent import AIAgent
 for mod in (te, tu, dr, up, cr):
     assert pathlib.Path(mod.__file__).is_relative_to(root), mod.__file__
@@ -114,10 +113,7 @@ moa=record(b,chat)
 results=[{'task_index':0,'summary':'X'*5000}]
 dr._apply_summary_budget(results,b)
 print(json.dumps({'moa':{**moa,'actual_aggregator_prompt':30000,'anchor_prompt':b._usage_anchor.prompt_tokens if hasattr(b._usage_anchor,'prompt_tokens') else repr(b._usage_anchor),'truncated':results[0].get('summary_truncated',False)}}),flush=True)
-b=parent('openai-codex','codex_app_server')
-b._last_turn_usage=None
-codex=cr._record_codex_app_server_usage(b,NS(token_usage_last={'inputTokens':170000,'cachedInputTokens':20000,'outputTokens':100},model_context_window=200000))
-print(json.dumps({'codex_app_server':{'returned_prompt':codex['prompt_tokens'],'last_turn_usage':b._last_turn_usage,'compressor_prompt':b.context_compressor.last_prompt_tokens,'budget':dr._parent_summary_char_budget(b,1)}}),flush=True)
+# (The codex_app_server usage -> anchor case runs in the codex-runtime plugin's suite: test_codex_usage_anchor.py.)
 # Missing usage and full-context defaults, including a current turn with no usage.
 b=parent('openai-compat'); record(b,{'prompt_tokens':190000,'completion_tokens':100})
 print(json.dumps({'near_full_budget':dr._parent_summary_char_budget(b,1),'near_full_batch_budget':dr._parent_summary_char_budget(b,5)}),flush=True)

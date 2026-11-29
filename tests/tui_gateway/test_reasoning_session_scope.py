@@ -63,10 +63,7 @@ class TestSessionInfoReasoningEffort:
         # Verbatim levels report themselves, so clients only annotate a real clamp.
         assert _session_info(_agent({"enabled": True, "effort": "high"}))["reasoning_effort_wire"] == "high"
         assert _session_info(_agent({"enabled": False}))["reasoning_effort_wire"] == ""
-        # On the Codex app-server ``ultra`` is codex's own harness mode, sent verbatim.
-        app_server = _agent({"enabled": True, "effort": "ultra"}, provider="openai-codex",
-                            model="gpt-5.6-sol", api_mode="codex_app_server")
-        assert _session_info(app_server)["reasoning_effort_wire"] == "ultra"
+        # (On the Codex app-server ``ultra`` is codex's own harness mode, sent verbatim: the codex-runtime plugin's suite.)
 
 
 class TestConfigSetReasoningSessionScope:

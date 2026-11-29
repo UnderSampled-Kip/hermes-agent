@@ -2,7 +2,7 @@
 
 Pure-data leaf module — must not import from hermes_cli.config. Comments are the user-facing
 docs of config.yaml.
-"""
+"""  # health: allow FILE_LINES -- DEFAULT_CONFIG is one literal; the two new keys (runtime.agent, claude_code.permission_mode) cannot live in a sibling
 
 from typing import Any
 from hermes_cli.config_defaults_auxiliary import _aux
@@ -21,6 +21,10 @@ LEGACY_VERCEL_RUNTIME = "node24"  # the seeded pre-49 default, never a user choi
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "model": "",
+    # Claude Code runtime operational settings. Claude's own permission rules (deny/ask/allow in the settings files
+    # the CLI loads) apply first; what they leave open goes to Hermes' approval surface ("default") or to Claude's
+    # classifier ("auto").
+    "claude_code": {"permission_mode": "default"},
     "providers": {},
     "fallback_providers": [],
     # min_switch_reset_seconds: opt-in (0 = off). When a rate-limited primary declares a reset
@@ -37,8 +41,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "wal_autocheckpoint": None,
         "journal_size_limit": None,
     },
-    # Server-process fd soft limit (clamped to the hard limit) + glibc arena cap; 0/false/null = off.
-    "runtime": {"nofile_soft_limit": 4096, "malloc_arena_max": 4},
+    # Soft fd limit for long-running server processes; clamped to OS hard limit. 0/false/null = off.
+    "runtime": {
+        "nofile_soft_limit": 4096,
+        "malloc_arena_max": 4,
+        # Explicit profile pin; empty inherits provider/model defaults. "default" means ordinary Hermes.
+        # Request/session selections override this pin. No selection changes the provider, credentials or endpoint.
+        "agent": "",
+        "provider_defaults": {},  # e.g. {"anthropic": "claude_code", "openai": "codex_app_server"}
+        "model_defaults": {},     # exact resolved model IDs; lower priority than provider defaults
+    },
     # Global active chat session cap across CLI, TUI/dashboard, and messaging. None/0 = unbounded.
     "max_concurrent_sessions": None,
     # Soft LRU cap on in-memory TUI/desktop/dashboard sessions. Above it the gateway evicts the
@@ -574,7 +586,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # are floored at 0.75 (raise-only) so compaction doesn't fire with half the window free; set
         # above 0.75 to override the floor.
         "threshold": 0.50,
-        # threshold_tokens: optional absolute token cap — when set, compression triggers at the
+        # threshold_tokens: native auto mode overrides the runtime's compaction limit/window;
+        # otherwise optional absolute host cap — when set, compression triggers at the
         # lower of the ratio threshold and this count. Clamped to the model's context length.
         # Off by default: no single count suits windows from 64K to 1M+, so the ratio decides.
         "threshold_tokens": None,
@@ -655,10 +668,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "codex_gpt55_autoraise": True,
         # Show the one-time autoraise banner; False keeps the autoraise, hides the notice.
         "codex_gpt55_autoraise_notice": True,
-        # Codex app-server thread compaction mode. The codex agent owns the thread context, so
-        # Hermes' summarizer cannot shrink it. native = codex decides; hermes = Hermes' threshold
-        # triggers thread/compact/start; off = never auto-trigger.
-        "codex_app_server_auto": "native",
+        # Unset inherits the runtime's automatic compactor (ordinary Hermes: hermes).
+        # native = native trigger; hermes = host trigger; off = disable automatic passes.
+        "auto": None,
+        # Deprecated Codex-only fallback, consulted only when compression.auto is unset.
+        "codex_app_server_auto": None,
         # Opt in to OpenAI server-side compaction on the Responses API. Only gpt-5.6-family on
         # api.openai.com or the Codex backend; local compression stays as fallback.
         "codex_responses_native": False,

@@ -129,6 +129,26 @@ MCP servers, builds) keep glibc's default. An explicit `MALLOC_ARENA_MAX` (or
 before launch or set in the agent's `.env`. Set the value to `0`, `false`, or `null` to keep
 glibc's default. Other platforms ignore it.
 
+### Agent runtime
+
+`runtime.agent` pins which loop runs a whole turn for this profile. Leave it empty to use provider/model defaults. Runtime selection does not change the model, provider or credentials:
+
+```yaml
+runtime:
+  agent: ""            # inherit; default = ordinary Hermes; or pin a registered runtime
+  provider_defaults:
+    anthropic: claude_code
+    openai: codex_app_server
+    openai-codex: codex_app_server
+  model_defaults:
+    some-exact-model-id: default   # fallback only when no provider default matches
+
+claude_code:
+  permission_mode: default   # default | auto
+```
+
+An API request or session can run one task on a different runtime with the `runtime` request field. See [Agent Runtimes](features/agent-runtimes.md) for precedence, authentication and the limits of switching runtimes mid-conversation, and [API server: per-request runtime](features/api-server.md#per-request-runtime) for the request field.
+
 ## Database Settings
 
 The `database:` section controls how Hermes opens its SQLite state database

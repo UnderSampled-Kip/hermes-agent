@@ -75,7 +75,7 @@ class TestNoProgressFailFast:
         start = time.monotonic()
         with (
             patch("agent.auxiliary_client._AUX_STREAM_NO_PROGRESS_TIMEOUT_SECONDS", 0.3),
-            patch("agent.codex_runtime._consume_codex_event_stream", _consume),
+            patch("agent.responses_stream._consume_codex_event_stream", _consume),
             pytest.raises(TimeoutError, match="no-progress timeout"),
         ):
             adapter.create(
@@ -98,7 +98,7 @@ class TestNoProgressFailFast:
         adapter = _make_adapter(_slow_but_alive())
         with (
             patch("agent.auxiliary_client._AUX_STREAM_NO_PROGRESS_TIMEOUT_SECONDS", 0.4),
-            patch("agent.codex_runtime._consume_codex_event_stream", _consume),
+            patch("agent.responses_stream._consume_codex_event_stream", _consume),
         ):
             response = adapter.create(
                 messages=[{"role": "user", "content": "summarize"}],
@@ -119,7 +119,7 @@ class TestNoProgressFailFast:
         start = time.monotonic()
         with (
             patch("agent.auxiliary_client._AUX_STREAM_NO_PROGRESS_TIMEOUT_SECONDS", 0.3),
-            patch("agent.codex_runtime._consume_codex_event_stream", _consume),
+            patch("agent.responses_stream._consume_codex_event_stream", _consume),
             pytest.raises(TimeoutError, match="stalled: no new output"),
         ):
             adapter.create(
@@ -142,7 +142,7 @@ class TestNoProgressFailFast:
             patch("agent.auxiliary_client._AUX_STREAM_NO_PROGRESS_TIMEOUT_SECONDS", 5.0),
             patch("agent.auxiliary_client._aux_stream_total_ceiling",
                   return_value=0.3),
-            patch("agent.codex_runtime._consume_codex_event_stream", _consume),
+            patch("agent.responses_stream._consume_codex_event_stream", _consume),
             pytest.raises(TimeoutError, match="hard ceiling"),
         ):
             adapter.create(

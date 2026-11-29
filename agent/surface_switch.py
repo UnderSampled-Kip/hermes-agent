@@ -100,6 +100,9 @@ def note_inert_pinned_tools(agent: Any, built_for_this_surface: list[str]) -> No
     )
 
 
+from agent.agent_runtime import is_external_api_mode
+
+
 def stage_surface_switch_note(agent: Any, prompt: str, conversation_history: Any) -> bool:
     """Stage a one-shot correction when the request would otherwise misdescribe the surface.
 
@@ -111,10 +114,10 @@ def stage_surface_switch_note(agent: Any, prompt: str, conversation_history: Any
     guidance is attached only when the prompt itself is out of date; otherwise the note just
     retires the stale one.  Returns whether it staged.
 
-    MoA and codex_app_server turns never stamp the ``api_content`` sidecar, so the note could not
+    MoA and external-runtime turns never stamp the ``api_content`` sidecar, so the note could not
     be read back and would be re-sent every turn; those modes keep the stored prompt and skip the
     note entirely."""
-    if getattr(agent, "provider", None) == "moa" or getattr(agent, "api_mode", None) == "codex_app_server":
+    if getattr(agent, "provider", None) == "moa" or is_external_api_mode(getattr(agent, "api_mode", None)):
         return False
     current = str(getattr(agent, "platform", "") or "").strip()
     if not current:

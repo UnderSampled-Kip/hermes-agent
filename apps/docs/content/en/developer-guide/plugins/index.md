@@ -1991,6 +1991,8 @@ Every name in `hermes_cli.plugins.VALID_HOOKS` has at least one core fire site. 
 
 When a `pre_llm_call` callback returns a dict with a `"context"` key (or a plain string), Hermes injects that text into the **current turn's user message**. This is the mechanism for memory plugins, RAG integrations, guardrails, and any plugin that needs to provide the model with additional context.
 
+Turns run by a [native runtime](../user-guide/features/agent-runtimes.md#per-turn-context) (Codex app-server, Claude Code) get the same injection: the context is appended to the user input submitted for that turn and is not written to the Hermes transcript.
+
 #### Return format
 
 ```python
@@ -2949,6 +2951,78 @@ def register(ctx):
 Context engines are single-select — chosen via `context.engine` in `config.yaml`.
 
 **Full guide:** [Context Engine Plugins](../context-engine-plugin.md).
+
+### Whole-turn runtime providers
+
+An in-process plugin can register a whole-turn runtime, a :class:`agent.native_runtime_host.NativeRuntime`,
+with ``ctx.register_runtime_provider(runtime)``. ``runtime.name`` is selected by ``runtime.agent`` (or
+the explicit runtime option); ``runtime.api_mode`` is the dispatch key. Implement ``eligible()``,
+``run_native_turn`` and the session protocol below. Registrations are scoped to the plugin's
+profile and are restored on plugin unload/reload. Runtime providers are not supported with
+``plugins.isolation: host``: they own live native sessions and callbacks that cannot cross the host
+process protocol. This is an additive provider interface; plugins must not depend on a manifest-wide
+API version literal.
+
+The registrar refuses (``ValueError``; the plugin's load fails and its earlier registrations are disposed) any
+runtime that is not a ``NativeRuntime`` or that overrides an agent-taking ``AgentRuntime`` hook (``run_turn``,
+``session``, ``close_session``, ``pending_work``, ``release_after_turn``, ``compact``, ``native_auto_compaction``,
+``request_interrupt``, ``admit_async_event``), on the class, a mixin or the instance: those hooks are the host's,
+and the raw-agent form is for the in-tree runtime (Hermes) only. Both shipped native runtimes are plugins:
+``codex-runtime`` (``codex_app_server``) and ``claude-code-runtime`` (``claude_code``). This is a contract, not a sandbox; plugin
+code is trusted in-process Python. A plugin's hooks (``run_native_turn(host, ...)``, optionally
+``compact_native(host, messages, task_id)``) receive a ``NativeHost`` view of the conversation instead of the agent: route data (model, base URL, reasoning
+config, cwd, developer prompt, compaction policy, config), the runtime's own session slot (``session_attr``) and
+private ``state(factory)``, host tool services (catalog, live and background execution under Hermes policy,
+history seed, retry safety), the session row's native binding, persistence, interrupt, usage accounting (unpriced, or
+priced at the route's rates for ``billing = "estimated"``), compaction boundaries the runtime observed
+(``record_compaction``), post-turn work (memory, and skill review for ``review_skills``), activity heartbeat,
+approval surface, the child-process environment policy, the turn's session-scoped background delivery and lease
+factory, a user-visible ``warn`` and a status-rail ``notice``. A runtime may implement ``release_native(host,
+finite=...)`` to decide its own between-turns release (hand pending work to its session, park in-process continuity)
+instead of ``retain_idle_session``. Agent-free declarations: ``exclusive_session`` (one live writer: out-of-turn
+compaction and API mutation use the live cached agent), ``rate_limit_fallback`` (a rate-limit/billing failure the
+host classifies continues the turn on ordinary Hermes), ``harness_efforts``, ``text_image_refs``, and
+``availability(config)`` / ``native_client(...)`` for the selection switch and config migration. Compaction policy is the host's
+(``NativeRuntime.compact``): it skips automatic attempts the runtime's own auto-compaction owns or the failure
+cooldown blocks, then calls ``compact_native``, which ensures the session (raising: unavailable; None: no native
+session, a skip) and returns the operation the host runs inside its compaction status, admitted like a turn and under
+the attempt's commit fence. The operation does the vendor call, retires a broken session and rebinds after a real
+compaction, and returns an outcome with ``error``, ``interrupted``, ``compacted`` and ``no_op_reason`` (plus
+``compaction_usage`` when the compaction reports its own usage, so the host records the boundary from it); the host
+warns (naming ``compaction_display``), arms the cooldown per ``compaction_cooldown`` (``"automatic"``: automatic
+attempts only; ``"failures"``: failed outcomes even when forced, never an abort), records telemetry (classes prefixed by
+``compaction_label``, the auto-mode skip named by ``compaction_auto_skip``) and commits. The session object answers ``close()``, ``is_closed``, ``pending_work()``,
+``request_interrupt()`` and ``admit_async(event)``; the host's release, close, unload guard, interrupt and
+async-admission paths use only those. Agent-free status hooks on ``AgentRuntime`` (``display_name``,
+``compaction_policy_error``, ``native_compaction_limit``, ``compaction_limit_is_window``) keep vendor rules out
+of the host's compaction policy and status line.
+
+Unload and reload semantics:
+
+- Unload (explicit, or the unload-all inside a forced reload) is refused, with nothing disposed, while
+  host-initiated work is in flight in the runtime (a turn, a native compaction, an async-event admission)
+  or the runtime's ``pending_work(agent)`` reports work for a live session; a ``pending_work`` that raises
+  counts as work. The refusal covers the whole unload (no partial teardown); ``PluginManager.unload_refusals``
+  and the gateway ``reload-plugins`` verb report it, and the caller retries after the work settles. An idle
+  session (one that exists but has no pending work) does not block unload.
+- An agent that owns a session keeps a reference to the runtime generation that created it. That
+  reference is for cleanup only: ``release_after_turn``, ``close_runtime_sessions`` and interrupts go
+  through the original generation, never its replacement. An async event for a retired generation's
+  session is refused by the host (the ordinary host route runs) rather than entering the retired runtime.
+- A retired generation never starts another turn. When an agent that still owns a session from an
+  unloaded or replaced generation starts a turn, it fails closed with ``RuntimeSelectionError`` (no silent
+  fallback to Hermes or another runtime). The session must be released or closed first (new session,
+  ``agent.close()``, or the gateway's between-turn release); the agent then selects the current runtime.
+  Moving a live session onto a replacement generation is not supported. Persisted native bindings are not
+  touched by this.
+- Admission and the unload check share one lifecycle lock. Unload holds it only to check for work and
+  retire the runtime; ``on_unload`` callbacks run after it is released. ``session()`` and
+  ``pending_work()`` are called under it, so they must observe state and return, never block or wait on
+  a thread that is starting runtime work.
+- ``model.openai_runtime`` (deprecated) resolves through the same registry: naming a runtime that is not
+  registered, or one that cannot serve the resolved provider, raises ``RuntimeSelectionError`` instead of
+  running on Hermes. A turn whose stamped ``api_mode`` names neither a registered runtime nor a provider
+  transport fails the same way.
 
 ### Image-generation backends
 

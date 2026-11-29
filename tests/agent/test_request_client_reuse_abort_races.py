@@ -366,7 +366,7 @@ def test_codex_stream_close_failure_poisons_slot():
     with the leaked connection (the codex sibling of the chat-streaming
     interrupt-break leak).
     """
-    from agent.codex_runtime import run_codex_stream
+    from agent.responses_stream import run_codex_stream
 
     agent = _make_agent()
     stream = _FakeCodexEventStream(
@@ -392,7 +392,7 @@ def test_codex_stream_close_failure_poisons_slot():
 def test_codex_stream_close_failure_on_primary_client_does_not_abort():
     """``client=None`` means the shared primary client — never reuse-cached,
     and its sockets must not be force-shut by the close-failure handler."""
-    from agent.codex_runtime import run_codex_stream
+    from agent.responses_stream import run_codex_stream
 
     agent = _make_agent()
     stream = _FakeCodexEventStream(

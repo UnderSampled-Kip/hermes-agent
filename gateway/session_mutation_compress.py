@@ -46,7 +46,8 @@ async def prepare_compress(authority, live, payload, prepared):
     if options.get('checkpoint_required'):
         raise AuthorityRefusal('compression_checkpoint_required')
     model, runtime = authority.runner._resolve_session_agent_runtime(source=live.source, session_key=live.route)
-    if runtime.get('api_mode') == 'codex_app_server':
+    from agent.agent_runtime import exclusive_api_mode
+    if exclusive_api_mode(runtime.get('api_mode')):
         raise AuthorityRefusal('runtime_coordination_required')
     store = authority_persistence(authority)
     history = [m.as_openai_message() for m in store.messages.read_conversation(snapshot['target'])]

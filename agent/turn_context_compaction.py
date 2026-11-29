@@ -182,7 +182,10 @@ def idle_compaction_admission(
     """The idle gates (``_should_idle_compact``) for *messages* after *idle_gap* seconds, shared by the
     turn-start trigger and the gateway's background run: None when they refuse."""
     from agent import turn_context as _tc
+    from agent.auto_compaction import policy_for
 
+    if policy_for(agent).mode == "off":
+        return None
     _compressor = agent.context_compressor
     # A live or restored native checkpoint must reach its issuer once so real usage,
     # rather than an opaque ciphertext estimate, decides whether local compression is
@@ -264,17 +267,12 @@ def _idle_compaction(
         out.current_turn_user_idx = _reanchor(agent, out.messages, user_message)
 
 
-def _codex_native_auto_compaction(agent: Any) -> bool:
-    """Codex app-server threads are compacted by the codex agent itself; Hermes only
-    initiates compaction in "hermes" mode."""
-    return (
-        # See #36801.
-        getattr(agent, "api_mode", None) == "codex_app_server"
-        and str(
-            getattr(agent, "codex_app_server_auto_compaction", "native") or "native"
-        ).lower()
-        in {"native", "off"}
-    )
+def _runtime_native_auto_compaction(agent: Any) -> bool:
+    """A native runtime's session is compacted by the runtime itself; Hermes only initiates compaction in "hermes"
+    mode."""
+    from agent.agent_runtime import get_runtime_for_agent
+    runtime = get_runtime_for_agent(agent)
+    return bool(runtime is not None and runtime.api_mode and runtime.native_auto_compaction(agent))
 
 
 def _preflight_compression(
@@ -287,7 +285,8 @@ def _preflight_compression(
 
     agent._turn_received_provider_response = False
     agent._turn_preflight_display_snapshot = None
-    if not agent.compression_enabled:
+    from agent.auto_compaction import policy_for
+    if not agent.compression_enabled or policy_for(agent).mode == "off":
         _rearm_uncompressed_overflow_warn(agent, out.messages, out.active_system_prompt)
         return
     _compressor = agent.context_compressor
@@ -318,7 +317,7 @@ def _preflight_compression(
     _preflight_deferred = not getattr(agent, "_request_pressure_anchored", False) and getattr(
         _compressor, "should_defer_preflight_to_real_usage", lambda _tokens: False
     )(_preflight_tokens)
-    _codex_native_auto = _codex_native_auto_compaction(agent)
+    _native_auto = _runtime_native_auto_compaction(agent)
 
     if not _preflight_deferred:
         # Display-only seed: a real provider reading wins and the -1 sentinel stays
@@ -351,11 +350,11 @@ def _preflight_compression(
             # Over threshold but blocked by the summary-LLM cooldown — surface a warning.
             _cooldown_secs = _compression_cooldown.get("remaining_seconds", 0.0)
             _compress_block_reason = f"cooldown:{_cooldown_secs:.0f}"
-    elif _codex_native_auto:
+    elif _native_auto:
+        from agent.auto_compaction import policy_for
         logger.info(
-            "Skipping Hermes preflight compression for codex app-server "
-            "(mode=%s); Hermes will not start thread compaction here.",
-            getattr(agent, "codex_app_server_auto_compaction", "native"),
+            "Skipping Hermes preflight compression for %s (mode=%s); Hermes will not start native compaction here.",
+            getattr(agent, "api_mode", ""), policy_for(agent).mode,
         )
     else:
         _should_compress_now = _compressor.should_compress(_preflight_tokens)
@@ -387,8 +386,8 @@ def _preflight_compression(
         # Sub-threshold and unblocked — re-arm the overflow warning.
         _clear_overflow_warn(agent)
         # Engine maintenance only when NO skip-branch fired: cooldown, deferred
-        # estimate, or codex-native route keep the engine hook unconsulted.
-        if not (_compression_cooldown or _preflight_deferred or _codex_native_auto):
+        # estimate, or a runtime-native route keep the engine hook unconsulted.
+        if not (_compression_cooldown or _preflight_deferred or _native_auto):
             _engine_preflight_maintenance(
                 agent, out, _compressor, _preflight_tokens, system_message, effective_task_id
             )
@@ -430,6 +429,7 @@ def _run_preflight_passes(
     if _preflight_status:
         agent._emit_status(_preflight_status)
     _max_preflight_passes = max(1, int(getattr(agent, "max_compression_attempts", 3) or 3))
+    agent._native_compaction_committed_preflight = False
     for _pass in range(_max_preflight_passes):
         _preflight_input = out.messages
         _orig_len = len(_preflight_input)
@@ -438,6 +438,12 @@ def _run_preflight_passes(
             _preflight_input, system_message, approx_tokens=_preflight_tokens,
             task_id=effective_task_id, trigger="turn_start_threshold",
         )
+        if getattr(agent, "_native_compaction_committed_preflight", False):
+            # A native runtime compacted its opaque session; the host mirror is
+            # intentionally unchanged and cannot prove progress. Let this native turn
+            # run, then use its real usage (not the /compact query usage) next time.
+            agent._native_compaction_committed_preflight = False
+            break
         if out.messages is _preflight_input and compression_skipped_due_to_lock(agent):
             # Lock-skip: another path holds the lock, so this is a DEFER, not proof of
             # incompressibility — don't arm the blocker; stop passes this turn.

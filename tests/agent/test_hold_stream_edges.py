@@ -138,25 +138,20 @@ def test_held_commentary_stays_out_of_history_but_in_the_model_context():
 
 
 def test_codex_reply_that_failed_after_its_text_is_still_rewritten(monkeypatch):
-    from agent.transports.codex_app_server_session import CodexAppServerSession, TurnResult
+    from tests._fixtures.native_reply import MODE, install_native_reply
     from gateway.session_controls import display_projection
     from hermes_cli import plugins
-    from tests.agent.test_codex_app_server_integration import _make_codex_agent
+    from run_agent import AIAgent
 
     home = Path(os.environ["HERMES_HOME"])
     redactor_home(home, "http://127.0.0.1:9/v1", hold=True)
     plugins._reset_plugin_managers_for_tests()
 
-    def run_turn(self, user_input, **kwargs):
-        projected = [{"role": "assistant", "content": COMMENTARY}, {"role": "assistant", "content": RAW}]
-        return TurnResult(final_text=RAW, projected_messages=projected, should_retire=True,
-                          error="codex app-server subprocess exited unexpectedly",
-                          thread_id="thread-held", turn_id="turn-held")
-
-    monkeypatch.setattr(CodexAppServerSession, "run_turn", run_turn)
-    monkeypatch.setattr(CodexAppServerSession, "ensure_started", lambda self: "thread-held")
+    install_native_reply(monkeypatch, RAW, error="native process exited unexpectedly", commentary=COMMENTARY)
     try:
-        agent = _make_codex_agent(enabled_toolsets=["todo"])
+        agent = AIAgent(api_mode=MODE, provider="custom", api_key="sk-fake", model="fake-model",
+                        base_url="http://127.0.0.1:9/v1", quiet_mode=True, skip_memory=True,
+                        skip_context_files=True, enabled_toolsets=["todo"])
         shown = []
         agent.stream_delta_callback = shown.append
         result = agent.run_conversation("show config")

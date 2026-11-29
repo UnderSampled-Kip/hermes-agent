@@ -465,7 +465,7 @@ def test_run_codex_stream_strips_relay_added_retention_at_consumer_wire(
     )
     assert relayed["prompt_cache_retention"] == "24h"
 
-    with caplog.at_level("WARNING", logger="agent.codex_runtime"):
+    with caplog.at_level("WARNING", logger="agent.responses_stream"):
         agent._run_codex_stream(relayed)
 
     assert "prompt_cache_retention" not in captured
@@ -508,7 +508,7 @@ def test_run_codex_stream_strips_nested_request_override_retention(
     )
     assert request["extra_body"] == {"prompt_cache_retention": "24h"}
 
-    with caplog.at_level("WARNING", logger="agent.codex_runtime"):
+    with caplog.at_level("WARNING", logger="agent.responses_stream"):
         agent._run_codex_stream(request)
 
     # The transform bypass (#93650) re-introduces extra_body to carry the bulk
@@ -524,7 +524,7 @@ def test_consumer_codex_wire_guard_strips_nested_extra_body_retention(caplog):
     """The SDK merges ``extra_body`` into the JSON body, so a nested
     ``extra_body.prompt_cache_retention`` reaches the endpoint exactly like the
     top-level field — the guard must strip both shapes (#89897)."""
-    from agent.codex_runtime import _sanitize_consumer_codex_request
+    from agent.responses_stream import _sanitize_consumer_codex_request
 
     agent = SimpleNamespace(_is_codex_backend=lambda: True, model="gpt-5.6-sol")
     extra_body = {"prompt_cache_retention": "24h", "unrelated": "keep"}
@@ -534,7 +534,7 @@ def test_consumer_codex_wire_guard_strips_nested_extra_body_retention(caplog):
         "extra_body": extra_body,
     }
 
-    with caplog.at_level("WARNING", logger="agent.codex_runtime"):
+    with caplog.at_level("WARNING", logger="agent.responses_stream"):
         sanitized = _sanitize_consumer_codex_request(agent, request)
 
     assert "prompt_cache_retention" not in sanitized.get("extra_body", {})
@@ -546,7 +546,7 @@ def test_consumer_codex_wire_guard_strips_nested_extra_body_retention(caplog):
 
 def test_consumer_codex_wire_guard_preserves_nested_retention_on_compatible_endpoint():
     """Compatible endpoints keep a nested extra_body retention untouched."""
-    from agent.codex_runtime import _sanitize_consumer_codex_request
+    from agent.responses_stream import _sanitize_consumer_codex_request
 
     agent = SimpleNamespace(_is_codex_backend=lambda: False)
     request = {
@@ -587,7 +587,7 @@ def test_wire_guard_scopes_retention_drop_by_real_endpoint(
     built on each base URL, so a change to the hostname/path predicate that
     widened the drop onto retention-supporting hosts would fail here.
     """
-    from agent.codex_runtime import _sanitize_consumer_codex_request
+    from agent.responses_stream import _sanitize_consumer_codex_request
 
     _patch_agent_bootstrap(monkeypatch)
     agent = run_agent.AIAgent(
@@ -656,7 +656,7 @@ def test_run_codex_stream_returns_collected_items_when_stream_ends_without_termi
 
 
 def test_consume_codex_stream_routes_commentary_phase_deltas_to_reasoning(monkeypatch):
-    from agent.codex_runtime import _consume_codex_event_stream
+    from agent.responses_stream import _consume_codex_event_stream
 
     commentary_item = SimpleNamespace(
         type="message",
@@ -709,7 +709,7 @@ def test_consume_codex_stream_collects_refusal_deltas_as_text(monkeypatch):
     some compatible backends) no output_item.done — without collecting the
     refusal the consumer sees zero usable content.
     """
-    from agent.codex_runtime import _consume_codex_event_stream
+    from agent.responses_stream import _consume_codex_event_stream
 
     response = _consume_codex_event_stream(
         _FakeCreateStream([
@@ -751,7 +751,7 @@ def test_extract_responses_message_text_reads_refusal_parts():
 
 
 def test_consume_codex_stream_separates_commentary_from_analysis(monkeypatch):
-    from agent.codex_runtime import _consume_codex_event_stream
+    from agent.responses_stream import _consume_codex_event_stream
 
     commentary_item = SimpleNamespace(
         type="message",
@@ -916,7 +916,7 @@ def test_run_codex_stream_returns_terminal_response_when_post_terminal_drain_fai
 
     agent.client = SimpleNamespace(responses=SimpleNamespace(create=_fake_create))
 
-    with caplog.at_level(logging.WARNING, logger="agent.codex_runtime"):
+    with caplog.at_level(logging.WARNING, logger="agent.responses_stream"):
         response = agent._run_codex_stream(_codex_request_kwargs())
 
     # Only ONE physical request was ever opened -- the drain failure did not
@@ -932,7 +932,7 @@ def test_run_codex_stream_skips_post_terminal_drain_without_socket(monkeypatch):
     open after completion can neither hang the turn nor discard the billed response."""
     import threading
 
-    from agent import codex_runtime
+    from agent import responses_stream
 
     agent = _build_agent(monkeypatch)
     message_item = SimpleNamespace(
@@ -976,7 +976,7 @@ def test_run_codex_stream_skips_post_terminal_drain_without_socket(monkeypatch):
         return _HeldOpenAfterTerminalStream()
 
     agent.client = SimpleNamespace(responses=SimpleNamespace(create=_fake_create))
-    monkeypatch.setattr(codex_runtime, "_stream_drain_timeout", lambda: 0.01)
+    monkeypatch.setattr(responses_stream, "_stream_drain_timeout", lambda: 0.01)
 
     response = agent._run_codex_stream(_codex_request_kwargs())
 
@@ -992,7 +992,7 @@ def test_run_codex_stream_owner_close_does_not_retry_raw_when_managed_close_rais
     """A managed close that already closes the provider must not trigger a second raw close."""
     import threading
 
-    from agent import codex_runtime
+    from agent import responses_stream
     from agent import relay_llm
 
     agent = _build_agent(monkeypatch)
@@ -1040,7 +1040,7 @@ def test_run_codex_stream_owner_close_does_not_retry_raw_when_managed_close_rais
 
     agent.client = SimpleNamespace(responses=SimpleNamespace(create=lambda **kwargs: _HeldOpenRawStream()))
     monkeypatch.setattr(relay_llm, "stream", _ManagedWrapper)
-    monkeypatch.setattr(codex_runtime, "_stream_drain_timeout", lambda: 0.01)
+    monkeypatch.setattr(responses_stream, "_stream_drain_timeout", lambda: 0.01)
 
     response = agent._run_codex_stream(_codex_request_kwargs())
 
@@ -1052,7 +1052,7 @@ def test_run_codex_stream_post_terminal_timeout_keeps_close_on_reader_thread(mon
     """The timeout thread may shutdown the socket, but only the reader thread may release its FD."""
     import threading
 
-    from agent import codex_runtime
+    from agent import responses_stream
 
     agent = _build_agent(monkeypatch)
     owner = threading.current_thread().name
@@ -1103,7 +1103,7 @@ def test_run_codex_stream_post_terminal_timeout_keeps_close_on_reader_thread(mon
     agent.client = SimpleNamespace(
         responses=SimpleNamespace(create=lambda **_kwargs: _HeldOpenAfterTerminalStream())
     )
-    monkeypatch.setattr(codex_runtime, "_stream_drain_timeout", lambda: 0.01)
+    monkeypatch.setattr(responses_stream, "_stream_drain_timeout", lambda: 0.01)
 
     response = agent._run_codex_stream(_codex_request_kwargs())
 
@@ -1120,7 +1120,7 @@ def test_run_codex_stream_post_terminal_clean_drain_never_shutdowns(monkeypatch)
     """A provider that closes inside the budget must stay on the ordinary owner-thread path."""
     import threading
 
-    from agent import codex_runtime
+    from agent import responses_stream
 
     agent = _build_agent(monkeypatch)
     socket_calls = []
@@ -1161,7 +1161,7 @@ def test_run_codex_stream_post_terminal_clean_drain_never_shutdowns(monkeypatch)
             close_threads.append(threading.current_thread().name)
 
     agent.client = SimpleNamespace(responses=SimpleNamespace(create=lambda **_kwargs: _ClosingStream()))
-    monkeypatch.setattr(codex_runtime, "_stream_drain_timeout", lambda: 1.0)
+    monkeypatch.setattr(responses_stream, "_stream_drain_timeout", lambda: 1.0)
 
     response = agent._run_codex_stream(_codex_request_kwargs())
 
@@ -1892,32 +1892,6 @@ def test_interim_commentary_is_not_marked_already_streamed_without_callbacks(mon
     }
 
 
-def test_app_server_bridge_commentary_then_final_agent_messages_are_each_already_streamed(monkeypatch):
-    """#74248 boundary 2: codex app-server emits commentary deltas + completed, then final deltas +
-    completed. The completed final must compare against ITS OWN deltas, not "commentary + final", or
-    it is re-delivered with already_streamed=False and the gateway posts a second copy."""
-    from agent.codex_runtime import make_codex_app_server_event_bridge
-
-    agent = _build_agent(monkeypatch)
-    agent.stream_delta_callback = lambda text: None
-    deliveries = []
-    agent.interim_assistant_callback = lambda text, *, already_streamed=False: deliveries.append(
-        (text, already_streamed)
-    )
-    on_event = make_codex_app_server_event_bridge(agent)
-
-    def _agent_message(item_id, text, phase):
-        on_event({"method": "item/agentMessage/delta", "params": {"itemId": item_id, "delta": text}})
-        on_event({"method": "item/completed", "params": {
-            "item": {"id": item_id, "type": "agentMessage", "text": text, "phase": phase}}})
-
-    _agent_message("m1", "Checking the config.", "commentary")
-    _agent_message("m2", "Native compaction is active.", "final_answer")
-
-    assert deliveries == [("Checking the config.", True), ("Native compaction is active.", True)]
-    assert agent._current_streamed_assistant_text == ""
-
-
 def test_interim_content_was_streamed_matches_prefix_not_exact(monkeypatch):
     """_interim_content_was_streamed should return True when the streamed text
     is a PREFIX of the final content (trailing delta added after stream, or
@@ -2272,7 +2246,7 @@ def test_duplicate_detection_uses_commentary_when_hidden_reasoning_changes(monke
 
 def test_consume_codex_stream_separates_reasoning_summary_parts():
     """summary_index is the part boundary; the wire sends no separator itself."""
-    from agent.codex_runtime import _consume_codex_event_stream
+    from agent.responses_stream import _consume_codex_event_stream
 
     reasoning_streamed = []
 
@@ -2310,7 +2284,7 @@ def test_consume_codex_stream_separates_reasoning_summary_parts():
 
 def test_consume_codex_stream_leaves_unindexed_reasoning_untouched():
     """Streams with no summary_index (plain reasoning_text) must not gain breaks."""
-    from agent.codex_runtime import _consume_codex_event_stream
+    from agent.responses_stream import _consume_codex_event_stream
 
     reasoning_streamed = []
 
