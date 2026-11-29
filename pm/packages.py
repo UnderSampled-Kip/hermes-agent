@@ -85,6 +85,26 @@ class BinaryPackage(Package):
     def stage(self, store: Store, staged: Path, version: str, target: str) -> None:
         if self.flatten:
             flatten_single_dir(staged)
+        self._relocate_missing_loader(staged, target)
+
+    def _relocate_missing_loader(self, staged: Path, target: str) -> None:
+        """Non-FHS hosts (Guix/NixOS): point a staged glibc binary whose ELF loader does not exist on this host at the
+        host's own loader, BEFORE verification and publication (so the recorded tree digest covers the bytes that run on this
+        host, like the ARM64 VC-runtime drop in Python.stage). Runs at stage time rather than in repair_staged_verification
+        because Python's verify() does not exec-probe and would never reach a repair. A genuine no-op unless an interpreter is
+        actually missing, and only for the native glibc Linux target (cross-target stages are untouched). If relocation is
+        needed but cannot complete, the install FAILS here: nothing is published and no fact is recorded."""
+        if target != current_target() or not target.startswith("linux") or target.endswith(("-musl", "-bionic")):
+            return
+        from pm.loader_relocate import LoaderRelocationError, relocate_staged_binaries
+
+        try:
+            count = relocate_staged_binaries(staged)
+        except LoaderRelocationError as exc:
+            raise InstallError(self.name, f"cannot run on this host: {exc}",
+                               "install patchelf into the PM process PATH, or see `hermes pm doctor`") from exc
+        if count:
+            logging.getLogger(__name__).info("%s: relocated %d staged binary(ies) onto the host ELF loader", self.name, count)
 
     def binary(self, entry: Path, target: str) -> Optional[Path]:
         rel = self._rel(target)
@@ -99,6 +119,14 @@ class BinaryPackage(Package):
         reason = self._binary_reason(binary, entry, target) or self.native_abi_reason(target)
         if reason:
             return reason
+        if target == current_target() and target.startswith("linux") and not target.endswith(("-musl", "-bionic")):
+            from pm.loader_relocate import loader_missing_reason
+
+            # File evidence, no exec: also catches packages that do not probe (Python), so doctor and an explicit
+            # `hermes pm install` see an entry the host cannot start and re-stage it through stage().
+            reason = loader_missing_reason(binary)
+            if reason:
+                return reason
         if not self.probe_version or target != current_target():
             return ""
         try:
