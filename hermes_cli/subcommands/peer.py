@@ -266,12 +266,16 @@ def _peer_run_durability(base: str, key: str) -> bool | None:
     return bool(contract.get("durable"))
 
 
-def _peer_failure(peer_name: str, exc: Exception) -> int:
+def _peer_failure(peer_name: str, exc: Exception, profile: str | None = None) -> int:
     """Print a peer HTTP rejection or transport failure to stderr; always exit 1."""
     if isinstance(exc, urllib.error.HTTPError):
         detail = _http_error_detail(exc)
         print(f"Peer '{peer_name}' rejected the request (HTTP {exc.code}): {detail}",
               file=sys.stderr)
+        if exc.code == 401 and not profile:
+            # A multiplexed peer keeps a key per agent, and the bare target is its root gateway.
+            print(f"If this key belongs to one agent on that peer, name it: {peer_name}/<agent>",
+                  file=sys.stderr)
     else:
         print(f"Could not reach peer '{peer_name}': {sanitize_display_text(str(exc))}", file=sys.stderr)
     return 1
@@ -350,7 +354,7 @@ def _peer_run_ctl(args, action: str, peer_name: str, profile: str | None, base: 
             f"{base}/v1/runs/{urllib.parse.quote(run_id, safe='')}" + ("/stop" if stop else ""),
             key, method="POST" if stop else "GET", body={} if stop else None)
     except (urllib.error.URLError, TimeoutError, OSError, RuntimeError) as exc:
-        return _peer_failure(peer_name, exc)
+        return _peer_failure(peer_name, exc, profile)
     if getattr(args, "json", False):
         print(json.dumps({"peer": peer_name, "profile": profile, **result}))
         return 0
@@ -391,7 +395,7 @@ def _peer_run(args, message: str, peer_name: str, profile: str | None, base: str
             body=_turn_body(message, message_key="input", session_id=session_id),
             headers={"Idempotency-Key": idempotency_key})
     except (urllib.error.URLError, TimeoutError, OSError, RuntimeError) as exc:
-        return _peer_failure(peer_name, exc)
+        return _peer_failure(peer_name, exc, profile)
     run_id = str(result.get("run_id") or "")
     if not run_id:
         print(f"Peer '{peer_name}' did not return a run ID.", file=sys.stderr)
@@ -429,7 +433,7 @@ def _peer_dm(args, message: str, peer_name: str, profile: str | None, base: str,
                   "and will be answered there. The reply cannot come back on this call. Do NOT resend.",
                   file=sys.stderr)
             return 1
-        return _peer_failure(peer_name, exc)
+        return _peer_failure(peer_name, exc, profile)
     if result.get("object") == "hermes.session.chat.queued":
         # The peer's Bot Chat is open in its Desktop and that turn outlasted the peer's wait: the
         # message is in the open chat and is answered there, so a resend would run it twice.
