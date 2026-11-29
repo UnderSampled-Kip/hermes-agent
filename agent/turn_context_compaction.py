@@ -130,18 +130,89 @@ def run_turn_start_compaction(
     agent: Any, *, messages: list[dict[str, Any]], system_message: Optional[str],
     active_system_prompt: Optional[str], conversation_history: Optional[list[dict[str, Any]]],
     current_turn_user_idx: int, user_message: Any, effective_task_id: str,
+    requested: Optional[dict[str, Any]] = None,
 ) -> CompactionOutcome:
-    """Idle compaction, preflight compression (or the uncompressed guard), then the cold-cache prune."""
+    """Requested compaction (a ``pre_llm_call`` ``compact`` directive), else idle compaction, preflight compression
+    (or the uncompressed guard), then the cold-cache prune."""
     out = CompactionOutcome(
         messages=messages, active_system_prompt=active_system_prompt,
         conversation_history=conversation_history, current_turn_user_idx=current_turn_user_idx,
     )
-    _idle_compaction(agent, out, system_message, user_message, effective_task_id)
+    if not (requested is not None
+            and _requested_compaction(agent, out, system_message, user_message, effective_task_id, requested)):
+        _idle_compaction(agent, out, system_message, user_message, effective_task_id)
     _preflight_compression(agent, out, system_message, user_message, effective_task_id)
     from agent.turn_proactive_prune import turn_start_cold_prune
 
     turn_start_cold_prune(agent, out, effective_task_id)
     return out
+
+
+REQUESTED_COMPACTION_TRIGGER = "plugin_request"
+
+
+def _requested_compaction(
+    agent: Any, out: CompactionOutcome, system_message: Optional[str], user_message: Any,
+    effective_task_id: str, request: dict[str, Any],
+) -> bool:
+    """A plugin asked for compaction at this turn's start (``{"compact": {"reason", "min_tokens"}}`` from
+    ``pre_llm_call``). It is an automatic trigger like idle compaction, so the same gates apply: compression disabled
+    or ``compression.auto: off`` skips it; ``_compress_context`` keeps the summary-failure cooldown and breakers, and a
+    native runtime starts its own compactor only when Hermes owns the trigger (``compression.auto: hermes``). The
+    request is also skipped below ``min_tokens`` (default: the size compaction would shrink the thread to). True
+    when the transcript was actually compacted; every outcome is logged."""
+    from agent import turn_context as _tc
+    from agent.auto_compaction import policy_for
+
+    reason = str(request.get("reason") or "").strip()
+    sid = agent.session_id or "none"
+    if not agent.compression_enabled or policy_for(agent).mode == "off":
+        logger.info("Requested compaction skipped: compression is off (session %s, reason %r)", sid, reason)
+        return False
+    messages = out.messages
+    if not messages:
+        return False
+    _compressor = agent.context_compressor
+    tokens = _tc._preflight_request_tokens(agent, messages, out.active_system_prompt or "")
+    floor = request.get("min_tokens")
+    if not isinstance(floor, int) or isinstance(floor, bool) or floor <= 0:
+        floor = int(_compressor.threshold_tokens * _compressor.summary_target_ratio)
+    if tokens <= floor:
+        logger.info("Requested compaction skipped: ~%s tokens <= %s floor (session %s, reason %r)",
+                    f"{tokens:,}", f"{floor:,}", sid, reason)
+        return False
+    logger.info("Requested compaction: ~%s tokens (floor %s), reason %r (session %s)",
+                f"{tokens:,}", f"{floor:,}", reason, sid)
+    status = automatic_compaction_status_message(
+        _compressor, phase="requested",
+        default_message=REQUESTED_COMPACTION_STATUS_TEMPLATE.format(
+            reason=reason or "requested by a plugin", tokens=tokens),
+        approx_tokens=tokens, reason=reason, model=agent.model,
+    )
+    if status:
+        agent._emit_status(status)
+    agent._native_compaction_committed_preflight = False
+    out.messages, out.active_system_prompt = agent._compress_context(
+        messages, system_message, approx_tokens=tokens, task_id=effective_task_id,
+        trigger=REQUESTED_COMPACTION_TRIGGER,
+    )
+    if getattr(agent, "_native_compaction_committed_preflight", False) is True:
+        # A native runtime compacted its own session; the host mirror is intentionally unchanged, so the
+        # threshold preflight that follows must not re-judge it against the stale estimate (same latch as the
+        # preflight passes).
+        agent._native_compaction_committed_preflight = False
+        out.compressed = True
+        return True
+    if out.messages is messages:
+        return False
+    out.compressed = True
+    out.conversation_history = conversation_history_after_compression(agent, out.messages, out.conversation_history)
+    out.current_turn_user_idx = _reanchor(agent, out.messages, user_message)
+    _reset_retry_state_after_compaction(agent)
+    return True
+
+
+REQUESTED_COMPACTION_STATUS_TEMPLATE = "🗜️ Compacting context before this turn ({reason}; ~{tokens:,} tokens)"
 
 
 def idle_reference_timestamp(messages: list[Any], current_turn_user_idx: Optional[int]) -> Optional[float]:
