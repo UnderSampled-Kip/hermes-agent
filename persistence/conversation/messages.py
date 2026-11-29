@@ -983,6 +983,10 @@ class MessageRepository(Protocol):
         """Record a message of the conversation that happened outside any turn (what was said on a call) once as an ordinary ``role`` (``user`` or ``assistant``) row, keyed by ``observation_id`` (stored as ``metadata.observation_id``) over the compression lineage, with the guards of ``append_delegation_delivery``."""
         ...
 
+    def record_observed_message(self, session_id: SessionId, observation_id: str, role: str, content: str, metadata: Mapping[str, JsonValue]) -> tuple[MessageId, Optional[int]]:
+        """``append_observed_message``, also reporting the session's ``message_count`` just before this insert, read in the same writer transaction (``None`` when the row already existed), so a process that keeps a snapshot of the count can tell its own write from another process's."""
+        ...
+
     def replace_transcript(self, session_id: SessionId, messages: Sequence[NewMessage], mode: ReplaceMode, *, reject_active_turn_lease: bool = False) -> ReplaceResult:
         """Replace the live transcript with ``messages`` per ``mode`` in one transaction, counters reset to the replacement. With ``reject_active_turn_lease`` a live compression lock (``CompressionInProgress``) or live turn lease (``TurnLeaseLost``) refuses and a stale one is removed; a session ended by compression raises ``CompressionClosed``."""
         ...

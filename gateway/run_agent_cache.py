@@ -681,6 +681,35 @@ class GatewayAgentCacheMixin:
             # Legacy 3-tuple keeps its 3-element shape for callers indexing ``cached[2]``.
             _cache[session_key] = (cached[0], cached[1], _live) + (() if _snapshot_sid is None else (_snapshot_sid,))
 
+    async def append_observed_message(self, session_key: str, session_id: str, observation_id: str, role: str,
+                                      content: str, metadata: dict) -> int:
+        """Record a message said outside any turn (``persistence.messages.record_observed_message``, e.g. a call's spoken line)
+        and keep this process's cached agent valid for it: the coherence guard (#45966) is for OTHER processes'
+        writes, and this one's next turn reads the row from the transcript anyway (``load_transcript``; a native
+        runtime catches up on it). The cached count moves only by this one insert and only when it matched the count
+        the insert started from, so any other write still makes the guard rebuild."""
+        import asyncio
+        row_id, before = await asyncio.to_thread(
+            self._session_db.messages.record_observed_message, session_id, observation_id, role, content, metadata)
+        if before is not None:
+            self._advance_cached_message_count(session_key, session_id, before, before + 1)
+        return row_id
+
+    def _advance_cached_message_count(self, session_key: str, session_id: str, before: int, after: int) -> None:
+        from gateway.run import _AGENT_PENDING_SENTINEL
+        _cache_lock = getattr(self, "_agent_cache_lock", None)
+        _cache = getattr(self, "_agent_cache", None)
+        if not _cache_lock or _cache is None:
+            return
+        with _cache_lock:
+            cached = _cache.get(session_key)
+            if not (isinstance(cached, tuple) and len(cached) > 2 and cached[0] is not _AGENT_PENDING_SENTINEL):
+                return
+            snapshot_sid = cached[3] if len(cached) > 3 else None
+            if (snapshot_sid is not None and snapshot_sid != session_id) or cached[2] != before:
+                return  # another conversation, or the transcript already moved without this process: leave the guard to it
+            _cache[session_key] = (cached[0], cached[1], after) + tuple(cached[3:])
+
     def _set_pending_turn_sidecar_notes(self, session_key: str, notes: list[str]) -> None:
         """Stage per-turn must-deliver notes for the next agent run (one-shot)."""
         if not session_key or not notes:

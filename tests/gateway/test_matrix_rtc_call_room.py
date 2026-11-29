@@ -77,11 +77,22 @@ def test_a_native_runtime_gets_exactly_what_was_said_since_its_checkpoint_in_ord
 
 
 # ── the exchange: recorded in order, the delegated words become the turn's own message ─────────────────────────
+class _Runner:
+    """The gateway's own observed-row API (``GatewayAgentCacheMixin.append_observed_message``) over a real SessionDB."""
+
+    def __init__(self, db):
+        import threading
+        from gateway.run_agent_cache import GatewayAgentCacheMixin
+        self._session_db, self._agent_cache, self._agent_cache_lock = AsyncSessionDB(db), {}, threading.Lock()
+        self.session_store = SimpleNamespace(get_or_create_session=lambda source, touch_activity=False: SimpleNamespace(
+            session_id="s", session_key="agent:main:matrix:dm:" + source.chat_id))
+        self.append_observed_message = GatewayAgentCacheMixin.append_observed_message.__get__(self)
+        self._advance_cached_message_count = GatewayAgentCacheMixin._advance_cached_message_count.__get__(self)
+
+
 class _Adapter:
     def __init__(self, db):
-        self.gateway_runner = SimpleNamespace(
-            _session_db=AsyncSessionDB(db),
-            session_store=SimpleNamespace(get_or_create_session=lambda source, touch_activity=False: SimpleNamespace(session_id="s")))
+        self.gateway_runner = _Runner(db)
 
     async def _rtc_room_source(self, room_id):
         return SessionSource(platform=Platform.MATRIX, chat_id=room_id, chat_type="dm", user_id=PEER)
