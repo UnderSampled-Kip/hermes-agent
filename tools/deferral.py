@@ -534,14 +534,14 @@ _CONNECTIONS_HINT = (
 
 
 def _search_description(deferred_count: int, listing: Optional[str], listing_form: str,
-                        connections_granted: bool = False) -> str:
+                        connections_granted: bool = False, subject: str = "") -> str:
     """tool_search bridge description with the listing embedded (framing per ``listing_form``).
     ``connections_granted`` adds the one sentence that ties ``connectors__`` names to
     ``manage_connections``; without that tool in the session the sentence would name a tool
-    the model cannot call."""
+    the model cannot call. ``subject`` replaces the sentence saying what is searched."""
     desc = (
-        (f"Search {deferred_count} additional tools that are loaded on demand. "
-         if deferred_count else "Search remote connector tools (email, calendars, issue trackers, and more). ")
+        (subject or (f"Search {deferred_count} additional tools that are loaded on demand. "
+                     if deferred_count else "Search remote connector tools (email, calendars, issue trackers, and more). "))
         + "Send one keyword query per capability you need; returns matching tool names "
         f"and descriptions. Then `{TOOL_DESCRIBE_NAME}` loads schemas and `{TOOL_CALL_NAME}` "
         "invokes. Tools already in your tool list need no search."
@@ -566,15 +566,15 @@ def _search_description(deferred_count: int, listing: Optional[str], listing_for
     return desc + "\n\n" + listing
 
 
-def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
-                        listing_form: str = "", connections_granted: bool = False) -> list[dict[str, Any]]:
+def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None, listing_form: str = "",
+                        connections_granted: bool = False, subject: str = "") -> list[dict[str, Any]]:
     """Bridge tool schemas injected in place of deferred tools; kept short — every byte is paid
     every turn. ``listing`` is embedded in the tool_search description; per-tool forms say
     "skip search when you see the exact name", "groups" says search is mandatory."""
     return [
         _bridge_schema(
             TOOL_SEARCH_NAME,
-            _search_description(deferred_count, listing, listing_form, connections_granted),
+            _search_description(deferred_count, listing, listing_form, connections_granted, subject),
             {
                 "queries": {
                     "type": "array",

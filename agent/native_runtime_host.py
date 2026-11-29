@@ -47,6 +47,13 @@ class NativeRuntime(AgentRuntime):
     # "automatic": only automatic attempts arm, on any failure (unavailable, abort, failed, no-op).
     # "failures": failed outcomes arm whether forced or not; an abort (raised) never does.
     compaction_cooldown: str = "automatic"
+    # The runtime defers tool schemas itself (Claude Code's ToolSearch): ``NativeHost.tool_catalog`` lists every tool
+    # the session reaches, the ones Tool Search keeps behind ``tool_call`` included, under its own name and schema, so
+    # the runtime's own permission rules can name each one. Policy is unchanged (``agent.transports.dynamic_tools``).
+    direct_tools: bool = False
+    # With ``direct_tools``: the runtime cannot change its list once a session started (Codex's ``dynamicTools``). The
+    # catalog then keeps the bridge for tools that arrive later, and defers the curated cold tools.
+    fixed_tools: bool = False
 
     def run_native_turn(self, host: "NativeHost", *, user_message: Any, original_user_message: Any,
                         messages: list[dict[str, Any]], effective_task_id: str, should_review_memory: bool = False,
@@ -338,10 +345,19 @@ class NativeHost:
         return current
 
     # -- host tools ---------------------------------------------------------------------------------------------
-    def tool_catalog(self) -> tuple[list[dict], dict[str, str], str]:
-        """(wire schemas, wire name -> Hermes name, fingerprint) of the tools this session authorizes."""
+    def tool_catalog(self, *, direct: Optional[bool] = None,
+                     defer: bool = True) -> tuple[list[dict], dict[str, str], str]:
+        """(wire schemas, wire name -> Hermes name, fingerprint) of the tools this session authorizes. ``direct=False``:
+        the ordinary catalog, whatever the runtime opted into (a thread that predates it). ``defer=False``: a fixed
+        catalog with nothing deferred, for a route that could not find a deferred tool again."""
         from agent.transports.dynamic_tools import tool_catalog
-        return tool_catalog(self._agent)
+        direct = self._direct if direct is None else direct
+        return tool_catalog(self._agent, direct=direct, defer=defer,
+                            fixed=direct and bool(getattr(self._runtime, "fixed_tools", False)))
+
+    @property
+    def _direct(self) -> bool:
+        return bool(getattr(self._runtime, "direct_tools", False))
 
     def execute_tool(self, names: dict[str, str], messages: list[dict], task_id: str, wire_name: Any,
                      arguments: Any, call_id: Any, projected: list[dict], *,
@@ -352,13 +368,13 @@ class NativeHost:
         assistant row opening the call (``agent.transports.dynamic_tools.execute``)."""
         from agent.transports.dynamic_tools import execute
         return execute(self._agent, names, messages, task_id, wire_name, arguments, call_id, projected=projected,
-                       before_dispatch=before_dispatch, open_call=open_call)
+                       before_dispatch=before_dispatch, open_call=open_call, direct=self._direct)
 
     def tool_retry_safe(self, names: dict[str, str], wire_name: Any) -> bool:
         """The session still authorizes ``wire_name`` and its registry entry is safe to re-run after a lost reply."""
-        from agent.transports.dynamic_tools import enabled_name
+        from agent.transports.dynamic_tools import authorized_name
         from tools.registry import registry
-        name = enabled_name(self._agent, names, wire_name)
+        name = authorized_name(self._agent, names, wire_name, direct=self._direct)
         entry = registry.get_entry(name) if name else None
         return entry is not None and entry.retry_safe
 
@@ -366,7 +382,7 @@ class NativeHost:
                                 call_id: Any) -> Any:
         """One registry call for native work whose launching turn ended (``ToolOutcome``; no transcript commit)."""
         from agent.transports.dynamic_tools import execute_background
-        return execute_background(self._agent, names, task_id, wire_name, arguments, call_id)
+        return execute_background(self._agent, names, task_id, wire_name, arguments, call_id, direct=self._direct)
 
     def history_seed(self, messages: list[dict], names: dict[str, str]) -> Any:
         """The transcript seed (``HistorySeed``: ``text``, ``omitted_before``) for a fresh native session."""
