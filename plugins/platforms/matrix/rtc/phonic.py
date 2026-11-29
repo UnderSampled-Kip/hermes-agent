@@ -37,7 +37,8 @@ Measured behaviour: ``PHONIC-RESEARCH.md`` §10.
   transcripts   caller: the word-by-word ``input_text`` between ``user_started_speaking`` and
                 ``user_finished_speaking``; voice: ``audio_chunk.text`` from ``assistant_started_speaking`` to
                 ``assistant_finished_speaking``, or ``interrupted_response.text`` (what was actually spoken).
-  opener        with a suggested opening Phonic writes its own welcome (``generate_welcome_message``); mid-call
+  opener        with a suggested opening, or on a resumed call (from the call so far, never the opening again), Phonic
+                writes its own welcome (``generate_welcome_message``); mid-call
                 silence gets one model-written poke after ``MIDCALL_POKE_S`` (a poke always speaks; measured).
   settings      the unified ``model`` / ``voice`` / ``speed`` become ``model`` / ``voice_id`` / ``audio_speed``;
                 ``rtc_voice_providers.phonic.extra_session`` passes straight into ``config`` (``voice_backend``: which
@@ -264,7 +265,7 @@ class PhonicVoice:
         self.conversation_id = ""
 
     async def open(self, instructions: str, memory: str = "", opening: str = "", offer_sdp: str = "",
-                   welcome: bool = False) -> str:
+                   welcome: bool = False, resume: Optional[str] = None) -> str:
         key = self._api_key()
         if not key:
             raise PhonicError("no PHONIC_API_KEY in Hermes's environment")
@@ -275,8 +276,9 @@ class PhonicVoice:
         await self._send(config_message(model=self.model, voice=self.voice, speed=self.speed, poke_s=self.poke_s,
                                         extra_session=self.extra_session,
                                         instructions=instructions,
-                                        startup=startup_text(memory, opening, missing=welcome),
-                                        opening=self.opener if opening or welcome else "none"))
+                                        startup=startup_text(memory, opening, missing=welcome, resume=resume),
+                                        # resumed: it greets the caller back, written from the call so far
+                                        opening=self.opener if opening or welcome or resume is not None else "none"))
         while True:  # the first answer is readiness or a refusal
             message = await asyncio.wait_for(self._receive(), 15)
             if message is None:

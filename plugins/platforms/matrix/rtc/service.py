@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 
 from . import protocol as p
 from .consumer import ConsumerSession, ConsumerTimeout, launch_subprocess
+from .voice_backend import RESUME_LINES, resume_transcript
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +175,10 @@ class Call:
     memory: str = ""
     opening: str = ""
     brief: str = "none"  # kip | timeout | turn_failed | turn_without_brief | none
+    # The call's transcript, every voice session's, as (role, text): a caller who drops and comes back to the same call
+    # gets a new voice session, which carries on from it (``voice_backend.resume_transcript``) instead of opening again.
+    said: list = field(default_factory=list)
+    voice_sessions: int = 0  # voice sessions opened for this call
     answers: dict[str, str] = field(default_factory=dict)  # a delegation's latest answer text, by request
     voice_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     own_identity: str = ""
@@ -589,6 +594,7 @@ class MatrixRTCService:
         if not text:
             return False
         call.brief = "kip_late"
+        call.memory = str(memory or "")[:MAX_MEMORY_CHARS]  # a later voice session of this call keeps it
         self._spawn(call, call.direct.thinking(f"{LATE_BRIEF}\n\n{text}"))
         return True
 
@@ -858,9 +864,12 @@ class MatrixRTCService:
                 await self._send_consumer(call, {"type": "answer", "error": "voice session not opened"})
                 return
             try:
+                # A later session of the same call (the caller dropped and came back): the call so far, not the opening
+                # (2026-11-26 19:14:40: a fresh session replayed Kip's opening word for word, with none of the call).
+                resume = resume_transcript(call.said) if call.voice_sessions else None
                 answer = await direct.open(self._voice_instructions(call), memory=call.memory, opening=call.opening,
                                            welcome=call.brief in UNBRIEFED,
-                                           offer_sdp=offer_sdp)
+                                           offer_sdp=offer_sdp, resume=resume)
             except Exception as exc:
                 logger.warning("Matrix RTC: voice session for %s not opened: %s", call.call_id, _safe(exc))
                 with contextlib.suppress(Exception):
@@ -870,6 +879,10 @@ class MatrixRTCService:
         if consumer is not call.consumer or call.state not in {"calling", "active"}:
             await direct.close()
             return
+        call.voice_sessions += 1
+        if resume is not None:
+            logger.info("Matrix RTC: voice resumed for call %s (session %d, %d lines of the call so far)", call.call_id,
+                        call.voice_sessions, resume.count("\n") + 1 if resume else 0)
         call.direct = direct
         await self._send_consumer(call, {"type": "answer", "sdp": answer})
         self._spawn(call, self._direct_events(call, direct))
@@ -908,7 +921,12 @@ class MatrixRTCService:
                 if event["type"] == "delegation":  # the room's session takes its turn (on the caller's latest words)
                     await self._handoff(call, (event.get("text") or "")[:4000], event["id"][:200],
                                         quick=bool(event.get("quick")))
-                elif event["type"] == "transcript" and self.dispatch_authorized(call.room_id):
+                elif event["type"] == "transcript":
+                    if str(event.get("text") or "").strip():
+                        call.said.append((event.get("role"), str(event["text"])[:2000]))
+                        del call.said[:-RESUME_LINES]
+                    if not self.dispatch_authorized(call.room_id):
+                        continue
                     heard += 1
                     await self.host._rtc_record_utterance(call.room_id, call.call_id, event["role"], event["text"][:8000],
                                                           event.get("id") or f"d{heard}")

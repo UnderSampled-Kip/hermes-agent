@@ -135,7 +135,7 @@ class _FakeDirect:
 
     MEDIA = "webrtc"
 
-    async def open(self, instructions, memory="", opening="", offer_sdp="", welcome=False):
+    async def open(self, instructions, memory="", opening="", offer_sdp="", welcome=False, resume=None):
         self.offer, self.memory, self.opening = offer_sdp, memory, opening
         return "v=0 answer"
 
