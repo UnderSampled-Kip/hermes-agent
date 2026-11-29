@@ -1815,7 +1815,11 @@ class GatewayInboundMixin(
         message_text = self._prepend_inbound_media_file_notes(
             message_text, audio_file_paths, video_paths, self._inbound_original_names(event))
         message_text = self._prepend_inbound_document_notes(event, message_text)
-        return self._prepend_inbound_reply_context(event, source, f"{message_text}{attached}")
+        message_text = self._prepend_inbound_reply_context(event, source, f"{message_text}{attached}")
+        if (getattr(event, "metadata", None) or {}).get("edits_message_id"):
+            # An edit names the message it changes in the origin block, as it would mid-turn.
+            message_text = self._message_origin_header(event) + message_text
+        return message_text
 
     async def _prepare_profile_scoped_inbound_message_text(
         self, *, event: MessageEvent, source: SessionSource, history: list[dict[str, Any]],

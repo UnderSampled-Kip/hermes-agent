@@ -83,6 +83,7 @@ from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitiz
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
 from plugins.platforms.matrix.adapter_catch_up import CatchUpRateLimited, MatrixCatchUp, resolve_catch_up_window
 from plugins.platforms.matrix.adapter_sync import _is_permanent_matrix_auth_error
+from plugins.platforms.matrix.edits import MatrixEditMixin
 from plugins.platforms.matrix.reactions import MatrixReactionMixin
 from plugins.platforms.matrix.reply_context import MatrixReplyContextMixin
 from plugins.platforms.matrix.voice_mention import ParkedVoices, VoiceGate, has_voice_marker, is_voice_event
@@ -624,7 +625,7 @@ def ensure_matrix_deps() -> bool:
     return True
 
 
-class MatrixAdapter(MatrixReactionMixin, MatrixReplyContextMixin, BasePlatformAdapter):
+class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixin, BasePlatformAdapter):
     """Gateway adapter for Matrix (any homeserver)."""
     serial_receive_loop = True  # _sync_loop reads the next sync only after this sync's handlers return
     supports_code_blocks = True  # Matrix renders fenced code blocks (HTML/markdown)
@@ -1900,7 +1901,8 @@ class MatrixAdapter(MatrixReactionMixin, MatrixReplyContextMixin, BasePlatformAd
             source_content = content.serialize() if hasattr(content, "serialize") else {}
             msgtype = str(content.msgtype) if hasattr(content, "msgtype") else ""
         relates_to = source_content.get("m.relates_to", {})
-        if relates_to.get("rel_type") == "m.replace":  # skip edits
+        if relates_to.get("rel_type") == "m.replace":  # an author's edit: one new text showing the change
+            await self._handle_edit(room_id, sender, event_id, source_content, relates_to)
             return
         # m.notice is the conventional bot-response msgtype; ignoring it prevents bot-to-bot loops.
         if msgtype == "m.notice" and not self._process_notices:
@@ -2069,6 +2071,7 @@ class MatrixAdapter(MatrixReactionMixin, MatrixReplyContextMixin, BasePlatformAd
             room_id, sender, event_id, _normalize_matrix_bang_command(body), source_content, relates_to)
         if msg_event is None:
             return
+        self._note_edit_base(room_id, event_id, sender, source_content, msg_event.source.thread_id)
         if msg_event.message_type == MessageType.TEXT and self._text_batch_delay_seconds > 0:
             self._enqueue_text_event(msg_event)
         else:
