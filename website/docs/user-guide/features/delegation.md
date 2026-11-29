@@ -197,6 +197,8 @@ When an agent provides a `tasks` array in a session that can receive a later mes
 
 Results land **per completion unit** as each finishes. Set `delegation.independent_completions: false` to have the whole call return as one message instead. The model-facing `group` field and grouping guidance are only advertised while this option is on. Start a new session after changing it so the tool schema can reflect the setting without changing an existing conversation's cached prefix. Old calls containing `group` remain accepted; with the option off, the whole call returns together.
 
+A background worker's interim commentary goes up to its controller and wakes it. Set `delegation.worker_commentary_wakes: false` to keep commentary with the worker; its finals (questions included), approval asks and native background results still reach and wake the controller.
+
 When independent completions are enabled:
 
 - The schema marks `group` as required on every task, so the model states the delivery choice in each call instead of falling into per-task delivery by leaving a field out.
@@ -827,6 +829,7 @@ delegation:
   max_iterations: 250                       # Max turns per child (default: 250)
   # max_concurrent_children: 10             # Parallel children per batch (default: 10)
   # independent_completions: true           # false = a call returns as one message when all finish (default: independent completions)
+  # worker_commentary_wakes: true           # false = a worker's interim commentary neither reaches nor wakes its controller; finals, asks and results still do
   # gateway_mode: auto                      # auto | inline | background (see Messaging chats without interim messages)
   # worktree_isolation: false               # Give each child its own git worktree (see Worktree Isolation above)
   # max_spawn_depth: 1                      # Tree depth (floor 1, no ceiling, default 1 = flat). Raise to 2 to allow orchestrator children to spawn leaves; 3+ for deeper trees.

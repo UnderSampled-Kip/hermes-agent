@@ -13,7 +13,7 @@ import agent.agent_runtime as agent_runtime
 import tools.async_delegation as ledger
 import tools.delegate_tool_registry as registry
 import tools.delegate_worker as workers
-from tools.delegate_mail import flush_worker_events
+from tools.delegate_mail import WorkerLease, flush_worker_events
 from tools.delegate_tool import delegate_task
 from tools.process_registry import process_registry
 from tools.process_registry_notifications import format_process_notification
@@ -569,6 +569,33 @@ def test_a_native_background_result_goes_up_to_the_controller(one):
     said = one.said()
     assert published == [True]
     assert "t-7" in said[0]["text"] and said[0]["text"].endswith("ran the suite: 3 failed")
+
+
+@pytest.mark.parametrize("wakes", [True, False])
+def test_worker_commentary_wakes_gates_commentary_and_nothing_else(one, wakes):
+    """``delegation.worker_commentary_wakes: false``: commentary neither reaches nor wakes the controller. The final (a
+    question is just a final), the worker's approval route and its native background results still go up."""
+    seen = {}
+
+    def talking(child, _message):
+        lease = child._native_background_lease_factory()
+        seen["asks"] = isinstance(lease, WorkerLease) and lease.valid()
+        if child.interim_assistant_callback is not None:
+            child.interim_assistant_callback("reading the tree")
+        seen["published"] = child._native_background_publish(
+            {"kind": "agent_task", "task_id": "t-7", "text": "ran the suite: 3 failed", "task_status": "completed"})
+        return "Should I fix the parser too?"
+    cfg = {"max_iterations": 9, "max_spawn_depth": 3, "worker_commentary_wakes": wakes}
+    with patch("tools.delegate_tool._load_config", return_value=cfg):
+        one.spawn(talking)
+        events = one.events()
+        while not any("results" in e for e in events):
+            events += one.events()
+    mail = [e["text"] for e in _mail(events)]
+    assert any("reading the tree" in text for text in mail) is wakes
+    assert seen == {"asks": True, "published": True}
+    assert any(text.endswith("ran the suite: 3 failed") for text in mail)
+    assert next(e for e in events if "results" in e)["results"][0]["summary"] == "Should I fix the parser too?"
 
 
 def test_secrets_are_scrubbed_from_commentary_as_from_finals(one):

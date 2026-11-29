@@ -2,8 +2,10 @@
 
 Commentary and a native background result become ``worker_message`` events on the shared completion queue, held in memory
 for the one tick of whichever surface drains it, then delivered through ``send`` whether the controller is busy or not,
-so a crash can lose up to that tick. Finals and approvals keep their durable rows. A worker joined inside its controller's
-tool call has no mailbox: nothing could read it, and its final is that call's result.
+so a crash can lose up to that tick. Finals and approvals keep their durable rows. With
+``delegation.worker_commentary_wakes: false`` commentary is not mail: it neither reaches nor wakes the controller. A
+worker joined inside its controller's tool call has no mailbox: nothing could read it, and its final is that call's
+result.
 
 The same rules hold at every level. An event whose controller is itself a worker carries ``controller_worker``, and
 ``flush_worker_events`` takes it into that worker's running turn or a new turn on its live child. One with no process
@@ -25,10 +27,12 @@ _ROUTE_KEYS = ("session_key", "origin_ui_session_id", "origin_session_id", "pare
 def open_mailbox(child: Any, routing: dict[str, Any]) -> None:
     """Point this child's commentary and native background results at the session its final goes to."""
     from tools.async_delegation import _capture_routing_origin
+    from tools.delegate_tool_config import _get_worker_commentary_wakes
     child._delegate_mail_route = {**{key: routing.get(key) for key in _ROUTE_KEYS}, **_capture_routing_origin()}
     child._delegate_context = contextvars.copy_context()  # what a later wake of this worker runs in
-    child.show_commentary = True  # the user's display choice: a controller reads what was paid for
-    child.interim_assistant_callback = lambda text, already_streamed=False: post(child, text)
+    if _get_worker_commentary_wakes():  # off: commentary stays the worker's; its final, asks and results still go up
+        child.show_commentary = True  # the user's display choice: a controller reads what was paid for
+        child.interim_assistant_callback = lambda text, already_streamed=False: post(child, text)
     child._native_background_publish = lambda payload: post(child, payload.get("text"), about=_about(payload))
     child._native_background_lease_factory = lambda: WorkerLease(child)
 

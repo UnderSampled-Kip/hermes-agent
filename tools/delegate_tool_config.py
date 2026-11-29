@@ -121,6 +121,12 @@ def _get_independent_completions() -> bool:
     when the whole call is done."""
     return is_truthy_value(_load_config().get("independent_completions", True))
 
+def _get_worker_commentary_wakes() -> bool:
+    """delegation.worker_commentary_wakes (bool, default True): a background worker's interim commentary goes up to its
+    controller and wakes it. Off = only its finals (questions included), approval asks and native background results
+    do."""
+    return is_truthy_value(_load_config().get("worker_commentary_wakes"), default=True)
+
 # delegation.gateway_mode: "background" (alias "async") always detaches; "inline" joins in the turn; anything else is
 # "auto". Read from the gateway turn's own (profile-scoped) user config, not from this process's config.
 _GATEWAY_MODES = {"inline": True, "background": False, "async": False}
