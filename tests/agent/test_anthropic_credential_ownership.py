@@ -84,13 +84,14 @@ def test_first_request_client_sends_the_explicit_launch_key(home, monkeypatch):
     assert agent.api_key == agent._anthropic_api_key == EXPLICIT
 
 
-def test_ambient_key_still_follows_the_resolver_without_a_launch_key(home, monkeypatch):
-    """Control: a session that never bound an explicit key keeps adopting the resolver's answer."""
+def test_ambient_static_key_is_not_replaced_by_the_resolver_without_a_launch_key(home, monkeypatch):
+    """A session's static API key is never swapped for whatever the resolver finds now (refresh is OAuth -> newer
+    OAuth only), with or without a launch key."""
     agent = _agent(EXPLICIT)
     monkeypatch.setenv("ANTHROPIC_API_KEY", ENV_KEY)
     with patch("agent.anthropic_adapter.build_anthropic_client", return_value=MagicMock()):
         agent._create_request_anthropic_client(reason="anthropic_stream_request")
-    assert agent._anthropic_api_key == ENV_KEY
+    assert agent._anthropic_api_key == EXPLICIT
 
 
 def test_pool_swap_moves_the_compression_route_off_the_revoked_token(home):

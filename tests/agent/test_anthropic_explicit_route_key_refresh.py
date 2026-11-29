@@ -38,11 +38,11 @@ def test_explicit_api_key_not_replaced_by_global_oauth_token():
     assert agent.api_key == _API_KEY
 
 
-def test_without_explicit_key_global_refresh_still_applies():
+def test_without_explicit_key_a_static_key_is_still_not_swapped_for_oauth():
     agent = _agent(key="sk-ant-api03-old", explicit=None)
     changed, _ = _refresh(agent, _OAUTH)
-    assert changed is True
-    assert agent._anthropic_api_key == _OAUTH
+    assert changed is False
+    assert agent._anthropic_api_key == "sk-ant-api03-old"
 
 
 def test_explicit_oauth_token_still_rotates():

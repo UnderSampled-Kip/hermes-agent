@@ -42,25 +42,90 @@ def entry_identity(entry: Any) -> Optional[dict[str, Any]]:
 
 
 def agent_credential(agent: Any) -> Optional[dict[str, Any]]:
-    """Identity of the credential the agent's primary client dispatches with (main loop calls).
+    """Identity of the credential the agent's next main-loop request actually carries.
 
-    Uses the entry id Hermes already tracks for failure attribution (``_credential_pool_entry_id``), falling back to
-    matching the agent's key against its bound pool. Never raises."""
+    The lease is the entry id Hermes tracks for failure attribution (``_credential_pool_entry_id``); the dispatched
+    key is what the client sends (``dispatched_token``). They normally agree and the lease's identity is returned.
+    When the dispatched key is a different credential (another pool entry, or a key no entry holds), the returned
+    identity is the dispatched one, with ``"leased"`` naming the lease and ``"mismatch": True``, and a WARNING is
+    logged once per change (``check_dispatched_credential``). Never raises."""
     try:
-        pool = getattr(agent, "_credential_pool", None)
-        if pool is None:
-            return None
-        entry_id = getattr(agent, "_credential_pool_entry_id", None)
-        if not (isinstance(entry_id, str) and entry_id):
-            entry_id = pool.entry_id_for_api_key(getattr(agent, "api_key", None) or None)
-        if not entry_id:
-            return None
-        for entry in pool.entries():
-            if getattr(entry, "id", None) == entry_id:
-                return entry_identity(entry)
+        return _resolve_agent_credential(agent)[0]
     except Exception:
         logger.debug("credential identity for agent unavailable", exc_info=True)
     return None
+
+
+def dispatched_token(agent: Any) -> Optional[str]:
+    """The key the agent's primary client sends: the native Anthropic-messages client keeps its own copy, which a
+    refresh can change independently of ``api_key``."""
+    if getattr(agent, "api_mode", None) == "anthropic_messages":
+        native = getattr(agent, "_anthropic_api_key", None)
+        if isinstance(native, str) and native.strip():
+            return native.strip()
+    key = getattr(agent, "api_key", None)
+    return key.strip() if isinstance(key, str) and key.strip() else None
+
+
+def _digest(token: Optional[str]) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest() if token else ""
+
+
+def _resolve_agent_credential(agent: Any) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """``(identity, drift)``: drift is a human-readable description when the dispatched credential is not the
+    leased one in a way that changes who pays (another entry, or a static key replaced), else None. Memoized on the
+    agent per (lease, dispatched key) so the per-request check is a hash and a compare."""
+    pool = getattr(agent, "_credential_pool", None)
+    if pool is None:
+        return None, None
+    lease_id = getattr(agent, "_credential_pool_entry_id", None)
+    token = dispatched_token(agent)
+    if not (isinstance(lease_id, str) and lease_id):
+        lease_id = pool.entry_id_for_api_key(token)
+    memo_key = (lease_id or "", _digest(token))
+    memo = getattr(agent, "_credential_identity_memo", None)
+    if isinstance(memo, tuple) and len(memo) == 3 and memo[0] == memo_key:
+        return memo[1], memo[2]
+    entries = list(pool.entries())
+    leased = next((e for e in entries if getattr(e, "id", None) == lease_id), None) if lease_id else None
+    identity, drift = (entry_identity(leased) if leased is not None else None), None
+    if leased is not None and token and getattr(leased, "runtime_api_key", None) != token:
+        holders = [e for e in entries if getattr(e, "runtime_api_key", None) == token]
+        leased_identity = entry_identity(leased)
+        if len(holders) == 1:
+            identity = {**(entry_identity(holders[0]) or {}), "leased": leased_identity, "mismatch": True}
+            drift = (f"requests carry pool entry {holders[0].id} ({getattr(holders[0], 'auth_type', None)}) "
+                     f"instead of the leased entry {leased.id} ({getattr(leased, 'auth_type', None)})")
+        elif getattr(leased, "auth_type", None) != "oauth":
+            # A static key never rotates: anything else on the wire replaced it.
+            from agent.credential_pool import _normalize_pool_auth_type
+
+            inferred = _normalize_pool_auth_type(str(getattr(leased, "provider", "") or ""), token, None)
+            identity = {"id": None, "label": None, "auth_type": inferred if inferred == "oauth" else None,
+                        "source": "unpooled", "priority": None, "leased": leased_identity, "mismatch": True}
+            drift = (f"requests carry a credential outside the pool ({identity['auth_type'] or 'unknown type'}) "
+                     f"instead of the leased {getattr(leased, 'auth_type', None)} entry {leased.id}")
+        # A leased OAuth login whose token was refreshed outside the pool is the same grant: keep its identity.
+    agent._credential_identity_memo = (memo_key, identity, drift)
+    return identity, drift
+
+
+def check_dispatched_credential(agent: Any) -> Optional[dict[str, Any]]:
+    """Per-request guard: the dispatched credential's identity, logging a WARNING the first time requests stop
+    carrying the leased credential (so a silent swap of who pays cannot go unnoticed). Never raises."""
+    try:
+        identity, drift = _resolve_agent_credential(agent)
+        memo = getattr(agent, "_credential_identity_memo", None)
+        key = memo[0] if isinstance(memo, tuple) and memo else None
+        if drift and getattr(agent, "_credential_drift_warned", None) != key:
+            agent._credential_drift_warned = key
+            logger.warning("Credential mismatch on provider %s (session %s): %s",
+                           getattr(agent, "provider", None) or "?", getattr(agent, "session_id", None) or "none",
+                           drift)
+        return identity
+    except Exception:
+        logger.debug("dispatched credential check failed", exc_info=True)
+        return None
 
 
 def _client_token(client: Any) -> Optional[str]:
