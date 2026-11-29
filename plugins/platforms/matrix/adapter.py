@@ -2267,13 +2267,14 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
                 (rtc_protocol.DECLINE_EVENT, EventType.Class.MESSAGE, rtc.on_decline),
                 (rtc_protocol.KEYS_EVENT, EventType.Class.TO_DEVICE, rtc.on_keys)):
             client.add_event_handler(EventType.find(event_type, cls), queued(handler))
+        client.add_event_handler(EventType.ROOM_MEMBER, queued(rtc.on_room_member))  # room membership bounds a call
         logger.info("Matrix RTC: call control enabled")
 
     async def _handle_call_command(self, room_id: str, sender: str, body: str) -> None:
         from plugins.platforms.matrix.rtc.service import CallError
         match = _CALL_COMMAND.match(body)
         action = (match.group(1) or "status").lower() if match else "status"
-        if sender not in self._allowed_user_ids or self._is_ignored_sender(sender):
+        if not self._is_authorized_user(sender, room_id) or self._is_ignored_sender(sender):
             return
         try:
             if action in {"accept", "answer"}:

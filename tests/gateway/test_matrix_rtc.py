@@ -93,6 +93,9 @@ class _Host:
     async def _is_dm_room(self, room_id):
         return self._dm
 
+    async def _rtc_room_members(self, room_id):
+        return {ME, PEER}
+
     async def send(self, room_id, text):
         self.notices.append(text)
 
@@ -105,14 +108,20 @@ def _member_evt(sender, device, content=None, room=ROOM):
 
 
 @pytest.mark.asyncio
-async def test_unauthorized_or_non_dm_calls_never_ring():
-    for host, sender in ((_Host(), "@mallory:example.org"), (_Host(dm=False), PEER)):
-        svc = MatrixRTCService(host, RTCConfig(enabled=True))
-        await svc.on_notification(SimpleNamespace(room_id=ROOM, sender=sender, event_id="$n",
-                                                  content=p.notification_content("$m")))
-        assert svc.calls == {} and host.notices == []
-        with pytest.raises(CallError):
-            await svc.start_call(ROOM, requested_by=sender)
+async def test_unauthorized_calls_never_ring_but_authorized_ones_do_in_any_room():
+    host = _Host()
+    svc = MatrixRTCService(host, RTCConfig(enabled=True))
+    await svc.on_notification(SimpleNamespace(room_id=ROOM, sender="@mallory:example.org", event_id="$n",
+                                              content=p.notification_content("$m")))
+    assert svc.calls == {} and host.notices == []
+    with pytest.raises(CallError):
+        await svc.start_call(ROOM, requested_by="@mallory:example.org")
+    group = _Host(dm=False)  # a group room or a dedicated Element call room: same rule as a DM
+    svc = MatrixRTCService(group, RTCConfig(enabled=True, ring_timeout_s=60))
+    await svc.on_notification(SimpleNamespace(room_id=ROOM, sender=PEER, event_id="$n",
+                                              content=p.notification_content("$m")))
+    assert svc.status(ROOM)["state"] == "ringing" and group.notices
+    await svc.close()
 
 
 @pytest.mark.asyncio
@@ -132,9 +141,10 @@ async def test_media_key_requires_member_and_matching_olm_device():
     host = _Host()
     host._client.crypto = _Crypto({(PEER, "curve-good"): SimpleNamespace(device_id=PEER_DEV)})
     svc = MatrixRTCService(host, RTCConfig(enabled=True))
+    svc.joined[ROOM] = {ME, PEER}
     gateway, (reader, _writer) = await in_process_pair()
     call = svc.calls[ROOM] = __import__("plugins.platforms.matrix.rtc.service", fromlist=["Call"]).Call(
-        room_id=ROOM, peer_user=PEER, direction="incoming", state="active", consumer=gateway)
+        room_id=ROOM, controller=PEER, direction="incoming", state="active", consumer=gateway)
     key = p.keys_content(room_id=ROOM, user_id=PEER, device_id=PEER_DEV, index=0, key=b"k" * 32)
     evt = lambda sk: SimpleNamespace(sender=PEER, sender_key=sk, content=key)
     await svc.on_keys(evt("curve-good"))  # not yet a call member
@@ -194,7 +204,8 @@ async def test_matrix_2_0_key_binds_member_id_and_is_buffered_while_joining():
     host = _Host()
     host._client.crypto = _Crypto({(PEER, "curve"): SimpleNamespace(device_id=PEER_DEV)})
     svc = MatrixRTCService(host, RTCConfig(enabled=True))
-    call = svc.calls[ROOM] = Call(room_id=ROOM, peer_user=PEER, direction="incoming", state="joining")
+    svc.joined[ROOM] = {ME, PEER}
+    call = svc.calls[ROOM] = Call(room_id=ROOM, controller=PEER, direction="incoming", state="joining")
     content = p.rtc_membership_content(user_id=PEER, device_id=PEER_DEV, member_id="m-1", service_url="https://x/jwt")
     await svc.on_rtc_member_event(SimpleNamespace(room_id=ROOM, sender=PEER, content=content, event_id="$m",
                                                   timestamp=int(time.time() * 1000)))
@@ -393,25 +404,10 @@ async def test_double_accept_launches_one_consumer_and_hangup_closes_it():
 
 
 @pytest.mark.asyncio
-async def test_keys_and_presence_are_bound_to_the_peer_and_a_third_user_ends_the_call():
-    host, svc, consumers = _review_service()
-    await _ring(svc)
-    await svc.accept(ROOM, requested_by=PEER)
-    call = svc.calls[ROOM]
-    await svc.on_member_event(_member_evt(EVE, EVE_DEV))  # someone else joins the "DM" call
-    assert call.state == "ended" and "another user" in call.ended_reason
-    assert {(u, d) for u, d, _ in host._client.crypto.sent} == {(PEER, PEER_DEV)}
-    eve_key = p.keys_content(room_id=ROOM, user_id=EVE, device_id=EVE_DEV, index=0, key=b"E" * 32)
-    await svc.on_keys(SimpleNamespace(sender=EVE, sender_key=EVE_DEV, content=eve_key))
-    assert f"{EVE}:{EVE_DEV}" not in call.remote_keys
-    _end_tasks(svc)
-
-
-@pytest.mark.asyncio
-async def test_join_refuses_a_room_that_is_no_longer_a_private_dm():
+async def test_join_refuses_when_the_user_who_answered_left_the_room():
     host, svc, consumers = _review_service(host=_ReviewHost(members=(ME, PEER)))
     await _ring(svc)
-    host.room_members.add(EVE)  # someone joined the room between ring and answer
+    host.room_members.discard(PEER)  # left between ring and answer
     with pytest.raises(CallError):
         await svc.accept(ROOM, requested_by=PEER)
     assert not consumers
@@ -493,7 +489,7 @@ async def test_stale_matrix_2_0_membership_is_retracted_with_an_rtc_leave():
 async def test_matrix_2_0_keys_without_member_id_and_wrong_room_tokens_are_refused():
     host, svc, consumers = _review_service(mode="matrix_2_0")
     from plugins.platforms.matrix.rtc.service import Call
-    call = svc.calls[ROOM] = Call(room_id=ROOM, peer_user=PEER, direction="incoming", state="active")
+    call = svc.calls[ROOM] = Call(room_id=ROOM, controller=PEER, direction="incoming", state="active")
     content = p.rtc_membership_content(user_id=PEER, device_id=PEER_DEV, member_id="m-1", service_url="https://x/jwt")
     await svc.on_rtc_member_event(SimpleNamespace(room_id=ROOM, sender=PEER, content=content, event_id="$m",
                                                   timestamp=int(time.time() * 1000)))
@@ -561,7 +557,7 @@ async def test_consumers_never_launch_unsandboxed_unless_explicitly_allowed(monk
     for name in ("MATRIX_RTC_CONSUMER_SANDBOX", "MATRIX_RTC_CONSUMER_UNSANDBOXED"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("MATRIX_RTC_CONSUMER_COMMAND", "consumer --x")
-    call = S.Call(room_id=ROOM, peer_user=PEER, direction="incoming")
+    call = S.Call(room_id=ROOM, controller=PEER, direction="incoming")
     svc = S.MatrixRTCService(_ReviewHost(), S.RTCConfig.from_env({}))
     with pytest.raises(S.CallError, match="sandbox"):
         await svc._launch_consumer(call)
@@ -635,7 +631,7 @@ async def test_the_delayed_leave_is_cancelled_only_after_the_leave_was_sent():
             ops.append(action)
 
         svc._send_rtc_member, svc._update_delayed = send_rtc, delayed
-        call = svc.calls[ROOM] = Call(room_id=ROOM, peer_user=PEER, direction="incoming", state="active",
+        call = svc.calls[ROOM] = Call(room_id=ROOM, controller=PEER, direction="incoming", state="active",
                                       mode=p.MATRIX_2_0, member_id="m-1", published=True, delay_id="d-1")
         await svc._release(call)
         assert ops == expected  # a failed leave keeps the delayed leave armed, so the server still retracts us
