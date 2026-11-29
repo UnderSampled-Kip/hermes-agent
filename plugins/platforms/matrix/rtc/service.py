@@ -43,6 +43,7 @@ BRIEF_CAP_S = 30.0
 # profile and the voice's platform hint: ``agent.system_prompt.build_spoken_system_prompt``); Kip's brief rides as
 # startup data. A brief that failed or timed out (or a turn that ended without one) has the voice greet on its own.
 UNBRIEFED = frozenset({"turn_failed", "timeout", "turn_without_brief"})
+CALLER_LEFT = "caller_left"  # a waiting ring's caller left before Kip answered: nothing is picked up
 LATE_BRIEF = ("Your memory of this call has come through now (you picked up before it did). Use it from here on; "
               "don't announce it.")
 MAX_MEMORY_CHARS = 6000
@@ -199,6 +200,8 @@ class MatrixRTCService:
         self._direct_factory: Optional[Callable[[], Any]] = None  # tests: a fake direct voice session
         self._briefs: dict[str, asyncio.Future] = {}  # room -> the ring waiting for Kip's call-start brief
         self._ring_in_hand: set[str] = set()  # rooms whose waiting ring a turn has taken up (``ring_turn_started``)
+        self._ring_callers: dict[str, str] = {}  # room -> whose call the waiting ring is
+        self._missed: dict[str, float] = {}  # room -> when the caller of a waiting ring left (monotonic), unanswered
         self._http = http
         self.calls: dict[str, Call] = {}
         self.members: dict[str, dict[tuple[str, str], p.Membership]] = {}
@@ -364,6 +367,8 @@ class MatrixRTCService:
                         room_id, parsed.mode, "active" if parsed.active() else "expired")
         for member in gone:
             self._auto_suppressed.get(room_id, set()).discard((member.user_id, member.device_id, member.livekit_identity))
+        if gone and parsed is None:
+            self._caller_left_ring(room_id)
         if parsed is not None and parsed.active() and parsed.user_id in self.config.auto_accept_users:
             self._schedule_auto_join(room_id, parsed)
         call = self.calls.get(room_id)
@@ -511,6 +516,8 @@ class MatrixRTCService:
             return "", "", "none"
         waiting = self._briefs[room_id] = asyncio.get_running_loop().create_future()
         self._ring_in_hand.discard(room_id)
+        self._ring_callers[room_id] = user_id
+        self._missed.pop(room_id, None)
         started = asyncio.get_running_loop().time()
         try:
             await wake(room_id, user_id)
@@ -530,8 +537,38 @@ class MatrixRTCService:
         finally:
             self._briefs.pop(room_id, None)
             self._ring_in_hand.discard(room_id)
+            self._ring_callers.pop(room_id, None)
+        if brief == CALLER_LEFT:
+            logger.info("Matrix RTC: not answering %s: the caller left before Kip answered", room_id)
+            return None
         logger.info("Matrix RTC: answering %s with brief status %s", room_id, brief)
         return memory, opening, brief
+
+    def _caller_left_ring(self, room_id: str) -> None:
+        """The caller of a ring still waiting for Kip's brief has no call membership left: the wait and the pickup are
+        cancelled, and Kip's later answer is told why (2026-11-26 18:14:54: the caller left 0.8 s after joining; the
+        gateway went on waiting, and Kip's answer at 18:15:05 reported "answering")."""
+        waiting = self._briefs.get(room_id)
+        caller = self._ring_callers.get(room_id)
+        if waiting is None or waiting.done() or not caller:
+            return
+        if any(m.user_id == caller and m.active() for m in self.members.get(room_id, {}).values()):
+            return  # another of their devices is still in the call
+        self._missed[room_id] = time.monotonic()
+        waiting.set_result(("", "", CALLER_LEFT))
+
+    def answer_refusal(self, room_id: str) -> str:
+        """Why ``matrix_call answer`` found nothing to answer in ``room_id``, for Kip (never a pickup claim)."""
+        left = self._missed.get(room_id)
+        if left is not None:
+            return (f"The caller left {max(0, round(time.monotonic() - left))} s ago, before you answered; the call was "
+                    "not picked up.")
+        return "No call is ringing for you to answer in this room."
+
+    def ring_waiting(self, room_id: str) -> bool:
+        """A ring in ``room_id`` is waiting for Kip's brief (it has not been answered yet)."""
+        waiting = self._briefs.get(room_id)
+        return waiting is not None and not waiting.done()
 
     def brief_answer(self, room_id: str, memory: str, opening: str) -> bool:
         """Kip's brief for the ring his turn is about (``matrix_call`` answer); False when no ring waits for one."""

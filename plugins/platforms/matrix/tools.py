@@ -214,22 +214,36 @@ def matrix_call(args, **kw) -> str:
             async def brief():  # the ring's waiting future belongs to the gateway loop
                 return rtc.brief_answer(room_id, memory, opening)
             if on_gateway_loop(brief):
-                result = {**(rtc.status(room_id) or {}), "state": "answering", "brief": "kip"}
+                # The waiting ring takes the brief and picks up now: only that, never fields of an earlier call's record
+                # (2026-11-26 18:15:05: call 1's ended record merged with "answering" read as a pickup that never was).
+                result = {"state": "answering", "direction": "incoming", "brief": "kip"}
             else:  # already picked up without the brief: the voice gets it now
                 async def late():
                     return rtc.late_brief(room_id, memory, opening)
                 if not on_gateway_loop(late):
-                    return tool_error("No call is ringing for you to answer in this room.")
+                    refusal = getattr(rtc, "answer_refusal", None)
+                    return tool_error(refusal(room_id) if callable(refusal)
+                                      else "No call is ringing for you to answer in this room.")
                 result = {**(rtc.status(room_id) or {}), "brief": "kip_late"}
         elif action == "hangup":  # the call's own turn ends it as Kip
             result = on_gateway_loop(lambda: rtc.hangup(room_id, requested_by=rtc.me[0] if own_call else peer))
         else:
             result = rtc.status(room_id) or {"state": "idle"}
+            waiting = getattr(rtc, "ring_waiting", None)
+            if callable(waiting) and waiting(room_id):  # a ring waiting for your brief is the current call
+                result = {"state": "ringing", "direction": "incoming", "brief": "waiting"}
+            elif result.get("state") == "ended":  # an earlier call's record is the previous call, not the current one
+                result = {"state": "idle", "previous_call": {k: result.get(k) for k in ("direction", "ended_reason")}}
+            refusal = getattr(rtc, "answer_refusal", None)
+            if result.get("state") == "idle" and callable(refusal) and "left" in refusal(room_id):
+                result["missed"] = refusal(room_id)
     except CallError as exc:
         return tool_error(str(exc))
     if isinstance(result, dict) and result.get("error") and "state" not in result:
         return tool_error(str(result["error"]))
-    return json.dumps({k: result.get(k) for k in ("state", "direction", "mode", "ended_reason", "brief")})
+    out = {k: result.get(k) for k in ("state", "direction", "mode", "ended_reason", "brief")}
+    out.update({k: result[k] for k in ("previous_call", "missed") if k in result})
+    return json.dumps(out)
 
 
 def register_tools(ctx) -> None:
