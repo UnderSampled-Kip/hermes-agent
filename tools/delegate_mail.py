@@ -29,7 +29,7 @@ def open_mailbox(child: Any, routing: dict[str, Any]) -> None:
     from tools.async_delegation import _capture_routing_origin
     from tools.delegate_tool_config import _get_worker_commentary_wakes
     child._delegate_mail_route = {**{key: routing.get(key) for key in _ROUTE_KEYS}, **_capture_routing_origin()}
-    child._delegate_context = contextvars.copy_context()  # what a later wake of this worker runs in
+    child._delegate_run_context = contextvars.copy_context()  # what a later wake of this worker runs in (``_delegate_context`` is the task brief)
     if _get_worker_commentary_wakes():  # off: commentary stays the worker's; its final, asks and results still go up
         child.show_commentary = True  # the user's display choice: a controller reads what was paid for
         child.interim_assistant_callback = lambda text, already_streamed=False: post(child, text)
@@ -104,7 +104,7 @@ def _take_all(queue: Any) -> list[dict]:
 def _context_of(worker: str) -> Optional[contextvars.Context]:
     """The scope a live controller runs in: its profile and session, whichever thread is ticking."""
     from tools.delegate_worker import live_agent
-    return getattr(live_agent(worker), "_delegate_context", None)
+    return getattr(live_agent(worker), "_delegate_run_context", None)
 
 
 def _deliver_to_worker(worker: str, events: list[dict], queue: Any) -> None:

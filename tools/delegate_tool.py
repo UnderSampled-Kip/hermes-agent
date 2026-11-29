@@ -240,7 +240,8 @@ def _build_child_agent(
     # (tools/delegate_worker.py, tools/delegate_tool_continue.py).
     subagent_id: Optional[str] = None,
     session_id: Optional[str] = None,
-    expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one refuses the turn
+    expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one moves it
+    worker_model: Optional[str] = None,  # the model it ran on, kept while its endpoint is unmoved
 ):
     """Build (don't run) a child AIAgent on the main thread. override_* (from delegation config) replace parent
     inheritance so children can run on a different provider:model pair. ``profile_home`` builds (and later runs,
@@ -280,24 +281,28 @@ def _build_child_agent(
     child_progress_cb = _build_child_progress_callback(
         task_index, goal, parent_agent, task_count, subagent_id=subagent_id, parent_id=parent_subagent_id,
         depth=max(0, child_depth - 1),  # 0 = first-level child for the UI
-        model=model or getattr(parent_agent, "model", None), toolsets=child_toolsets, session_ref=child_session_ref,
+        model=worker_model or model or getattr(parent_agent, "model", None), toolsets=child_toolsets,
+        session_ref=child_session_ref,
     )
     with delegated_profile_scope(profile_home):
-        rt = _resolve_child_runtime(
-            parent_agent, delegation_cfg, parent_api_key, model=model, override_provider=override_provider,
+        resolve = lambda chosen: _resolve_child_runtime(
+            parent_agent, delegation_cfg, parent_api_key, model=chosen, override_provider=override_provider,
             override_base_url=override_base_url, override_api_key=override_api_key, override_api_mode=override_api_mode,
             override_acp_command=override_acp_command,
             override_acp_args=override_acp_args,
             routing_cfg=routing_cfg, override_reasoning_effort=override_reasoning_effort,
         )
-        # A conversation cannot move: its transcript must not continue on another backend, nor another provider's key
-        # reach its endpoint. A worker row written before the digest carries the raw (provider, base_url).
-        if expect_endpoint is not None and tuple(expect_endpoint) not in (
-                endpoint_identity(rt["provider"], rt["base_url"]), (rt["provider"], rt["base_url"])):
-            raise ValueError(
-                f"Worker '{subagent_id}' ran on provider '{expect_endpoint[0]}', and its route now resolves to provider "
-                f"'{rt['provider']}' or a different endpoint, so its conversation cannot continue. Spawn a new worker."
-            )
+        rt = resolve(worker_model or model)
+        # A worker whose route moved continues on the live one, as a /model switch does: everything here (endpoint,
+        # key, pool) is resolved from the live route, and its old model name, which belongs to the old endpoint, gives
+        # way to the route's. Its transcript stays; the runtime re-seeds its native binding for the new route. A worker
+        # row written before the endpoint digest carries the raw (provider, base_url).
+        moved = expect_endpoint is not None and tuple(expect_endpoint) not in (
+            endpoint_identity(rt["provider"], rt["base_url"]), (rt["provider"], rt["base_url"]))
+        if moved:
+            if worker_model and worker_model != model:
+                rt = resolve(model)
+            logger.info("worker %s: route moved from %s to %s", subagent_id, expect_endpoint[0], rt["provider"])
         if override_service_tier:
             rt["service_tier"] = override_service_tier
         if override_request_overrides is not None:
@@ -389,6 +394,7 @@ def _build_child_agent(
         "model": getattr(child, "model", None) or model,
         "endpoint": list(endpoint_identity(rt["provider"], rt["base_url"])),  # a digest: the URL may carry a key
     }
+    child._delegate_route_moved = tuple(expect_endpoint) if moved else None  # the (provider, base_url) it moved off
     if child_pool is not None:
         child._credential_pool = child_pool
 

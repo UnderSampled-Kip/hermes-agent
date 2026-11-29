@@ -11,7 +11,9 @@ import pytest
 from agent import agent_runtime
 from agent.native_runtime_host import NativeRuntime
 from agent.runtime_turn_result import turn_result
-from tools.async_delegation import _DB_LOCK, _transaction
+from tests.fixtures.storage_seed import seed_session
+from tools.async_delegation import _DB_LOCK
+from tools.delegate_worker import _transaction
 from tools import async_delegation as ledger
 from tools.delegate_tool import delegate_task
 from tools.process_registry import process_registry
@@ -57,7 +59,7 @@ class Parent:
     prefill_messages, request_overrides = None, {}
 
     def __init__(self, db):
-        self._session_db, self.session_id, self._active_children = db, "parent-r", []
+        self._session_db, self.persistence, self.session_id, self._active_children = db, db, "parent-r", []
         self._active_children_lock = threading.Lock()
 
 
@@ -74,17 +76,16 @@ def result():
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setattr(ledger, "_db_path", lambda: tmp_path / "state.db")
     monkeypatch.setattr(agent_runtime._runtime_registry, "_providers", dict(agent_runtime._runtime_registry._providers))
     agent_runtime.register_runtime(FakeNative())
     FakeNative.turns = []
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session("parent-r", "cli")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "parent-r", "cli")
     creds = {"provider": "fake", "base_url": "http://localhost/v1", "api_key": "k", "api_mode": "fake_resume", "model": "m"}
-    with patch("tools.delegate_tool._load_config", return_value={"max_iterations": 3}), \
-            patch("tools.delegate_tool._resolve_delegation_credentials", return_value=creds), \
+    with patch("tools.delegate_tool_config._load_config", return_value={"max_iterations": 3}), \
+            patch("tools.delegate_tool_routes._resolve_delegation_credentials", return_value=creds), \
             patch("tools.delegate_tool._resolve_child_runtime", return_value={
                 "model": "m", "provider": "fake", "base_url": "http://localhost/v1", "api_key": "k", "api_mode": "fake_resume"}), \
             patch("tools.delegate_tool_dispatch._resolve_async_wake_sid", return_value=""), \
@@ -107,9 +108,9 @@ def test_a_native_worker_resumes_its_bound_session_after_a_restart_with_one_row_
     first, second = FakeNative.turns
     assert first[0] == second[0], "the same native conversation"
     assert second[1] == "what was it?", "only the new message"
-    rows = [m["content"] for m in world._session_db.get_messages_as_conversation(session_id)]
+    rows = [m.content for m in world._session_db.messages.read_conversation(session_id)]
     assert rows == ["remember the codeword", "turn 1", "what was it?", "turn 2"]
-    assert world._session_db.get_session(session_id)["ended_at"] is not None, "closed again: nothing is held"
+    assert world._session_db.sessions.get(session_id).ended_at is not None, "closed again: nothing is held"
 
 
 def test_an_ordinary_hermes_worker_carries_on_from_its_saved_transcript(world):
@@ -122,7 +123,7 @@ def test_an_ordinary_hermes_worker_carries_on_from_its_saved_transcript(world):
         return _mock_response(content=f"answer {len(requests)}")
     plain = {"model": "m", "provider": "custom", "base_url": "http://localhost/v1", "api_key": "k", "api_mode": "chat_completions"}
     with patch("tools.delegate_tool._resolve_child_runtime", return_value=plain), \
-            patch("tools.delegate_tool._resolve_delegation_credentials", return_value=plain), \
+            patch("tools.delegate_tool_routes._resolve_delegation_credentials", return_value=plain), \
             patch.object(AIAgent, "_interruptible_api_call", model), patch.object(AIAgent, "_interruptible_streaming_api_call", model), \
             patch("agent.process_bootstrap.OpenAI"):
         sid = json.loads(delegate_task(tasks=[{"goal": "remember the codeword"}], background=True, parent_agent=world))["subagent_ids"][0]

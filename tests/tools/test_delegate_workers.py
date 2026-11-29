@@ -15,9 +15,11 @@ import tools.delegate_tool_registry as registry
 import tools.delegate_worker as workers
 from tools.delegate_mail import WorkerLease, flush_worker_events
 from tools.delegate_tool import delegate_task
+from tools.delegate_tool_resumable import endpoint_identity
 from tools.process_registry import process_registry
 from tools.process_registry_notifications import format_process_notification
 from tools.registry import registry as tool_registry
+from tests.fixtures.storage_seed import seed_messages, seed_session
 
 
 class ScriptedRuntime(agent_runtime.AgentRuntime):
@@ -82,9 +84,9 @@ class ScriptedAgent:
         self._scripted_session, self.pending, self.stopped, self.on_closed, self.silent_for = object(), [], [], None, 0.0
         self.turn_running, self.heard = False, []
         self._session_db, self._active_children, self._active_children_lock = self.db, [], threading.Lock()
-        self._persist_disabled = False
+        self._persist_disabled, self.persistence = False, self.db
         self.prefill_messages, self.request_overrides, self.api_key, self.disabled_toolsets = None, {}, "k", []
-        self.db.create_session(self.session_id, "subagent", model=self.model, parent_session_id=self._parent_session_id)
+        seed_session(self.db, self.session_id, "subagent", model=self.model, parent_session_id=self._parent_session_id)
         world.built.append(self)
 
     def get_activity_summary(self):
@@ -134,18 +136,18 @@ class ScriptedAgent:
         world = self.world
         world.turns.append(types.SimpleNamespace(child=self, message=user_message, history=conversation_history,
                                                  task_id=task_id, cwd=getattr(self, "session_cwd", None)))
-        self.db.append_message(self.session_id, "user", user_message)
+        seed_messages(self.db, self.session_id, {"role": "user", "content": user_message})
         self.api_calls += 1
-        native = self.db.get_session_model_config_value(self.session_id, "native_id")
+        native = self.db.sessions.get_model_config_value(self.session_id, "native_id")
         if not native:
             native = f"native-{self.session_id}"
-            self.db.patch_session_model_config(self.session_id, {"native_id": native})
+            self.db.sessions.patch_model_config(self.session_id, {"native_id": native})
         world.native_ids.append(native)
         turn = world.script.pop(0)
         answer = turn(self, user_message) if callable(turn) else turn
         if isinstance(answer, dict):
             return answer
-        self.db.append_message(self.session_id, "assistant", answer)
+        seed_messages(self.db, self.session_id, {"role": "assistant", "content": answer})
         turn_rows = [{"role": "user", "content": user_message}, {"role": "assistant", "content": answer}]
         return {"final_response": answer, "completed": True, "api_calls": 1, "messages": (conversation_history or []) + turn_rows}
 
@@ -158,8 +160,8 @@ class Parent:
     _interrupt_requested = False
 
     def __init__(self, db, session_id="parent-1"):
-        db.create_session(session_id, "cli")
-        self._session_db, self.session_id, self._active_children = db, session_id, []
+        seed_session(db, session_id, "cli")
+        self._session_db, self.persistence, self.session_id, self._active_children = db, db, session_id, []
         self._active_children_lock = threading.Lock()
         self.prefill_messages, self.request_overrides = None, {}
 
@@ -234,10 +236,11 @@ class World:
 
 @pytest.fixture(scope="module")
 def shared_db(tmp_path_factory):
-    """One database per module: creating a SessionDB is the slowest thing these tests would do."""
-    from hermes_state import SessionDB
+    """One store per module: creating one is the slowest thing these tests would do."""
+    from persistence_assembly import open_persistence, profile_scope
     home = tmp_path_factory.mktemp("workers")
-    db = SessionDB(home / "state.db")
+    db = open_persistence(profile_scope(home=home))
+    db.ready()
     yield db
     db.close()
 
@@ -252,10 +255,8 @@ def _settled_units():
 @pytest.fixture
 def one(shared_db, monkeypatch):
     monkeypatch.setitem(agent_runtime._REGISTRY, "scripted", ScriptedRuntime())
-    home = shared_db.db_path.parent
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(ledger, "_db_path", lambda: shared_db.db_path)
-    with ledger._DB_LOCK, ledger._transaction() as conn:
+    monkeypatch.setenv("HERMES_HOME", str(shared_db.scope.profile_dir))
+    with ledger._DB_LOCK, workers._transaction() as conn:
         conn.execute("DELETE FROM delegation_workers")
         conn.execute("DELETE FROM async_delegations")
     w = World(shared_db)
@@ -263,13 +264,14 @@ def one(shared_db, monkeypatch):
     w.creds = {"provider": "anthropic", "base_url": "https://api.example/v1", "api_key": "secret-key", "api_mode": "x",
                "model": "route-model"}
     with patch("run_agent.AIAgent", ScriptedAgent), \
-            patch("tools.delegate_tool._load_config", return_value={"max_iterations": 9, "max_spawn_depth": 3}), \
+            patch("tools.delegate_tool_config._load_config", return_value={"max_iterations": 9, "max_spawn_depth": 3}), \
             patch("tools.delegate_tool._get_max_spawn_depth", return_value=3), \
-            patch("tools.delegate_tool._resolve_delegation_credentials",
+            patch("tools.delegate_tool_routes._resolve_delegation_credentials",
                   side_effect=lambda cfg, parent: {**w.creds, **({"model": cfg["model"]} if cfg.get("model") else {})}), \
             patch("tools.delegate_tool._resolve_child_runtime", side_effect=lambda *a, **k: {
                 "model": k.get("model") or "route-model", "provider": k.get("override_provider"),
-                "base_url": k.get("override_base_url"), "api_key": "secret-key", "api_mode": k.get("override_api_mode")}), \
+                "base_url": k.get("override_base_url"), "api_key": k.get("override_api_key") or "secret-key",
+                "api_mode": k.get("override_api_mode")}), \
             patch("tools.delegate_tool_dispatch._resolve_async_wake_sid", return_value=""), \
             patch("tools.delegate_tool_dispatch._resolve_async_session_key", return_value=("agent:main:x", "")):
         yield w
@@ -331,7 +333,7 @@ def test_a_worker_survives_a_restart_and_resumes_the_same_native_session(one):
 def test_a_turn_a_dead_process_was_running_is_lost_not_completed_and_can_be_resumed(one):
     sid = one.spawn("first")["subagent_ids"][0]
     one.result()
-    with ledger._DB_LOCK, ledger._transaction() as conn:  # as the row stands when its process dies inside a turn
+    with ledger._DB_LOCK, workers._transaction() as conn:  # as the row stands when its process dies inside a turn
         conn.execute("UPDATE delegation_workers SET state='running', owner_pid=999999, owner_started_at=NULL WHERE worker_id=?", (sid,))
     ledger.recover_abandoned_delegations()
     worker = one.worker(sid)
@@ -343,10 +345,10 @@ def test_a_turn_a_dead_process_was_running_is_lost_not_completed_and_can_be_resu
 
 def test_the_unit_a_dead_process_was_running_tells_the_parent_its_workers_can_go_on(one):
     sid, release = _running(one)
-    with ledger._DB_LOCK, ledger._transaction() as conn:
+    with ledger._DB_LOCK, workers._transaction() as conn:
         conn.execute("UPDATE async_delegations SET owner_pid=999999, owner_started_at=NULL")
     ledger.recover_abandoned_delegations()
-    with ledger._DB_LOCK, ledger._transaction() as conn:
+    with ledger._DB_LOCK, workers._transaction() as conn:
         event = json.loads(conn.execute("SELECT event_json FROM async_delegations WHERE state='unknown'").fetchone()[0])
     text = format_process_notification(event)
     assert sid in text and "action='message'" in text
@@ -459,20 +461,93 @@ def test_stop_ends_the_turn_but_keeps_the_worker_and_close_retires_it(one):
     assert sid not in [w["subagent_id"] for w in one.act("list")["workers"]]
 
 
-def test_a_moved_route_refuses_the_turn_and_keeps_the_worker(one):
+def _move_route(one):
+    """Live config now sends the worker's route to another endpoint, with that endpoint's own model and key."""
+    one.creds = {**one.creds, "base_url": "https://elsewhere/v1", "model": "elsewhere-model", "api_key": "elsewhere-key"}
+
+
+def _session_route(one, session_id):
+    row = one.db.sessions.get(session_id)
+    config = {key: one.db.sessions.get_model_config_value(session_id, key) for key in ("model", "provider", "base_url")}
+    return config, (row.billing_provider, row.billing_base_url)
+
+
+def test_a_moved_route_continues_the_conversation_on_the_live_route(one):
     sid = one.spawn("first")["subagent_ids"][0]
     one.result()
-    one.creds = {**one.creds, "base_url": "https://elsewhere/v1"}
-    assert "different endpoint" in one.act("message", sid, "hi")["error"]
+    first = one.built[0]
+    _move_route(one)
+    answer = one.message(sid, "go on", "second")
+    assert answer["fate"] == "queued" and answer["turn"] == 2
+    assert one.result()["summary"] == "second"
+    child = one.turns[-1].child
+    assert child is not first and child.session_id == first.session_id, "the same Hermes session, rebuilt"
+    assert [m["content"] for m in one.turns[-1].history][:2] == ["write the report", "first"]
+    assert (child.model, child.base_url, child.kw["api_key"]) == ("elsewhere-model", "https://elsewhere/v1", "elsewhere-key")
+    assert _scripted().survivors == [one.native_ids[0]], "the runtime it left was asked to let go first"
+    # The session and the worker row name the live route, so the next turn is no move at all.
+    assert _session_route(one, child.session_id) == (
+        {"model": "elsewhere-model", "provider": "anthropic", "base_url": "https://elsewhere/v1"},
+        ("anthropic", "https://elsewhere/v1"))
+    spec = workers.get_worker(sid).spec
+    assert (spec["model"], spec["endpoint"]) == (
+        "elsewhere-model", list(endpoint_identity("anthropic", "https://elsewhere/v1")))
+    one.message(sid, "more", "third")
+    assert one.result()["summary"] == "third"
+    assert one.turns[-1].child.model == "elsewhere-model" and len(_scripted().survivors) == 1
+
+
+def test_an_unmoved_worker_keeps_its_own_model_when_its_route_names_another(one):
+    sid = one.spawn("first")["subagent_ids"][0]
+    one.result()
+    one.creds = {**one.creds, "model": "newer-model"}
+    one.message(sid, "go on", "second")
+    one.result()
+    assert one.turns[-1].child.model == "route-model" and _scripted().survivors == []
+
+
+def test_a_moved_route_whose_old_writer_may_still_run_refuses_and_keeps_the_worker(one):
+    sid = one.spawn("first")["subagent_ids"][0]
+    one.result()
+    _scripted().on_stop = lambda: False
+    _move_route(one)
+    assert "may still be running" in one.act("message", sid, "hi")["error"]
     worker = one.worker(sid)
     assert (worker["state"], worker["turn"], worker["mail"][-1]["fate"]) == ("idle", 1, "missed")
+    assert workers.get_worker(sid).spec["endpoint"] == list(endpoint_identity("anthropic", "https://api.example/v1"))
+    assert one.built[-1].closed, "the child built for the move holds nothing"
+
+
+def test_a_compressed_worker_moves_from_its_tip(one):
+    sid = one.spawn("first")["subagent_ids"][0]
+    one.result()
+    first = one.built[0].session_id
+    tip = f"{first}-tip"
+    marker = {"_delegate_from": one.parent.session_id}
+    one.db.sessions.patch_model_config(first, marker)
+    one.db.sessions.end(first, "compression")
+    seed_session(one.db, tip, "subagent", model="route-model", parent_session_id=first)
+    one.db.sessions.patch_model_config(tip, {**marker, "native_id": "native-tip"})
+    seed_messages(one.db, tip, {"role": "user", "content": "summary of the first segment"})
+    _move_route(one)
+    one.message(sid, "go on", "from the tip")
+    assert one.result()["summary"] == "from the tip"
+    assert one.turns[-1].child.session_id == tip
+    assert [m["content"] for m in one.turns[-1].history] == ["summary of the first segment"]
+    assert _scripted().survivors == ["native-tip"]
+    assert _session_route(one, tip)[1] == ("anthropic", "https://elsewhere/v1")
 
 
 def test_no_credential_is_stored_with_a_worker(one):
-    one.spawn("first")
+    sid = one.spawn("first")["subagent_ids"][0]
     one.result()
-    with ledger._DB_LOCK, ledger._transaction() as conn:
-        assert "secret-key" not in json.dumps(conn.execute("SELECT * FROM delegation_workers").fetchall())
+    _move_route(one)
+    one.message(sid, "go on", "second")
+    one.result()
+    with ledger._DB_LOCK, workers._transaction() as conn:
+        stored = json.dumps(conn.execute("SELECT * FROM delegation_workers").fetchall())
+    assert "secret-key" not in stored and "elsewhere-key" not in stored
+    assert "elsewhere-key" not in json.dumps(one.db.sessions.get(one.built[-1].session_id).as_session_row())
 
 
 def test_a_continued_turn_reports_only_its_own_tool_calls(one):
@@ -483,7 +558,7 @@ def test_a_continued_turn_reports_only_its_own_tool_calls(one):
             {"role": "tool", "tool_call_id": "1", "content": "ok"}, {"role": "assistant", "content": "ran it"}]}
     sid = one.spawn(used_a_tool)["subagent_ids"][0]
     assert len(one.result()["tool_trace"]) == 1
-    one.db.append_message(one.built[0].session_id, "assistant", "ran it")
+    seed_messages(one.db, one.built[0].session_id, {"role": "assistant", "content": "ran it"})
     earlier = {"role": "assistant", "content": "", "tool_calls": [{"id": "9", "function": {"name": "terminal", "arguments": "{}"}}]}
     one.message(sid, "anything else?", lambda child, m: {
         "final_response": "no", "completed": True, "api_calls": 1,
@@ -508,11 +583,11 @@ def test_a_compressed_worker_continues_from_its_tip_and_never_an_older_segment(o
     first = next(t.child.session_id for t in one.turns)
     tip = f"{first}-tip"
     marker = {"_delegate_from": one.parent.session_id}
-    one.db.patch_session_model_config(first, marker)
-    one.db.end_session(first, "compression")
-    one.db.create_session(tip, "subagent", model="route-model", parent_session_id=first)
-    one.db.patch_session_model_config(tip, marker)
-    one.db.append_message(tip, "user", "summary of the first segment")
+    one.db.sessions.patch_model_config(first, marker)
+    one.db.sessions.end(first, "compression")
+    seed_session(one.db, tip, "subagent", model="route-model", parent_session_id=first)
+    one.db.sessions.patch_model_config(tip, marker)
+    seed_messages(one.db, tip, {"role": "user", "content": "summary of the first segment"})
     one.message(sid, "go on", "from the tip")
     assert one.result()["summary"] == "from the tip"
     assert one.turns[-1].child.session_id == tip
@@ -522,7 +597,7 @@ def test_a_compressed_worker_continues_from_its_tip_and_never_an_older_segment(o
 def test_a_compressed_worker_whose_tip_is_missing_refuses_rather_than_lose_work(one):
     sid = one.spawn("first")["subagent_ids"][0]
     one.result()
-    one.db.end_session(one.turns[0].child.session_id, "compression")
+    one.db.sessions.end(one.turns[0].child.session_id, "compression")
     assert "no saved transcript" in one.act("message", sid, "go on")["error"]
     assert one.worker(sid)["state"] == "idle"
 
@@ -586,7 +661,7 @@ def test_worker_commentary_wakes_gates_commentary_and_nothing_else(one, wakes):
             {"kind": "agent_task", "task_id": "t-7", "text": "ran the suite: 3 failed", "task_status": "completed"})
         return "Should I fix the parser too?"
     cfg = {"max_iterations": 9, "max_spawn_depth": 3, "worker_commentary_wakes": wakes}
-    with patch("tools.delegate_tool._load_config", return_value=cfg):
+    with patch("tools.delegate_tool_config._load_config", return_value=cfg):
         one.spawn(talking)
         events = one.events()
         while not any("results" in e for e in events):
@@ -738,7 +813,7 @@ def _scripted():
 def test_a_dead_processs_survivor_is_stopped_before_its_worker_can_be_resumed(one):
     sid = one.spawn(_with_work())["subagent_ids"][0]
     one.result()
-    native = one.built[0].db.get_session_model_config_value(one.built[0].session_id, "native_id")
+    native = one.built[0].db.sessions.get_model_config_value(one.built[0].session_id, "native_id")
     one.restart()
     states = []
     _scripted().on_stop = lambda: states.append(workers.get_worker(sid).state) or True
@@ -1070,9 +1145,12 @@ def test_a_worker_keeps_its_route_across_turns(routes, one):
 
 
 def test_the_durable_table_exists_on_a_fresh_database(tmp_path):
-    from hermes_state import SessionDB
-    db = SessionDB(tmp_path / "state.db")
     import sqlite3
+    from persistence_assembly import open_persistence, profile_scope
+    db = open_persistence(profile_scope(home=tmp_path))
+    db.ready()
+    with patch.dict("os.environ", {"HERMES_HOME": str(tmp_path)}):
+        workers.get_worker("none")
     tables = {r[0] for r in sqlite3.connect(tmp_path / "state.db").execute("select name from sqlite_master where type='table'")}
     db.close()
     assert "delegation_workers" in tables

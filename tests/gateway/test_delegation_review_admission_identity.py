@@ -14,7 +14,7 @@ from gateway.run import GatewayRunner
 from gateway.session_authority import SessionAuthority, initialize_session_authority
 from gateway.session_context import get_session_env
 from gateway.session_ingress_context import native_callback, register_transport_home
-from hermes_state import SessionDB
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from tools import approval_context
 
 CHILD_ROUTE = "route#delegation-review:child-1"
@@ -31,9 +31,9 @@ async def test_wake_admitted_from_a_child_callback_dispatches_as_the_owner(tmp_p
     schedule = SessionAuthority._schedule
     monkeypatch.setattr(SessionAuthority, "_schedule", lambda self, ref: None)
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
-    db = SessionDB(tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     runner.session_store._db = runner._session_db = db
-    authority = await initialize_session_authority(runner, profile_id="default", instance_id="identity", db=db)
+    authority = await initialize_session_authority(runner, profile_id="default", instance_id="identity", persistence=db)
     adapter = DiscordAdapter(PlatformConfig(enabled=True, token="fixture-token", typing_indicator=False))
 
     async def send(*_args, **_kwargs):
@@ -77,7 +77,7 @@ async def test_wake_admitted_from_a_child_callback_dispatches_as_the_owner(tmp_p
         await asyncio.wait_for(asyncio.shield(authority.sessions[sid].task), timeout=30)
         assert seen[-1] == ("wake", False, route, sid)
     finally:
-        db.close()
+        pass  # the handle is closed by the imported close_storage_handles fixture
 
 
 def test_owner_scope_hands_the_child_its_own_identity_back_when_the_turn_raises():

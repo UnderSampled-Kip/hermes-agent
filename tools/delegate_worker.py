@@ -8,9 +8,9 @@ binding, so the same native conversation carries on with only the new message.
 
 The conversation lives in the child's ``sessions`` row; ``delegation_workers`` holds what it takes to rebuild and
 address it, never a credential: the route is resolved again from live config, and a route that no longer reaches the
-endpoint the conversation ran on refuses the turn. Results and signals travel the async-delegation ledger, so a wake
-has one delivery path, with its claim, acknowledgement and restart replay. States: ``running`` (a turn owned by a live
-process), ``draining``, ``idle``, ``closed``. A turn a dead process owned ends ``idle`` with outcome ``lost``, never
+endpoint the conversation ran on moves it there, as ``/model`` moves a session. Results and signals travel the
+async-delegation ledger, so a wake has one delivery path, with its claim, acknowledgement and restart replay. States:
+``running`` (a turn owned by a live process), ``draining``, ``idle``, ``closed``. A turn a dead process owned ends ``idle`` with outcome ``lost``, never
 ``completed``; a dead process's draining work is named to the controller and to the next turn.
 """
 
@@ -440,16 +440,12 @@ def _record_settled(child: Any, entry: dict[str, Any]) -> None:
 def _stop_survivor(worker: Worker) -> bool:
     """The dead process's native writer can outlive it. False when one may still be running this worker's session."""
     from agent.agent_runtime import external_runtimes
-    from hermes_state_registry import acquire, release_or_close
-    from tools.async_delegation import _db_path
+    from persistence_assembly import open_persistence, profile_scope
     try:
-        db = acquire(_db_path())
-        try:
-            session_id = _compression_tip(db, worker.session_id) or worker.session_id
-            binding = lambda key: db.get_session_model_config_value(session_id, key)
+        with open_persistence(profile_scope()) as store:
+            session_id = _compression_tip(worker.session_id) or worker.session_id
+            binding = lambda key: store.sessions.get_model_config_value(session_id, key)
             return all([runtime.stop_surviving_writer(binding) for runtime in external_runtimes()])
-        finally:
-            release_or_close(db)
     except Exception:  # one worker's check must not end the ledger's recovery; its next turn looks again
         logger.warning("worker %s: could not check for a surviving writer", worker.worker_id, exc_info=True)
         return False
@@ -573,7 +569,7 @@ def _resume_message(worker: Worker, text: str) -> str:
 def _resolve_route(spec: dict[str, Any], parent_agent: Any) -> tuple[Any, Optional[str]]:
     """The worker's route as live config answers it today, from the same task parameters it was spawned with."""
     from tools.delegate_tool_routes import resolve_task_routes
-    from tools.delegate_tool import _load_config
+    from tools.delegate_tool_config import _load_config
     routes, err = resolve_task_routes([{"goal": spec["goal"], **(spec.get("route_params") or {})}], _load_config(), parent_agent)
     if err:
         return None, err
@@ -617,9 +613,9 @@ def _start_turn(worker: Worker, text: str, parent_agent: Any, background: bool) 
     """Rebuild the child on its own session and native binding and dispatch ``text`` as a one-task batch, so delivery,
     the stale monitor, transcripts and recovery are the spawn path's. ``(tool result, None)`` or ``(None, refusal)``."""
     from tools.delegate_tool import (
-        DEFAULT_MAX_ITERATIONS, _build_children, _get_max_concurrent_children, _load_config, _oneshot_spawn_budget,
-        _parent_live_home,
+        DEFAULT_MAX_ITERATIONS, _build_children, _get_max_concurrent_children, _oneshot_spawn_budget, _parent_live_home,
     )
+    from tools.delegate_tool_config import _load_config
     from tools.delegate_tool_dispatch import _Batch, _capture_origin, _run_batch
     from tools.delegation_live_log import create_live_transcripts
     from persistence.conversation.messages import ConversationRequest
@@ -647,13 +643,23 @@ def _start_turn(worker: Worker, text: str, parent_agent: Any, background: bool) 
             [{"goal": spec["goal"], "context": spec.get("context")}], [None], [route], top_role=spec.get("role") or "leaf",
             max_iterations=_load_config().get("max_iterations", DEFAULT_MAX_ITERATIONS), parent_agent=parent_agent,
             live_deleg_id=live_id, live_writers=writers,
-            rebuild=[{"toolsets": spec.get("toolsets") or None, "model": spec.get("model") or route.creds["model"],
+            rebuild=[{"toolsets": spec.get("toolsets") or None, "worker_model": spec.get("model"),
                       "subagent_id": worker.worker_id, "session_id": session_id,
                       "expect_endpoint": tuple(spec["endpoint"]) if spec.get("endpoint") else None}])
         if err:
             return None, err
         child = children[0][2]
+        moved = getattr(child, "_delegate_route_moved", None)
+        # The runtime it leaves never sees this session again: a writer it left behind must be gone, not orphaned.
+        if moved and not _stop_survivor(worker):
+            from tools.delegate_tool_child_run import _close_child, _detach_child
+            _detach_child(parent_agent, child)
+            _close_child(child, "Failed to close a moved worker's child")
+            return None, (f"Worker '{worker.worker_id}' moved off provider '{moved[0]}', whose native session may still "
+                          "be running it, so it cannot continue elsewhere yet.")
         store.sessions.reopen(session_id)  # its close() ended it; the rebuilt child's close() ends it again
+        if moved:
+            _record_move(worker, child, store, session_id)
     child._delegate_worker_id, child._delegate_worker_turn = worker.worker_id, worker.turn + 1
     child._delegate_owner_session = worker.owner_session_id
     child._delegate_history = history
@@ -663,6 +669,22 @@ def _start_turn(worker: Worker, text: str, parent_agent: Any, background: bool) 
     batch = _Batch(task_list, [(0, task_list[0], child)], parent_agent, route.creds, None, spec.get("role") or "leaf",
                    _get_max_concurrent_children(), live_id, writers, paths, *origin, time.monotonic(), live_home=live_home)
     return _run_batch(batch, background), None
+
+
+def _record_move(worker: Worker, child: Any, store: Any, session_id: str) -> None:
+    """The session and the worker row now name the live route, so a later resume, the dashboard and the next comparison
+    all see where the conversation runs. Neither holds a credential."""
+    from agent.agent_runtime_helpers_switch import _persist_switch_billing_route
+    store.sessions.update_model(session_id, child.model, provider=child.provider, base_url=child.base_url,
+                                api_mode=getattr(child, "api_mode", None))
+    _persist_switch_billing_route(child)
+    resume = child._delegate_resume
+    with _DB_LOCK, _transaction() as conn:
+        row = conn.execute("SELECT spec_json FROM delegation_workers WHERE worker_id=?", (worker.worker_id,)).fetchone()
+        if row is not None:
+            spec = {**json.loads(row[0] or "{}"), "model": resume["model"], "endpoint": resume["endpoint"],
+                    "route_label": _route_label(child)}
+            conn.execute("UPDATE delegation_workers SET spec_json=? WHERE worker_id=?", (json.dumps(spec), worker.worker_id))
 
 
 def _redirected(worker_id: str, text: str) -> Optional[str]:
@@ -774,7 +796,7 @@ def _close(worker_id: str, parent_agent: Any) -> str:
 
 
 def _routes(parent_agent: Any) -> str:
-    from tools.delegate_tool import _load_config
+    from tools.delegate_tool_config import _load_config
     from tools.delegate_tool_routes import live_routes
     routes, note = live_routes(_load_config(), parent_agent)
     return json.dumps({"action": "routes", "routes": routes, **({"note": note} if note else {})}, ensure_ascii=False)
