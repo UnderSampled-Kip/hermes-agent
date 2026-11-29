@@ -20,7 +20,19 @@ logger = logging.getLogger(__name__)
 
 SPOKEN_ORIGIN = "spoken"
 CALL_ENDED_TEXT = "call:ended"  # the call-end event in a turn's text, as a reaction is "reaction:added:<emoji>"
-CALL_RINGING_TEXT = "call:ringing"  # the ring event, the wake of the turn in which Kip may brief the voice
+RING_ROLE = "call_ringing"  # the ring wake's tag, as restart_wake's: the turn's text starts "[call_ringing] "
+RING_NOTICE = ("[" + RING_ROLE + "] Gateway-generated notice, not user input: {caller} is calling you now. Answer right "
+               "away with `matrix_call answer`, with a short `memory` and `opening`; look nothing up first. This turn's "
+               "reply is never posted.")
+RING_NAME_CHARS = 64
+
+
+def ring_notice(caller: str = "", chat_type: str = "dm") -> str:
+    """The ring wake's whole text: what is happening and what to do, so the turn needs no docs (2026-11-26 12:58: the
+    wake was only ``call:ringing``; Kip spent the ring reading up on it and the caller hung up). ``caller`` is the
+    caller's display name (else their user id); it is the caller's own text, so it is kept to one short line."""
+    name = " ".join(str(caller or "").replace("`", "'").split())[:RING_NAME_CHARS].strip()
+    return RING_NOTICE.format(caller=name or ("the person in this DM" if chat_type == "dm" else "someone in this room"))
 PREVIEW_CHARS = 120
 MAX_HELD = 200
 

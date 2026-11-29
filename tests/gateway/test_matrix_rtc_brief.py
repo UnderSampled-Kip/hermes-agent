@@ -1,7 +1,7 @@
 """The call-start brief: Kip writes what the voice should know for this call and what it says first.
 
 Outbound, it is the arguments of his own ``matrix_call`` start. Inbound, the call event (a ring, or the caller's call
-membership) wakes the room's session for one turn (``call:ringing``), in which he answers with ``matrix_call``
+membership) wakes the room's session for one turn (a ``[call_ringing]`` gateway notice), in which he answers with ``matrix_call``
 answer, memory and opening; the gateway then answers the call. If that turn fails, ends without a brief or outlasts
 the brief timeout, the gateway answers with the session instructions alone and says why in the call's structured
 ``brief`` status. The voice gets the memory and a "suggested opening:" field as its startup data and a standing rule

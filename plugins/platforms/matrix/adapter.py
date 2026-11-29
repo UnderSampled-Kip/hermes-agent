@@ -2432,16 +2432,19 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
 
     async def _rtc_ring_wake(self, room_id: str, user_id: str) -> None:
         """An authorized caller is ringing: one turn of the room's session for the ring itself, in which Kip may brief
-        the voice (``matrix_call`` answer). The call service answers when he does, or without a brief after it.
+        the voice (``matrix_call`` answer). The call service answers when he does, or without a brief after it. The
+        turn's text is a self-explaining gateway notice naming the caller (``call_room.ring_notice``); its reply is
+        never posted (``_RTC_RING_PREFIX`` ids, not the text, decide that).
 
         Each ring is its own input, under its own id: the session's admission store keeps request ids across
         restarts and refuses one admitted again with another payload (``admission_conflict``). A ring that arrives
         as the caller's call membership has no call yet, and its id used to fall back to the room's, the same for
         every such ring in the room (2026-11-25 19:19: the second one was refused and Kip never got the ring)."""
-        from plugins.platforms.matrix.rtc.call_room import CALL_RINGING_TEXT
+        from plugins.platforms.matrix.rtc.call_room import ring_notice
         source = await self._rtc_room_source(room_id, user_id)
         await self.handle_message(MessageEvent(
-            text=CALL_RINGING_TEXT, source=source, message_type=MessageType.TEXT,
+            text=ring_notice(source.user_name or user_id, source.chat_type), source=source,
+            message_type=MessageType.TEXT,
             message_id=f"{_RTC_RING_PREFIX}{uuid.uuid4().hex}", user_id=user_id,
             user_name=source.user_name, allow_gateway_control=False))
 

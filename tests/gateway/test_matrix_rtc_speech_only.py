@@ -90,7 +90,8 @@ async def test_a_turn_whose_call_ended_posts_its_final_answer_to_the_room_when_i
 async def test_a_ring_turns_answer_is_never_posted():
     adapter, posted, _ = _adapter(live=False)
     await adapter.send(ROOM, "I've answered your call.", reply_to="rtc-ring-" + ROOM)
-    ring = MessageEvent(text="call:ringing", source=_voice_event().source, message_id="rtc-ring-" + ROOM)
+    from plugins.platforms.matrix.rtc.call_room import ring_notice
+    ring = MessageEvent(text=ring_notice("Alex"), source=_voice_event().source, message_id="rtc-ring-" + ROOM)
     adapter._rtc.ring_turn_done = lambda room, ok: None
     await adapter.on_processing_complete(ring, ProcessingOutcome.SUCCESS)
     assert posted == []

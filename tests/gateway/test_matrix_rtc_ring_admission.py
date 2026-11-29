@@ -50,7 +50,7 @@ def test_rings_in_one_room_get_their_own_ids_and_are_all_admitted(store):
     turns = _rings(3)
     ids = [t.message_id for t in turns]
     assert len(set(ids)) == 3 and all(i.startswith("rtc-ring-") and ROOM not in i for i in ids)
-    assert all(t.text == "call:ringing" for t in turns)
+    assert all(t.text.startswith("[call_ringing] ") and "Alex is calling you now" in t.text for t in turns)
     for n, request_id in enumerate(ids):  # as the session admits them, each with its own payload
         assert _admit(db, epoch, request_id, {"text": "call:ringing", "timestamp": n})["request_id"] == request_id
 
