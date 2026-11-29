@@ -54,14 +54,14 @@ def test_send_posts_in_the_sessions_own_room_as_an_ordinary_message(adapter):
     from plugins.platforms.matrix import tools
     result = json.loads(_in_session(lambda: tools.matrix_messages({"action": "send", "text": "https://example.org/x"})))
     assert result == {"sent": True, "event_id": "$posted"}
-    assert adapter.sent == [(ROOM, "https://example.org/x", None, None)]  # no reply relation: never a spoken answer
+    assert adapter.sent == [(ROOM, "https://example.org/x", None, {"matrix_messages_send": True})]  # no reply relation: never a spoken answer
 
 
 def test_send_stays_in_the_sessions_thread_and_ignores_any_named_room(adapter):
     from plugins.platforms.matrix import tools
     _in_session(lambda: tools.matrix_messages({"text": "hi", "room": "!elsewhere:example.org",
                                                "target": "matrix:!elsewhere:example.org"}), thread_id="$thread")
-    assert adapter.sent == [(ROOM, "hi", None, {"thread_id": "$thread"})]
+    assert adapter.sent == [(ROOM, "hi", None, {"matrix_messages_send": True, "thread_id": "$thread"})]
 
 
 def test_send_reports_a_failed_post_and_never_claims_it_was_sent(monkeypatch):
@@ -101,13 +101,13 @@ def test_send_can_reply_to_an_earlier_message_of_the_same_room(adapter, target):
     from plugins.platforms.matrix import tools
     result = json.loads(_in_session(lambda: tools.matrix_messages({"text": "this is what you asked for", "reply_to": target})))
     assert result == {"sent": True, "event_id": "$posted"}
-    assert adapter.sent == [(ROOM, "this is what you asked for", target, {"matrix_explicit_reply": True})]
+    assert adapter.sent == [(ROOM, "this is what you asked for", target, {"matrix_messages_send": True, "matrix_explicit_reply": True})]
 
 
 def test_a_reply_keeps_the_sessions_thread(adapter):
     from plugins.platforms.matrix import tools
     _in_session(lambda: tools.matrix_messages({"text": "hi", "reply_to": "$in-thread"}), thread_id="$thread")
-    assert adapter.sent == [(ROOM, "hi", "$in-thread", {"thread_id": "$thread", "matrix_explicit_reply": True})]
+    assert adapter.sent == [(ROOM, "hi", "$in-thread", {"matrix_messages_send": True, "thread_id": "$thread", "matrix_explicit_reply": True})]
 
 
 @pytest.mark.parametrize("target,reason", [

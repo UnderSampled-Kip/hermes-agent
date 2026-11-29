@@ -33,6 +33,7 @@ RING_TIMEOUT_S = 60.0
 # A call the voice itself ended (its ``hang_up`` tool, after the caller's goodbye had played out); Kip's call-end turn
 # follows as for any hang-up.
 VOICE_HANGUP_REASON = "the voice hung up after the caller said goodbye"
+TEXTED_MAX, TEXTED_CHARS = 10, 160  # what a delegation's turn posted to the room, as told to the voice
 # How long an inbound auto-join waits for Kip's call-start brief (his turn on the ring) before it answers without one.
 BRIEF_TIMEOUT_S = 20.0
 # ...and how long in all once a turn has the ring in hand (its processing started, or it was steered into the turn that
@@ -179,7 +180,10 @@ class Call:
     # gets a new voice session, which carries on from it (``voice_backend.resume_transcript``) instead of opening again.
     said: list = field(default_factory=list)
     voice_sessions: int = 0  # voice sessions opened for this call
-    answers: dict[str, str] = field(default_factory=dict)  # a delegation's latest answer text, by request
+    # A delegation's answer, by request: every user-facing text of its turn, by segment (a voice-routed message, or turn
+    # text posted to the room), in order; an edit replaces its segment. The voice gets them all, not just the last.
+    answers: dict[str, dict[str, str]] = field(default_factory=dict)
+    texted: dict[str, list[str]] = field(default_factory=dict)  # what the delegation's turn posted to the room
     voice_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     own_identity: str = ""
     sfu: Optional[tuple[str, str]] = None  # the join's SFU token, used by the first voice start if still valid
@@ -796,13 +800,26 @@ class MatrixRTCService:
         if delivered is not None and item.get("kind") == "text":
             await delivered(call.room_id, str(item.get("id") or ""), call.call_id, content)
 
-    def note_reply(self, request_id: str, text: str) -> bool:
-        """The handed-off request's turn sent (or edited) its answer: the voice may speak it. True when the request
-        is pending on a live call (the answer reaches the voice), False when there is no such call."""
+    def note_reply(self, request_id: str, text: str, segment: str = "") -> bool:
+        """The handed-off request's turn sent (or edited) user-facing text: one segment of the answer the voice will
+        get, in order (an edit replaces its segment). True when the request is pending on a live call, False when
+        there is no such call. 2026-11-26 15:01: only the turn's last text (a one-line closer) reached the voice; the
+        facts it had written before a tool call did not."""
         call = self._pending_call(request_id)
-        if call and text and call.direct is not None:  # progress, quiet and delegation-scoped; the last is the answer
-            call.answers[request_id] = text[:16000]
+        if call and text and call.direct is not None:  # each also goes in now as quiet, delegation-scoped progress
+            segments = call.answers.setdefault(request_id, {})
+            segments[segment or "answer"] = text[:16000]
             self._spawn(call, self._quiet(call.direct, text[:4000], call.pending[request_id]))
+        return call is not None
+
+    def note_texted(self, request_id: str, summary: str) -> bool:
+        """The handed-off request's turn posted something to the room (a text, a file): the voice is told, as a
+        structured item of the result, so it can say so out loud (the caller may not be looking at the chat)."""
+        call = self._pending_call(request_id)
+        if call and summary.strip():
+            items = call.texted.setdefault(request_id, [])
+            if len(items) < TEXTED_MAX:
+                items.append(summary.strip()[:TEXTED_CHARS])
         return call is not None
 
     def note_turn_complete(self, request_id: str, ok: bool) -> None:
@@ -810,9 +827,11 @@ class MatrixRTCService:
         call = self._pending_call(request_id)
         if call:
             delegation = call.pending.pop(request_id)
-            answer = call.answers.pop(request_id, "")
+            segments = call.answers.pop(request_id, {})
+            answer = "\n\n".join(text.strip() for text in segments.values() if text.strip())
+            texted = call.texted.pop(request_id, [])
             if call.direct is not None:
-                self._spawn(call, self._direct_result(call, delegation, answer, ok))
+                self._spawn(call, self._direct_result(call, delegation, answer, ok, texted=texted))
 
     @staticmethod
     async def _quiet(direct: Any, text: str, delegation_id: Optional[str] = None) -> None:
@@ -821,9 +840,17 @@ class MatrixRTCService:
         with contextlib.suppress(Unsupported):
             await direct.thinking(text, delegation_id=delegation_id)
 
-    async def _direct_result(self, call: Call, delegation_id: str, answer: str, ok: bool, error: str = "") -> None:
+    async def _direct_result(self, call: Call, delegation_id: str, answer: str, ok: bool, error: str = "",
+                             texted: Optional[list[str]] = None) -> None:
         """A delegation's result: Kip's answer as commentary (voiced in the model's own words), or a structured status
-        when the turn produced none."""
+        when the turn produced none. When the turn posted anything to the room it is structured:
+        ``{"answer": ..., "texted_the_caller": [first line of each, ...]}``, so the voice tells the caller."""
+        if texted:
+            result = json.dumps({"answer": answer or None, "texted_the_caller": list(texted),
+                                 **({} if answer or ok else {"status": "failed", "error": error or "turn_failed"})},
+                                ensure_ascii=False)
+            await call.direct.commentary(delegation_id, result)
+            return
         result = answer or json.dumps({"status": "completed_without_answer"} if ok else
                                       {"status": "failed", "error": error or "turn_failed"})
         await call.direct.commentary(delegation_id, result)

@@ -144,7 +144,8 @@ def matrix_messages(args, **kw) -> str:
             runner, lambda: adapter.rtc_read_held_messages(room_id, ids), "matrix_messages: could not schedule on the gateway loop"))
         return json.dumps({"messages": found})
     thread_id = get_session_env("HERMES_SESSION_THREAD_ID", "") or None
-    metadata = {"thread_id": thread_id} if thread_id else None
+    # Marked so a send during a call is told to the voice as a text (not as a segment of the turn's answer).
+    metadata = {"matrix_messages_send": True, **({"thread_id": thread_id} if thread_id else {})}
     if reply_to:  # same room (and thread) only; the adapter's own lookup fails closed
         refusal = _run_async(adapter.check_reaction_target(room_id, reply_to, thread_id or ""))
         if refusal:
