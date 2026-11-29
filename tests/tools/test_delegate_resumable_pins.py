@@ -147,6 +147,8 @@ def test_boot_recovery_names_the_continuable_children_on_the_row_that_reports_th
         units = [u["delegation_id"] for u in out["units"]] if independent else [out["delegation_id"]]
         assert len(units) == (2 if independent else 1), out
         _completions(units)
+        # A unit's final reaches its controller before the unit's own row settles: wait until this process holds none.
+        wait_until(lambda: ad.active_count() == 0, timeout=20, what="the units' rows settled")
     with sqlite3.connect(_store_path(parent)) as conn:  # health: allow HX015 -- temp-home store
         # The owner died before either ledger row turned terminal.
         conn.execute("UPDATE async_delegations SET state='running', owner_pid=?, owner_started_at=NULL, "
