@@ -3015,12 +3015,28 @@ Unload and reload semantics:
   reference is for cleanup only: ``release_after_turn``, ``close_runtime_sessions`` and interrupts go
   through the original generation, never its replacement. An async event for a retired generation's
   session is refused by the host (the ordinary host route runs) rather than entering the retired runtime.
-- A retired generation never starts another turn. When an agent that still owns a session from an
-  unloaded or replaced generation starts a turn, it fails closed with ``RuntimeSelectionError`` (no silent
-  fallback to Hermes or another runtime). The session must be released or closed first (new session,
-  ``agent.close()``, or the gateway's between-turn release); the agent then selects the current runtime.
-  Moving a live session onto a replacement generation is not supported. Persisted native bindings are not
-  touched by this.
+- A retired generation never starts another turn. When an agent that still owns an idle session from a
+  generation a force reload replaced starts host-initiated work (a turn or a native compaction), the host
+  first closes that session through the generation that created it, then dispatches to the replacement,
+  which opens its own session from the durable native binding (Codex resumes the same thread, Claude
+  Code the same session): the conversation continues without a restart and without a new native thread
+  or extra transcript rows. The live session object never moves between generations, and in-process
+  state the old generation kept beside it (``NativeHost.state``) is not carried over. This happens only
+  when the owner was retired by its guarded unload, a distinct registration of the same runtime (name and
+  api_mode) now serves the profile scope the owner was registered in, the session reports no pending work
+  and nothing is admitted for the agent; the close runs outside the lifecycle lock and the agent's own
+  admission is refused until it completes. If that close raises, the replacement does not open the
+  binding (the old native session may still be live): the turn fails with ``RuntimeSelectionError``
+  carrying the cause, the owner, session and binding are kept, and the next turn retries the close.
+  Otherwise (explicit unload, a failed or different
+  replacement, another profile's runtime) the turn fails closed with ``RuntimeSelectionError`` (no silent
+  fallback to Hermes or another runtime) and the session and binding are left as they were; release or
+  close the session (new session, ``agent.close()``, the gateway's between-turn release) to select the
+  current runtime. A ``NativeHost`` view of a retired generation that no longer owns the agent's session
+  raises ``RuntimeSelectionError`` on use, and the host callables such a session captured from its view
+  (``publish_background``, ``background_lease_factory``, ``approval_callback()``) stop delivering
+  (``None``, no lease, ``"unavailable"``), so late callbacks of a closed session never reach the
+  conversation its replacement serves. Persisted native bindings are not touched by any of this.
 - Admission and the unload check share one lifecycle lock. Unload holds it only to check for work and
   retire the runtime; ``on_unload`` callbacks run after it is released. ``session()`` and
   ``pending_work()`` are called under it, so they must observe state and return, never block or wait on

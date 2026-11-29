@@ -19,7 +19,7 @@ import inspect
 import logging
 from typing import Any, Callable, Iterator, Optional
 
-from agent.agent_runtime import AgentRuntime, Fate, Release
+from agent.agent_runtime import AgentRuntime, Fate, Release, retired_view
 from agent.runtime_host_helpers import _call_guarded
 from agent.runtime_turn_result import TurnResult
 
@@ -156,13 +156,40 @@ def plugin_runtime_error(runtime: Any) -> Optional[str]:
     return None
 
 
+_RAISE = object()  # ``NativeHost._fenced``: a stale call raises instead of returning a value
+
+
 class NativeHost:
     """What a runtime plugin may use of the conversation it serves: route data, its own session slot and state, and
     the host's tool, binding, persistence, accounting, interrupt, activity, approval and delivery services."""
-    __slots__ = ("_agent", "_runtime")
+    __slots__ = ("_served", "_runtime")
 
     def __init__(self, agent: Any, runtime: AgentRuntime) -> None:
-        self._agent, self._runtime = agent, runtime
+        self._served, self._runtime = agent, runtime
+
+    @property
+    def _agent(self) -> Any:
+        """The conversation this view serves. A view whose generation a plugin reload retired and whose session was
+        closed (the conversation moved to the replacement) fails closed: late callbacks of that session never reach
+        it."""
+        if retired_view(self._served, self._runtime):
+            from hermes_cli.runtime_provider import RuntimeSelectionError
+            raise RuntimeSelectionError(f"runtime {self._runtime.name!r} was unloaded or replaced (plugin reload); "
+                                        "this view of its closed session no longer serves the conversation")
+        return self._served
+
+    def _fenced(self, service: Optional[Callable[..., Any]], stale: Any) -> Optional[Callable[..., Any]]:
+        """``service`` bound to this view's generation: a session keeps host callables it captured at open, so once a
+        reload retired the generation and the conversation moved on, a later call returns ``stale`` (or, for
+        ``_RAISE``, raises the view's error) and never reaches the conversation."""
+        if service is None:
+            return None
+
+        def fenced(*args: Any, **kwargs: Any) -> Any:
+            if retired_view(self._served, self._runtime):
+                return self._agent if stale is _RAISE else stale  # ``self._agent`` raises for a stale view
+            return service(*args, **kwargs)
+        return fenced
 
     # -- route and session data (read-only) ---------------------------------------------------------------------
     @property
@@ -228,11 +255,13 @@ class NativeHost:
         setattr(self._agent, self._runtime.session_attr, value)
 
     def state(self, factory: Callable[[], Any]) -> Any:
-        """This runtime's private per-conversation state (created by ``factory`` on first use)."""
+        """This runtime generation's private per-conversation state (created by ``factory`` on first use; a
+        replacement generation starts its own)."""
         states = vars(self._agent).setdefault("_native_runtime_state", {})
-        current = states.get(self._runtime.name)
-        if not isinstance(current, factory):
-            current = states[self._runtime.name] = factory()
+        generation, current = states.get(self._runtime.name, (None, None))
+        if generation is not self._runtime or not isinstance(current, factory):
+            current = factory()
+            states[self._runtime.name] = (self._runtime, current)
         return current
 
     # -- host tools ---------------------------------------------------------------------------------------------
@@ -416,9 +445,10 @@ class NativeHost:
         """The attended approval surface for native permission asks, or None (fail closed)."""
         from agent.transports.native_approval import resolve_approval_callback
         try:
-            return resolve_approval_callback()
+            callback = resolve_approval_callback()
         except Exception:
             return None
+        return self._fenced(callback, "unavailable")  # declined as no approval surface, not the user's refusal
 
     def approval_bypass(self) -> bool:
         """The user explicitly bypassed approvals for this session (``/yolo``)."""
@@ -432,12 +462,12 @@ class NativeHost:
     def publish_background(self) -> Optional[Callable[[dict], Optional[bool]]]:
         """This turn's session-scoped ``background.complete`` delivery (None where the surface has none). It returns
         whether the event was published, None once that session ended."""
-        return getattr(self._agent, "_native_background_publish", None)
+        return self._fenced(getattr(self._agent, "_native_background_publish", None), None)
 
     @property
     def background_lease_factory(self) -> Optional[Callable[[], Any]]:
         """Opens a session lease for native work that outlives this turn (None where the surface offers none)."""
-        return getattr(self._agent, "_native_background_lease_factory", None)
+        return self._fenced(getattr(self._agent, "_native_background_lease_factory", None), _RAISE)
 
 
 def _usage_less_after_compaction(agent: Any, compressor: Any) -> None:
