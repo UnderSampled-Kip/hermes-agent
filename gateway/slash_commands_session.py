@@ -102,6 +102,46 @@ def _manual_compression_reply_lines(summary: dict, compressor, focus_topic) -> l
     return lines
 
 
+def _configured_manual_compaction(runtime_kwargs: dict):
+    """``agent.auto_compaction.manual_compaction`` for the session's resolved route under the active profile config."""
+    from agent.auto_compaction import manual_compaction
+    from hermes_cli.config import load_config
+    compression_cfg = (load_config() or {}).get("compression") or {}
+    return manual_compaction(compression_cfg, runtime_kwargs.get("api_mode") or "")
+
+
+def _native_compaction_reply(outcome, label: str) -> str:
+    """The user-facing result of one native manual compaction (``NativeCompactionOutcome``)."""
+    if outcome.status == "committed":
+        if outcome.context_tokens:
+            return t("gateway.compress.native_compacted", runtime=label, tokens=f"{outcome.context_tokens:,}")
+        if outcome.context_tokens_at_least:  # only part of the context was counted: never stored as the size
+            return t("gateway.compress.native_compacted_at_least", runtime=label,
+                     tokens=f"{outcome.context_tokens_at_least:,}")
+        return t("gateway.compress.native_compacted_unknown", runtime=label)
+    if outcome.failure_class and outcome.failure_class.endswith("_no_thread"):
+        return t("gateway.compress.native_nothing", runtime=label)
+    detail = str(outcome.detail or outcome.failure_class or outcome.status).rstrip(". ")  # the copy ends the sentence
+    if outcome.status == "skipped":
+        return t("gateway.compress.native_noop", runtime=label, detail=detail)
+    return t("gateway.compress.native_failed", runtime=label, detail=detail)
+
+
+async def _store_native_compacted_size(gateway, session_key: str, session_id, context_tokens) -> None:
+    """After a committed native compaction, /context (with no resident agent) and hygiene read the size the runtime
+    reported, else -1, the compressor's own "awaiting usage after a compaction", until the next turn reports usage:
+    a temporary agent's reading is discarded with it, and the pre-compaction figure is stale. Only while the
+    conversation still points at the session that was compacted."""
+    store = getattr(gateway, "session_store", None)  # test doubles of the gateway may have none
+    current = store.lookup_by_session_key(session_key) if store is not None else None
+    if current is None or current.session_id != session_id:
+        return
+    try:
+        await gateway.async_session_store.update_session(session_key, last_prompt_tokens=context_tokens or -1)
+    except Exception:  # the compaction itself committed: report it, not this bookkeeping
+        logger.warning("could not store the compacted context size of %s", session_key, exc_info=True)
+
+
 def _compress_preview_reply(history, partial: bool, keep_last, focus_topic, agg_note: str) -> str:
     """``/compress --preview``: report what WOULD be compressed — no agent, no writes."""
     from agent.model_metadata import estimate_request_tokens_rough
@@ -798,29 +838,80 @@ class GatewaySessionCommandsMixin:
         with _profile_runtime_scope(self._resolve_profile_home_for_source(event.source)):
             return await self._handle_compress_command_inner(event)
 
-    async def _compress_live_native_session(self, session_key: str, session_id: str) -> str:
-        """Manual /compress for sessions of an ``exclusive_session`` runtime: compacts the LIVE cached agent's
-        native session (force=True bypasses the automatic-compaction policy gate) and keeps it cached. A temporary
-        agent or a mirror rewrite cannot shrink the native session, and cannot hold it while the live one does.
+    async def _compress_native_session(self, source, session_entry, request, model, runtime_kwargs,
+                                       strategy=None) -> str:
+        """Manual /compress when the configured compaction is a native runtime's own compactor (``strategy``,
+        ``agent.auto_compaction.manual_compaction``, resolved from the config when not given): it runs on the
+        conversation's bound native session, never a Hermes summary or a mirror rewrite. The cached agent is used
+        when there is one (it may hold the live session); otherwise a temporary agent for the same session resumes
+        the stored binding, compacts it and is torn down, so an idle or restarted conversation compacts too.
+        Success is reported only once the runtime confirmed a compaction.
 
         See #73503.
         """
-        from agent.agent_runtime import live_native_session
+        from agent.agent_runtime import get_runtime
+        from agent.conversation_compression_native import compact_native_now
+        from agent.native_runtime_host import ManualNativeCompaction
         from gateway.run import _AGENT_PENDING_SENTINEL
 
+        if strategy is None:
+            strategy = _configured_manual_compaction(runtime_kwargs)
+        if strategy.refusal:
+            return t("gateway.compress.configured_refused", detail=strategy.refusal)
+        runtime = get_runtime(runtime_kwargs.get("api_mode"))
+        label = runtime.display_name or runtime.name
+        if request.focus_topic or request.partial:
+            # The native compactors take no focus topic or kept tail through these runtimes: refuse, never pretend.
+            return t("gateway.compress.native_args_unsupported", runtime=label)
+        session_key = self._session_key_for_source(source)
+        if self._running_agents.get(session_key) is not None:
+            return t("gateway.compress.native_busy", runtime=label)
         agent = self._cached_agent_for(session_key, lockless_fallback=True)
-        if agent is None or agent is _AGENT_PENDING_SENTINEL or live_native_session(agent) is None:
-            return t("gateway.compress.codex_nothing")
-        compressor = getattr(agent, "context_compressor", None)
-        count_before = getattr(compressor, "compression_count", 0)
+        if agent is _AGENT_PENDING_SENTINEL:
+            return t("gateway.compress.native_busy", runtime=label)
+        temporary = agent is None
+        if temporary:
+            if source.platform:
+                from gateway.run import _platform_config_key
+                runtime_kwargs["platform"] = _platform_config_key(source.platform)
+            runtime_kwargs["gateway_session_key"] = session_key
+            agent = await self._build_manual_compression_agent(session_entry.session_id, model, runtime_kwargs)
+        # /stop of this conversation reaches the compaction through this handle (``stop_manual_native_compaction``).
+        manual, running = ManualNativeCompaction(), vars(self).setdefault("_manual_native_compactions", {})
+        running[session_key] = manual
+        work = asyncio.ensure_future(self._run_in_executor_with_context(
+            lambda: compact_native_now(agent, task_id=session_entry.session_id or "default",
+                                       runtime_name=runtime.name, manual=manual)))
         try:
-            await self._run_in_executor_with_context(
-                lambda: agent._compress_context([], "", force=True, task_id=session_id or "default"))
+            outcome = await asyncio.shield(work)
+        except asyncio.CancelledError:
+            manual.stop()  # the gateway abandoned this /compress (/stop, /new, shutdown): the native call stops too
+            raise
         except Exception as exc:
-            return t("gateway.compress.failed", error=exc)
-        if getattr(compressor, "compression_count", 0) > count_before:
-            return t("gateway.compress.codex_compacted")
-        return t("gateway.compress.codex_incomplete")
+            return t("gateway.compress.native_failed", runtime=label, detail=exc)
+        finally:
+            if not work.done():  # cancelled: the worker holds the agent until it observes the stop
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait({work})
+            if work.done() and not work.cancelled():
+                work.exception()  # retrieved: a cancelled caller's worker failure is not re-reported
+            if running.get(session_key) is manual:
+                del running[session_key]
+            if temporary:
+                await self._cleanup_agent_resources_off_loop(agent, context="native manual compaction")
+        if outcome.status == "committed":
+            await _store_native_compacted_size(self, session_key, session_entry.session_id, outcome.context_tokens)
+        return _native_compaction_reply(outcome, label)
+
+    def stop_manual_native_compaction(self, session_key: str) -> bool:
+        """``/stop`` of a conversation whose manual native ``/compress`` is running (it holds no running agent): stop
+        that one compaction. True when there was one."""
+        manual = vars(self).get("_manual_native_compactions", {}).get(session_key)
+        if manual is None:
+            return False
+        manual.stop()
+        logger.info("STOP of the manual native compaction of session %s", session_key)
+        return True
 
     async def _handle_compress_command_inner(self, event: MessageEvent) -> str:
         """Handle /compress -- manually compress conversation context; ``/compress <focus>`` tells
@@ -859,11 +950,12 @@ class GatewaySessionCommandsMixin:
         # the original conversation, not a default "cli" host.
         platform_key = _platform_config_key(source.platform) if source.platform else None
         model, runtime_kwargs = self._resolve_session_agent_runtime(source=source, session_key=session_key)
-        from agent.agent_runtime import exclusive_api_mode
-        if exclusive_api_mode(runtime_kwargs.get("api_mode")):
-            # Context lives in the native session of the LIVE cached agent; a temporary agent
-            # has none (and finally-eviction would destroy the real context).
-            return await self._compress_live_native_session(session_key, session_entry.session_id)
+        # The conversation's CONFIGURED compaction decides: its route's compactor (a native runtime's own, or the
+        # Hermes compressor/context engine), validated like an agent build; compression.auto only schedules.
+        strategy = _configured_manual_compaction(runtime_kwargs)
+        if strategy.engine == "native":
+            return await self._compress_native_session(source, session_entry, request, model, runtime_kwargs,
+                                                       strategy)
         if not runtime_kwargs.get("api_key"):
             return t("gateway.compress.no_provider")
         # FULL transcript (tool results included), like auto-compress: user/assistant-only starves

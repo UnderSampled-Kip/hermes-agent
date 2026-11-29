@@ -456,6 +456,9 @@ class GatewaySlashCommandsMixin(
             await _stop(run_key, "stop_command_handler")
             return EphemeralReply(t("gateway.stop.stopped"))
 
+        # This conversation's own manual native /compress runs without a running agent: a Stop reaches it too.
+        compaction_stopped = self.stop_manual_native_compaction(session_key)
+
         # No run under the caller's own key: a live turn in THIS chat may still carry a differently
         # shaped key. One scan feeds both tiers; the chat tier is a superset of the thread-sibling
         # tier (a sibling needs the caller's own thread slot, which satisfies the chat predicate), so
@@ -483,7 +486,8 @@ class GatewaySlashCommandsMixin(
         # earlier turn still count as "active": stop them; each returns as an interrupted completion.
         from tools.async_delegation import interrupt_for_session
         if interrupt_for_session(session_key=session_key, reason="stop_command",
-                                 parent_session_id=str(getattr(session_entry, "session_id", "") or "")):
+                                 parent_session_id=str(getattr(session_entry, "session_id", "") or "")) \
+                or compaction_stopped:
             return EphemeralReply(t("gateway.stop.stopped"))
         # A platform status indicator can still be stuck —
         # e.g. Slack's persistent assistant.threads.setStatus survives a gateway restart or a turn
