@@ -120,6 +120,8 @@ def startup_text(memory: str, opening: str, missing: bool = False) -> str:
     """Kip's brief as the voice's startup data: his memory as he wrote it, then the opening as a labelled field, and
     ``brief: missing`` when the brief did not come (it failed or timed out), which the voice hint acts on. Shaped
     here only, for every backend."""
+    from tools.tts_text_normalize import strip_emoji  # nothing the voice reads should model emoji for it
+    memory, opening = strip_emoji(memory), strip_emoji(opening)
     parts = [memory.strip()] if memory and memory.strip() else []
     if opening and opening.strip():
         parts.append(f"suggested opening: {opening.strip()}")

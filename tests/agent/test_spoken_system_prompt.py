@@ -47,7 +47,7 @@ def test_the_voice_hint_carries_the_standing_rules():
     hint = PLATFORM_HINTS["voice"]
     for rule in ("never read", "stage directions", "dig_in is how you reach the rest of yourself", "first person",
                  "One sec, I'll check", "Never guess at facts you don't have", "your own recollection, not a note",
-                 "my head's a bit fuzzy", "clear go-ahead", "a long text, an image or a file arrives only as a notification"):
+                 "own it lightly and playfully, in your own words", "clear go-ahead", "a long text, an image or a file arrives only as a notification"):
         assert rule in hint, rule
 
 

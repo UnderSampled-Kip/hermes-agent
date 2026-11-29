@@ -26,6 +26,9 @@ class _Rtc:
         self.replies.append((request_id, text))
         return self.live
 
+    def ring_turn_started(self, room_id):
+        pass
+
     def note_turn_complete(self, request_id, ok):
         self.done.append((request_id, ok))
 

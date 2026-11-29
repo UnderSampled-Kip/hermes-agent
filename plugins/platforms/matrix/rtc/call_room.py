@@ -33,6 +33,17 @@ def ring_notice(caller: str = "", chat_type: str = "dm") -> str:
     caller's display name (else their user id); it is the caller's own text, so it is kept to one short line."""
     name = " ".join(str(caller or "").replace("`", "'").split())[:RING_NAME_CHARS].strip()
     return RING_NOTICE.format(caller=name or ("the person in this DM" if chat_type == "dm" else "someone in this room"))
+QUICK_NOTICE = ("[remember] Gateway-generated notice, not user input: the call's voice is checking something with "
+                "you and needs a fast answer. Reply in one or two short sentences from what you already know or can "
+                "see at a glance; no long tool runs and no helpers. If it really needs work, say so in one line and "
+                "the voice will dig in. The voice asks: {question}")
+QUICK_QUESTION_CHARS = 1000
+
+
+def quick_notice(question: str) -> str:
+    """A ``remember`` request's turn text, before the caller's own words: answer briefly (the voice's own question, kept
+    to one line)."""
+    return QUICK_NOTICE.format(question=" ".join(str(question or "").split())[:QUICK_QUESTION_CHARS] or "(no question)")
 PREVIEW_CHARS = 120
 MAX_HELD = 200
 

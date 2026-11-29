@@ -153,6 +153,11 @@ def test_matrix_call_answer_briefs_the_waiting_ring_on_the_gateway_loop(monkeypa
             def status(self, room_id):
                 return {"state": "ringing", "direction": "incoming", "mode": "matrix_2_0", "brief": "none"}
 
+            def late_brief(self, room_id, memory, opening):
+                late.append((asyncio.get_running_loop(), room_id, memory, opening))
+                return False  # no call picked up without a brief either
+
+        late = []
         runner, adapter = SimpleNamespace(_gateway_loop=loop), SimpleNamespace(_rtc=Rtc())
         monkeypatch.setattr(smt, "_live_adapter", lambda platform, **kw: (runner, adapter))
         env = {"HERMES_SESSION_PLATFORM": "matrix", "HERMES_SESSION_CHAT_ID": ROOM, "HERMES_SESSION_USER_ID": PEER}
@@ -161,6 +166,7 @@ def test_matrix_call_answer_briefs_the_waiting_ring_on_the_gateway_loop(monkeypa
         assert out["state"] == "answering" and out["brief"] == "kip"
         assert briefs == [(loop, ROOM, MEMORY, OPENING)]  # the ring's future belongs to the gateway loop
         assert "error" in json.loads(T.matrix_call({"action": "answer"}))  # nothing waits for a second brief
+        assert late == [(loop, ROOM, "", "")]  # it was offered to a call answered without one, on the gateway loop
     finally:
         loop.call_soon_threadsafe(loop.stop)
 

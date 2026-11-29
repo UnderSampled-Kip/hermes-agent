@@ -853,7 +853,9 @@ class GatewayBusySessionMixin:
         the bot, a bare silence marker must not end the turn, and once another sender's input joins
         it the turn has no single actor (approvals raised after it fail closed). Returns the turn,
         or None when a newer turn already owns the slot. A plugin turn waiting for the session's
-        background work stops waiting, as for a person's queued input."""
+        background work stops waiting, as for a person's queued input. *event* is marked folded: its own
+        processing ends here, its turn does not."""
+        event._folded_into_running_turn = True
         from gateway.run_plugin_injection import person_input_joined_turn
         person_input_joined_turn(self, session_key)
         turn = self._session_state(session_key).turn

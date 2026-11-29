@@ -56,6 +56,11 @@ _EMOJI_RE = re.compile(
 _VARIATION_SELECTOR_RE = re.compile("[︎️]")
 
 
+def strip_emoji(text: str) -> str:
+    """``text`` without emoji, pictographs or variation selectors (nothing else changes)."""
+    return _EMOJI_RE.sub("", _VARIATION_SELECTOR_RE.sub("", text or ""))
+
+
 def strip_markdown_for_tts(text: str) -> str:
     """Strip Markdown/Telegram formatting while preserving readable words."""
     if not text:

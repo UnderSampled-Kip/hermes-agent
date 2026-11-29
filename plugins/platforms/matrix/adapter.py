@@ -2449,7 +2449,7 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             user_name=source.user_name, allow_gateway_control=False))
 
     async def _rtc_deliver_voice_request(self, room_id: str, user_id: str, text: str, *,
-                                         request_id: str = "", attributed: bool = True) -> None:
+                                         request_id: str = "", attributed: bool = True, quick: bool = False) -> None:
         """Delegated voice work becomes a turn of the call's backing room's normal text session: the caller's
         words as the user message, ``MessageType.VOICE`` as its origin, and nothing else.
 
@@ -2464,9 +2464,13 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         identity = await self._resolve_room_identity(room_id)
         chat_type = "dm" if identity.chat_type == "dm" else "group"
         message_id = request_id or f"{_RTC_REQUEST_PREFIX}{uuid.uuid4().hex}"
+        question = text
         text = self._rtc_rooms.take_request(room_id) or text  # the caller's latest words are this turn's message
         if not text.strip():
             raise ValueError("a spoken request without words")
+        if quick:  # the voice's ``remember``: Kip is told to answer in a sentence or two, without long tool runs
+            from plugins.platforms.matrix.rtc.call_room import quick_notice
+            text = quick_notice(question) if text.strip() == question.strip() else f"{quick_notice(question)}\n\n{text}"
         if attributed:
             sender, display_name = user_id, await self._get_display_name(room_id, user_id)
         else:
@@ -2662,6 +2666,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
 
     async def on_processing_start(self, event: MessageEvent) -> None:
         msg_id, room_id = event.message_id, event.source.chat_id
+        if str(msg_id or "").startswith(_RTC_RING_PREFIX) and self._rtc is not None:
+            self._rtc.ring_turn_started(room_id)  # Kip has the ring in hand: the pickup waits for him a little longer
         if str(msg_id or "").startswith(_RTC_REQUEST_PREFIX):
             return  # a spoken call request or a ring has no Matrix event to react to
         if self._reactions_enabled and msg_id and room_id and not event.metadata.get("matrix_reaction"):
@@ -2697,6 +2703,11 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         msg_id, room_id = event.message_id, event.source.chat_id
+        folded = self.__dict__.setdefault("_rtc_folded_rings", {})
+        if folded.get(room_id) not in (None, msg_id) and not getattr(event, "_folded_into_running_turn", False):
+            folded.pop(room_id, None)  # the turn that took a ring ended: no brief came in it, answer now
+            if self._rtc is not None:
+                self._rtc.ring_turn_done(room_id, outcome == ProcessingOutcome.SUCCESS)
         if self._is_spoken_request(event):
             if self._rtc is not None and msg_id:
                 self._rtc.note_turn_complete(msg_id, outcome == ProcessingOutcome.SUCCESS)
@@ -2706,6 +2717,14 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             await self._rtc_rooms.flush(room_id)  # what was said while the turn held the session
             return
         if str(msg_id or "").startswith(_RTC_RING_PREFIX):
+            if getattr(event, "_folded_into_running_turn", False):
+                # Steered into the turn already running (2026-11-26 16:23:05: a delegation result's turn): Kip reads
+                # the ring there, so its hand-off is not the end of his turn. Answering here picked up at 0.2 s,
+                # unbriefed, while Kip's answer came at 8 s. The turn's own end, or the brief timeout, answers.
+                folded[room_id] = msg_id
+                if self._rtc is not None:
+                    self._rtc.ring_turn_started(room_id)
+                return
             if self._rtc is not None:
                 self._rtc.ring_turn_done(room_id, outcome == ProcessingOutcome.SUCCESS)
             return

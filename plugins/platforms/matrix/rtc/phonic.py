@@ -15,6 +15,20 @@ Measured behaviour: ``PHONIC-RESEARCH.md`` §10.
                 is not saying words, a bare ``generate_reply`` asks for the reply. On the 2026-11-25 call three
                 results sat unspoken until the caller spoke: Phonic had left the voice's pre-tool line open (0 ms
                 or held until the caller's next words) and delivered nothing while it waited.
+  hang up       the inline ``custom_websocket`` tool ``hang_up`` (async, no response awaited): the voice calls it once the
+                caller is clearly done. The call ends when Phonic says the voice has finished and no non-silent audio
+                has come for ``HANGUP_TAIL_S`` (Phonic paces speech at real time, and streams silence frames while
+                idle, so those never count), at most ``HANGUP_MAX_S`` after the request. A voice that called it without
+                a goodbye since the caller last spoke, and has still not started ``GOODBYE_CHECK_S`` later, is asked for
+                one (``generate_reply`` with a system message).
+                One goodbye: once the voice has finished a goodbye after the request, the call ends ``HANGUP_TAIL_S``
+                later even if it starts talking again, and a goodbye still going ``GOODBYE_MAX_S`` after the request is
+                cut there (2026-11-26 16:15 and 16:28: one 9-10 s stretch of three goodbyes, "I'm still here if you
+                need anything else", from an async tool Phonic "fires and forgets" while the conversation goes on; the
+                tool's Phonic flags forbid that, and this holds if they don't).
+                Only substantive new speech from the caller cancels (``_cancels_hangup``): a farewell or filler
+                ("Uh, goodbye", "Bye.", "Hello?") does not. The gateway then ends the call as ``matrix_call hangup``
+                does, so Kip gets the usual ``call:ended`` turn.
   thinking      ``add_system_message`` (silent, does not interrupt). It does not reach a pending tool call's reply,
                 so delegation progress is Unsupported.
   notify        ``add_system_message``, then a bare ``generate_reply`` once neither side is speaking: the voice
@@ -55,7 +69,29 @@ CATCH_UP = 3  # frames a tick while behind real time
 RESULT_GRACE_S = 1.5  # a delegation result Phonic has not started voicing by now is asked for (it normally takes <0.7 s)
 WORDS_RECENT_S = 0.8  # the caller said a word this recently: they are talking, and Phonic answers after them
 VOICE_TOOL = "dig_in"  # the voice's delegation: its own deeper mind, memory, tools and helpers
+QUICK_TOOL = "remember"  # the same delegation for fast recall in a sentence or two (Kip is told to be brief)
 TOOL_TIMEOUT_MS = 180_000  # Phonic's ceiling
+HANGUP_TOOL = "hang_up"  # the voice ends the call itself once the caller is done (after its goodbye has played out)
+HANGUP_SETTLE_S = 1.0  # a goodbye said just after the tool call has started by now
+# Past the voice's last non-silent audio: the consumer's and the network's latency, so the last syllable is heard. A
+# play-out clock of every forwarded frame overshot: Phonic's idle silence frames arrive about as fast as real time, so
+# any backlog never drained (2026-11-26 15:02:26: the goodbye had ended, the call stayed up 2.6 s until the caller's
+# own "Bye." cancelled it).
+HANGUP_TAIL_S = 0.8
+HANGUP_MAX_S = 20.0  # the voice never ends its turn: hang up anyway
+GOODBYE_MAX_S = 6.0  # a goodbye still going this long after the request is chatter: the call ends anyway
+GOODBYE_CHECK_S = 0.8  # a voice that called hang_up silent and has not started speaking by then is asked for a goodbye
+GOODBYE_WAIT_S = 4.0  # a voice asked for its missing goodbye that has not started by then: hang up anyway
+GOODBYE_PROMPT = ("You are hanging up this call now. Say a short goodbye to the caller in your own words, and nothing "
+                  "else.")
+# A caller utterance after a hang-up request cancels it only when it is substantive: a hold phrase, or at least
+# HOLD_WORDS words that are neither farewell nor filler. "Uh, goodbye" (15:02:03) and "Bye." (15:02:29) did cancel it.
+HOLD_PHRASES = ("wait", "hold on", "hang on", "one more", "actually", "don't", "do not", "not yet", "stop")
+HOLD_WORDS = 4
+FAREWELL_WORDS = frozenset(
+    "bye goodbye byebye see ya you later soon talk take care thanks thank cheers ok okay yep yes yeah yup sure alright "
+    "right great good night goodnight uh um mm mhm hmm oh ah hello hi too then so cool perfect love kip same have nice "
+    "day evening morning".split())
 CLOSE_DURATION_CAP = 4505
 MIDCALL_POKE_S = 45  # Phonic allows 1-120 s, one value for the whole call
 SILENCE = bytes(FRAME_BYTES)
@@ -95,7 +131,7 @@ def dig_in_tool() -> dict:
         "tool_schema": {"type": "function", "function": {
             "name": VOICE_TOOL, "strict": True,
             "description": "Reach your own deeper mind: your memory, files, tools and helpers. Use it to do things "
-                           "(hang up this call, search the web, send and read texts, look at this machine, recall "
+                           "(search the web, send and read texts, look at this machine, recall "
                            "memory and past work), to find out anything you don't know rather than guess, and to "
                            "think something through. The result is what you did, found or worked out: tell it as "
                            "your own, in the first person ('I sent you…', 'I worked out…').",
@@ -106,6 +142,47 @@ def dig_in_tool() -> dict:
         "wait_for_response": True,
         "allow_tool_chaining": False,  # required with wait_for_response
         "tool_call_output_timeout_ms": TOOL_TIMEOUT_MS,
+    }
+
+
+def remember_tool() -> dict:
+    """``dig_in``'s quick sibling: the same delegation, for recall in a sentence or two (Kip's turn gets a notice to
+    answer briefly, without long tool runs). It is the voice's way not to guess, so it is described to be used often."""
+    tool = dig_in_tool()
+    tool["tool_schema"]["function"].update({
+        "name": QUICK_TOOL,
+        "description": "Recall what you know, fast: what we were doing, what's pending, whether something actually "
+                       "happened or got done, a name, a number, a detail. The answer comes back in a sentence or two "
+                       "within seconds. Use it whenever you would otherwise guess, and whenever you're missing "
+                       "context. For anything that takes doing (searching, sending, reading files, working something "
+                       "out), use dig_in instead.",
+        "parameters": {"type": "object", "additionalProperties": False, "required": ["question"],
+                       "properties": {"question": {"type": "string",
+                                                   "description": "What to recall or check, as a short question."}}}})
+    return tool
+
+
+def hang_up_tool() -> dict:
+    """The voice's own hang-up. Async and not awaited: the voice says goodbye while the gateway waits for it to finish
+    and for that audio to play out, then ends the call (``PhonicVoice._hangup_if_done``)."""
+    return {
+        "type": "custom_websocket",
+        "tool_schema": {"type": "function", "function": {
+            "name": HANGUP_TOOL, "strict": True,
+            "description": "End this call. Only when the caller is clearly done: they said goodbye or bye, or told you "
+                           "to hang up. Never on your own initiative, never mid-conversation, never while they are "
+                           "still talking or waiting on something you said you'd do. Say your short goodbye out loud "
+                           "first, then call this; the line stays open until your goodbye has been heard.",
+            "parameters": {"type": "object", "additionalProperties": False, "required": [], "properties": {}}}},
+        "execution_mode": "async",
+        "wait_for_response": False,
+        # Phonic's own timing flags (docs/build/tools/how_tools_execute.md): the goodbye is spoken first and the tool
+        # is dispatched once it has been said, and no reply follows the tool. Without the last, Phonic generated a
+        # second goodbye after the call (2026-11-26 16:15:27: two back to back, 11 s to hang up).
+        "require_speech_before_tool_call": True,
+        "wait_for_speech_before_tool_call": True,
+        "forbid_speech_after_tool_call": True,
+        "tool_call_output_timeout_ms": 30_000,
     }
 
 
@@ -128,7 +205,7 @@ def config_message(*, model: str, voice: str, instructions: str, startup: str, o
         # Mid-call silence: Phonic's poke always speaks (measured: it never ended in choose_not_to_respond), so it is
         # long; the model writes it from the conversation so far.
         "no_input_poke_sec": poke_s or MIDCALL_POKE_S, "generate_no_input_poke_text": True,
-        "tools": [dig_in_tool(), STAY_QUIET_TOOL],
+        "tools": [dig_in_tool(), remember_tool(), hang_up_tool(), STAY_QUIET_TOOL],
     }
     if speed is not None:
         message["audio_speed"] = speed
@@ -174,6 +251,15 @@ class PhonicVoice:
         self._result_due = 0.0  # when a delegation result went back and the voice has not started voicing it
         self._words_heard = 0.0  # when the caller's last transcribed word arrived
         self._said: list[str] = []
+        self._hangup_at = 0.0  # when the voice asked to hang up (0: it has not)
+        self._goodbye_check = False  # the voice called hang_up without having spoken since the caller: see if it does
+        self._goodbye_asked = 0.0  # when the voice, hanging up without a goodbye, was asked for one
+        self._user_started = 0.0  # when the caller's current (or last) utterance started
+        self._voice_started = 0.0  # when the voice last took the floor
+        self._voice_since_caller = False  # the voice has spoken since the caller last finished
+        self._voice_finished = 0.0  # when the voice last finished (or was cut off)
+        self._goodbye_end = 0.0  # when the voice finished its goodbye, hanging up (0: not yet)
+        self._hangup_ids: set[str] = set()
         self._n = 0
         self.conversation_id = ""
 
@@ -222,6 +308,11 @@ class PhonicVoice:
     def _transcript(self, role: str, parts: list[str]) -> None:
         text = (" " if role == "user" else "").join(p.strip() if role == "user" else p for p in parts).strip()
         parts.clear()
+        if (text and role == "user" and self._hangup_at and self._user_started > self._hangup_at
+                and _cancels_hangup(text)):
+            self._hangup_at = self._goodbye_asked = self._goodbye_end = 0.0  # the caller is not done after all
+            self._goodbye_check = False
+            logger.info("Matrix RTC: Phonic hang-up cancelled: the caller said more than a goodbye")
         if text:
             self._n += 1
             self._emit({"type": "transcript", "role": role, "text": text,
@@ -252,8 +343,17 @@ class PhonicVoice:
             self._transcript("user", self._heard)
         if kind in _LOGGED:
             logger.info("Matrix RTC: Phonic %s%s", kind, _detail(message))
+        if kind in {"assistant_finished_speaking", "interrupted_response"}:
+            self._voice_finished = time.monotonic()
+            if self._hangup_at and not self._goodbye_end and self._voice_started >= self._hangup_at - HANGUP_SETTLE_S:
+                self._goodbye_end = self._voice_finished  # its goodbye is said: whatever it starts next is chatter
         if kind == "assistant_started_speaking":
             self._result_due = 0.0  # the voice took the floor: a pending result is being (or will be) voiced
+            self._voice_started, self._voice_since_caller = time.monotonic(), True
+        elif kind == "user_started_speaking":
+            self._user_started = time.monotonic()
+        elif kind == "user_finished_speaking":
+            self._voice_since_caller = False
         if kind in _SPEAKING:
             who, on = _SPEAKING[kind]
             setattr(self, who, on)
@@ -283,11 +383,22 @@ class PhonicVoice:
         elif kind == "interrupted_response":
             self._said[:] = [str(message.get("text") or "")]  # what was actually spoken
             self._transcript("assistant", self._said)
-        elif kind == "tool_call" and message.get("tool_name") == VOICE_TOOL:
+        elif kind == "tool_call" and message.get("tool_name") in (VOICE_TOOL, QUICK_TOOL):
             params = message.get("parameters") if isinstance(message.get("parameters"), dict) else {}
+            quick = message.get("tool_name") == QUICK_TOOL
             self._emit({"type": "delegation", "id": str(message.get("tool_call_id") or ""),
-                        "text": str(params.get("request") or "")})
-        elif kind == "tool_call_output_processed" and message.get("timed_out"):
+                        "text": str(params.get("question" if quick else "request") or ""), "quick": quick})
+        elif kind == "tool_call" and message.get("tool_name") == HANGUP_TOOL:
+            self._hangup_ids.add(str(message.get("tool_call_id") or ""))
+            if not self._hangup_at:
+                self._hangup_at = time.monotonic()
+                # Speech-first dispatch: the goodbye has already been said (and finished) when the tool arrives.
+                self._goodbye_end = (self._voice_finished if self._voice_since_caller and not self._voice_speaking
+                                     else 0.0)
+                # 15:02:02 the voice went straight to silence; 15:02:18 it spoke 0.1 s after the call. Judged later.
+                self._goodbye_check = not self._voice_since_caller and not self._voice_speaking
+        elif (kind == "tool_call_output_processed" and message.get("timed_out")
+              and str(message.get("tool_call_id") or "") not in self._hangup_ids):
             self._emit({"type": "error", "message": "delegation timed out at Phonic's tool timeout"})
         elif kind == "conversation_created":
             self.conversation_id = str(message.get("conversation_id") or "")
@@ -314,6 +425,7 @@ class PhonicVoice:
             tick += FRAME_S
             self._wake_if_quiet()  # a reply grace that ran out
             self._ask_for_result()
+            self._hangup_if_done()
             await asyncio.sleep(max(0.0, tick - loop.time()))
 
     async def events(self) -> AsyncIterator[dict]:
@@ -339,6 +451,36 @@ class PhonicVoice:
             logger.info("Matrix RTC: Phonic had not voiced the delegation result after %.1f s; asking for the reply",
                         RESULT_GRACE_S)
             asyncio.ensure_future(self._send({"type": "generate_reply"}))
+
+    def _hangup_if_done(self) -> None:
+        """The voice asked to hang up: once it has stopped (no turn, no recent audio, nothing due) and everything it sent
+        has reached the caller (``HANGUP_TAIL_S`` past its last non-silent audio), and any goodbye it was asked for has
+        been said, the call ends; at the latest ``HANGUP_MAX_S`` after the request."""
+        if not self._hangup_at:
+            return
+        now = time.monotonic()
+        waited = now - self._hangup_at
+        if self._goodbye_check and (self._voice_started >= self._hangup_at or self._voice_speaking
+                                    or self._voice_heard >= self._hangup_at):
+            self._goodbye_check = False  # it is saying goodbye on its own (its turn, or its audio, came)
+        elif self._goodbye_check and waited >= GOODBYE_CHECK_S and not self._user_speaking and self._ws is not None:
+            self._goodbye_check, self._goodbye_asked = False, now
+            logger.info("Matrix RTC: Phonic hang-up without a goodbye; asking the voice for one")
+            asyncio.ensure_future(self._send({"type": "generate_reply", "system_message": GOODBYE_PROMPT}))
+        quiet = not self._voice_speaking and now - self._voice_heard >= HANGUP_TAIL_S
+        goodbye_due = (self._goodbye_asked and self._voice_started < self._goodbye_asked
+                       and now - self._goodbye_asked < GOODBYE_WAIT_S)
+        # Its goodbye is said and has played out; a turn it started after that is chatter and does not hold the line.
+        said = (self._goodbye_end and now - self._goodbye_end >= HANGUP_TAIL_S
+                and (self._voice_started > self._goodbye_end or quiet))
+        rambling = self._voice_speaking and now - max(self._hangup_at, self._voice_started) >= GOODBYE_MAX_S
+        if waited >= HANGUP_MAX_S or rambling or (said and not self._user_speaking) or (
+                waited >= HANGUP_SETTLE_S and quiet and not goodbye_due
+                and not self._goodbye_check and not self._user_speaking):
+            self._hangup_at = self._goodbye_asked = self._goodbye_end = 0.0
+            self._goodbye_check = False
+            logger.info("Matrix RTC: Phonic voice hung up (%.1f s after asking)", waited)
+            self._emit({"type": "hangup"})
 
     async def thinking(self, text: str, delegation_id: Optional[str] = None) -> None:
         if delegation_id is not None:
@@ -378,6 +520,17 @@ class PhonicVoice:
             if session is not None:
                 with contextlib.suppress(Exception):
                     await session.close()
+
+
+def _cancels_hangup(text: str) -> bool:
+    """A caller utterance after a hang-up request that means they are not done: a hold phrase, or at least
+    ``HOLD_WORDS`` words that are neither farewell nor filler. Farewells, thanks and "hello?" never cancel."""
+    import re
+    lowered = text.lower().replace("\u2019", "'")
+    words = re.findall(r"[a-z']+", lowered)
+    if any(re.search(rf"\b{re.escape(phrase)}\b", lowered) for phrase in HOLD_PHRASES):
+        return True
+    return sum(1 for w in words if w.strip("'") not in FAREWELL_WORDS) >= HOLD_WORDS
 
 
 # Phonic's turn and tool events, logged so a live call's timeline can be read back (no audio, no text bodies).

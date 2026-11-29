@@ -865,7 +865,9 @@ def build_spoken_system_prompt(*, platform: str, model: str = "", provider: str 
     identity, _soul_loaded = _identity_parts(speaker, None)
     stable = _join_tier([*identity, platform_hint(speaker)])
     volatile = _join_tier([*_memory_parts(speaker), _timestamp_line(speaker)])
-    return "\n\n".join(p for p in (stable, volatile) if p)
+    # No emoji reach a voice: SOUL.md's written sign-off (a 🦊) became spoken text on a call (2026-11-26 16:15).
+    from tools.tts_text_normalize import strip_emoji
+    return strip_emoji("\n\n".join(p for p in (stable, volatile) if p))
 
 
 def build_system_prompt(agent: Any, system_message: Optional[str] = None) -> str:
