@@ -27,16 +27,18 @@ MAX_HELD = 200
 
 @dataclass
 class Utterance:
-    role: str  # "user" (the caller) or "assistant" (the voice)
+    role: str  # "user" (the caller, or a text's sender) or "assistant" (the voice)
     text: str
     utterance_id: str
     call_id: str
+    origin: str = "spoken"  # SPOKEN_ORIGIN, or TEXT_ORIGIN for a text the voice was given during the call
 
 
 @dataclass
 class Held:
-    event: Any  # the text's MessageEvent, exactly as it would have been admitted
+    event: Any  # the message's MessageEvent, exactly as it would have been admitted
     read: bool = False
+    whole: bool = True  # given to the voice whole (a short text); else the voice only got a notification
 
 
 @dataclass
@@ -55,15 +57,41 @@ def preview(event: Any) -> dict[str, Any]:
 
 
 PREVIEW_TYPE = "matrix_text"
+TEXT_ORIGIN = "text"
+NOTIFICATION_TYPE = "matrix_notification"
+INLINE_CHARS = 400  # default cutoff: a plain text up to this long reaches the voice whole (``rtc_text_inline_chars``)
+STARTS_CHARS = 80  # how much of a long text a notification shows
+_KINDS = {"photo": "image", "image": "image", "audio": "audio", "voice": "audio", "video": "video", "document": "file"}
 
 
-def preview_content(preview: dict[str, Any]) -> str:
-    """How the voice model sees a held text: the one place its shape is decided (tailor here). It reaches the model as
-    quiet context (the backend's ``thinking``); no wording of ours goes with it."""
+def text_item(event: Any, inline_chars: int = INLINE_CHARS) -> dict[str, Any]:
+    """A held message as the call is told about it, like a smartwatch: a short plain text whole (``kind`` "text");
+    a long text, an image, a file or anything else as a notification only (its kind and a short preview)."""
+    text = str(event.text or "").strip()
+    item = {"id": str(event.message_id or ""), "sender": str(event.user_id or ""),
+            "name": str(event.user_name or event.user_id or "")}
+    media = list(getattr(event, "media_urls", None) or ())
+    kind_name = str(getattr(getattr(event, "message_type", None), "value", "") or "").lower()
+    if media or kind_name in _KINDS:
+        source = getattr(event, "raw_message", None) or {}
+        name = str((source.get("body") if isinstance(source, dict) else "") or text)  # Matrix media body: the file name
+        return {**item, "kind": _KINDS.get(kind_name, "file"), "file": name[:120]}
+    if len(text) <= inline_chars:
+        return {**item, "kind": "text", "text": text}
+    return {**item, "kind": "long_text", "chars": len(text), "starts": text[:STARTS_CHARS]}
+
+
+def text_content(item: dict[str, Any]) -> str:
+    """How the voice is given a message that arrived during the call: the one place its shape is decided (tailor here).
+    Structured data only; how to respond is the voice's standing instructions. A short text is whole; anything else
+    is a notification the voice can respond to and hand to ask_kip to open."""
     import json
-    return json.dumps({"type": PREVIEW_TYPE, "from": preview.get("name") or preview.get("sender") or "",
-                       "preview": preview.get("text") or "", "truncated": bool(preview.get("truncated"))},
-                      ensure_ascii=False)
+    sender = item.get("name") or item.get("sender") or ""
+    if item.get("kind") == "text":
+        return json.dumps({"type": PREVIEW_TYPE, "from": sender, "text": item.get("text") or ""}, ensure_ascii=False)
+    note = {"type": NOTIFICATION_TYPE, "from": sender, "kind": item.get("kind")}
+    note.update({k: item[k] for k in ("chars", "starts", "file") if item.get(k)})
+    return json.dumps(note, ensure_ascii=False)
 
 
 class CallRooms:
@@ -118,18 +146,47 @@ class CallRooms:
             u = room.unrecorded[0]
             try:
                 await db.append_observed_message(entry.session_id, f"rtc:{u.call_id}:{u.utterance_id}", u.role, u.text,
-                                                 {"origin": SPOKEN_ORIGIN, "call_id": u.call_id})
+                                                 {"origin": u.origin, "call_id": u.call_id})
             except Exception as exc:  # most often a turn holds the lease: retried at the next flush
                 logger.debug("Matrix RTC: call utterance deferred (%s)", exc)
                 return
             room.unrecorded.pop(0)
 
     # ── held texts ──────────────────────────────────────────────────────────────────────────────────
-    def hold(self, room_id: str, event: Any) -> dict[str, Any]:
+    def hold(self, room_id: str, event: Any, inline_chars: int = INLINE_CHARS) -> dict[str, Any]:
+        item = text_item(event, inline_chars)
         room = self._room(room_id)
-        room.held.append(Held(event))
+        room.held.append(Held(event, whole=item["kind"] == "text"))
         del room.held[:-MAX_HELD]
-        return preview(event)
+        return item
+
+    async def open_for_kip(self, room_id: str, call_id: str, group: bool = False) -> list[Any]:
+        """The voice handed over to Kip (``ask_kip``): the messages it only had notifications for are opened for him,
+        in full, on this turn. A long text becomes a row of the call (the sender's words, ``origin: text``) before the
+        turn; media rides on the turn's own event (the caller returns their events). All of them are read now."""
+        opened = [h for h in self._room(room_id).held if not h.read and not h.whole]
+        for h in opened:
+            h.read = True
+            event = h.event
+            if not getattr(event, "media_urls", None):
+                text = str(event.text or "")
+                if group:
+                    text = f"[{event.user_name or event.user_id}] {text}"
+                self._room(room_id).unrecorded.append(
+                    Utterance("user", text, f"text:{event.message_id}", call_id, TEXT_ORIGIN))
+        if opened:
+            await self.flush(room_id)
+        return [h.event for h in opened]
+
+    async def given_to_voice(self, room_id: str, event_id: str, call_id: str, content: str) -> Optional[Any]:
+        """The voice has the held text ``event_id``: it is read, and Kip's session gets it as a row of the call (the
+        sender's words as a user message, ``origin: text``) for his next turn. The event, or None if not held."""
+        found = self.read(room_id, [event_id])
+        if not found:
+            return None
+        self._room(room_id).unrecorded.append(Utterance("user", content, f"text:{event_id}", call_id, TEXT_ORIGIN))
+        await self.flush(room_id)
+        return found[0].event
 
     def listing(self, room_id: str) -> list[dict[str, Any]]:
         return [{**preview(h.event), "read": h.read} for h in self._room(room_id).held]

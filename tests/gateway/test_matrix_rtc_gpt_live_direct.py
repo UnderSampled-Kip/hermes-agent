@@ -101,11 +101,12 @@ def test_the_interface_maps_onto_v3_events_in_500_byte_chunks():
     asyncio.run(live.open("Base.", offer_sdp="v=0"))
     asyncio.run(live.commentary("dl-1", "é" * 400))  # 800 bytes
     asyncio.run(live.thinking("progress", delegation_id="dl-1"))
-    asyncio.run(live.thinking('{"type": "matrix_text"}'))
+    asyncio.run(live.notify('{"type": "matrix_text"}'))
     sent = http.ws.sent
+    # Kip's answer and a text that arrived are spoken (speakable); delegation progress is quiet (commentary).
     assert [(e["type"], e.get("channel")) for e in sent] == [
-        ("delegation.context.append", "commentary"), ("delegation.context.append", "commentary"),
-        ("delegation.context.append", "commentary"), ("session.context.append", "commentary")]
+        ("delegation.context.append", "speakable"), ("delegation.context.append", "speakable"),
+        ("delegation.context.append", "commentary"), ("session.context.append", "speakable")]
     assert all(len(e["content"][0]["text"].encode()) <= 500 for e in sent)
     for gone in ("opening", "instructions_append", "cancel", "create_call", "connect_sideband"):
         assert not hasattr(live, gone)
@@ -130,6 +131,7 @@ def test_sideband_events_become_the_interfaces_events():
 class _FakeDirect:
     def __init__(self, events):
         self._events, self.commentaries, self.thoughts, self.closed = list(events), [], [], False
+        self.notified = []
 
     MEDIA = "webrtc"
 
@@ -148,6 +150,9 @@ class _FakeDirect:
 
     async def thinking(self, text, delegation_id=None):
         self.thoughts.append((delegation_id, text))
+
+    async def notify(self, text):
+        self.notified.append(text)
 
     async def close(self):
         self.closed = True
@@ -192,10 +197,9 @@ async def test_the_service_runs_the_call_through_the_gateway_held_session():
     await asyncio.sleep(0.05)
     assert fake.thoughts == [("dl-1", "Checking."), ("dl-1", "About 15 GB free.")]
     assert fake.commentaries == [("dl-1", "About 15 GB free.")]  # Kip's answer, voiced in the model's words
-    svc.note_held_message(ROOM, {"id": "$e", "sender": PEER, "name": "Alex", "text": "lunch?", "truncated": False})
+    svc.note_held_message(ROOM, {"id": "$e", "sender": PEER, "name": "Alex", "kind": "text", "text": "lunch?\nat one"})
     await asyncio.sleep(0.05)
-    assert json.loads(fake.thoughts[-1][1]) == {"type": "matrix_text", "from": "Alex", "preview": "lunch?",
-                                                "truncated": False} and fake.thoughts[-1][0] is None
+    assert [json.loads(t) for t in fake.notified] == [{"type": "matrix_text", "from": "Alex", "text": "lunch?\nat one"}]
     for task in call.tasks:
         task.cancel()
     await svc._release(call)

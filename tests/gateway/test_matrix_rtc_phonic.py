@@ -234,3 +234,53 @@ async def test_the_service_relays_pcm_and_ends_on_the_backends_reason():
     task.cancel()
     for t in call.tasks:
         t.cancel()
+
+
+@pytest.mark.asyncio
+async def test_interruption_matches_the_kip_agent_and_ask_kip_is_the_voices_own_reach():
+    ws = _WS([{"type": "ready_to_start_conversation"}])
+    voice, _ = _voice(ws)
+    await voice.open("Persona.")
+    config = ws.sent[0]
+    assert (config["turn_taking"], config["min_words_to_interrupt"], config["enable_assistant_backchannel"],
+            config["assistant_backchannel_aggressiveness"]) == ("standard", 3, True, 0.1)
+    description = config["tools"][0]["tool_schema"]["function"]["description"]
+    assert description.startswith("Your own deeper memory and tools") and "Kip" not in description
+    await voice.close()
+
+
+@pytest.mark.asyncio
+async def test_a_text_wakes_the_voice_at_the_next_gap_never_mid_utterance():
+    ws = _WS([{"type": "ready_to_start_conversation"}])
+    voice, _ = _voice(ws)
+    await voice.open("Persona.")
+
+    async def seen(predicate):
+        for _ in range(200):
+            if predicate():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("not seen")
+
+    ws.feed({"type": "user_started_speaking"})
+    await seen(lambda: voice._user_speaking)
+    await voice.notify('{"type": "matrix_text", "text": "lunch?"}')
+    assert ws.of("add_system_message") and not ws.of("generate_reply")  # Alex is talking: wait
+    ws.feed({"type": "user_finished_speaking"})
+    ws.feed({"type": "assistant_started_speaking"})
+    await seen(lambda: voice._voice_speaking)
+    assert not ws.of("generate_reply")  # now the voice is answering him: still wait
+    ws.feed({"type": "assistant_finished_speaking"})
+    await seen(lambda: ws.of("generate_reply"))
+    assert ws.of("generate_reply") == [{"type": "generate_reply"}]  # bare: the content and wording are the model's
+    assert not ws.of("say")
+    await asyncio.sleep(1.1)  # past the tail of the voice's last audio
+    await voice.notify('{"type": "matrix_text", "text": "and milk"}')  # at a gap already: right away
+    await seen(lambda: len(ws.of("generate_reply")) == 2)
+    ws.feed({"type": "audio_chunk", "text": "", "audio": base64.b64encode(b"\1\0" * 480).decode()})  # talking, unmarked
+    await seen(lambda: voice._voice_heard)
+    await voice.notify('{"type": "matrix_text", "text": "and bread"}')
+    await asyncio.sleep(0.1)
+    assert len(ws.of("generate_reply")) == 2  # waits for the tail
+    await seen(lambda: len(ws.of("generate_reply")) == 3)
+    await voice.close()

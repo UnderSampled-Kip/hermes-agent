@@ -184,7 +184,7 @@ def test_a_text_during_a_call_is_held_without_a_turn_or_receipt_and_previewed():
         await asyncio.sleep(0.01)
 
     asyncio.run(run())
-    assert adapter._rtc.previews == [{"id": "$e1", "sender": PEER, "name": "Alex", "text": "lunch at 1?", "truncated": False}]
+    assert adapter._rtc.previews == [{"id": "$e1", "sender": PEER, "name": "Alex", "kind": "text", "text": "lunch at 1?"}]
     assert [t.text for t in turns] == ["/stop"] and receipts == ["$e2"]  # a command is never held
 
 
@@ -255,3 +255,100 @@ async def test_the_service_wakes_the_room_only_after_a_connected_call():
     unanswered = Call(room_id="!r2:x", controller=PEER, direction="outgoing", state="calling")
     await svc._end(unanswered, "no answer")
     assert len(ended) == 1
+
+
+def test_a_text_given_to_the_voice_is_read_receipted_and_recorded_for_kip_and_not_at_hang_up(db):
+    """Alex's texts wake the voice with their whole text; once the voice has one it is read (receipt), Kip's session
+    gets it as a row of the call (origin text) for his next turn, and only texts never given come back at hang-up."""
+    adapter, receipts, turns = _matrix_adapter()
+    adapter.__dict__["_rtc_rooms_"] = CallRooms(_Adapter(db))  # the call state, recording into a real session
+
+    async def run():
+        for event_id, body in (("$e1", "lunch at 1?\nbring the charger"), ("$e2", "and milk")):
+            await adapter._handle_text_message(ROOM, PEER, event_id, 0.0, {"body": body, "msgtype": "m.text"}, {})
+        item = adapter._rtc.previews[0]
+        await adapter._rtc_text_delivered(ROOM, item["id"], "c1", json.dumps({"type": "matrix_text", "text": item["text"]}))
+        await asyncio.sleep(0.01)
+        delivered_receipts = list(receipts)
+        await adapter._rtc_call_ended(ROOM, "c1", "hung up")
+        await asyncio.sleep(0.01)
+        return item, delivered_receipts
+
+    item, delivered_receipts = asyncio.run(run())
+    assert item["text"] == "lunch at 1?\nbring the charger"  # whole, not the first line
+    assert delivered_receipts == ["$e1"]
+    rows = [r for r in db.get_messages("s") if "matrix_text" in str(r["content"])]
+    assert [(r["role"], json.loads(r["content"])["text"]) for r in rows] == [("user", "lunch at 1?\nbring the charger")]
+    meta = rows[0]["display_metadata"]
+    assert (json.loads(meta) if isinstance(meta, str) else meta)["origin"] == "text"
+    (wake,) = turns
+    assert wake.text == "\n\n".join([CALL_ENDED_TEXT, "and milk"])  # only the text the voice never had
+
+
+def test_like_a_smartwatch_long_texts_and_images_only_notify_and_handing_over_opens_them_for_kip(db):
+    """A short plain text reaches the voice whole; a long text or an image only as a notification (kind and a short
+    preview) and stays unread. When the voice hands over (ask_kip), Kip's turn gets them in full and they are read.
+    Never opened, they come back at hang-up."""
+    from plugins.platforms.matrix.rtc.call_room import text_content
+    adapter, receipts, turns = _matrix_adapter()
+    adapter.__dict__["_rtc_rooms_"] = CallRooms(_Adapter(db))
+    paste = "log line\n" * 300
+    image = MessageEvent(text="screenshot.png", source=_text("$img", "").source, message_id="$img", user_id=PEER,
+                         user_name="Alex", message_type=MessageType.PHOTO, media_urls=["/cache/screenshot.png"],
+                         media_types=["image/png"], raw_message={"body": "screenshot.png"})
+    later = MessageEvent(text="clip.mp4", source=_text("$vid", "").source, message_id="$vid", user_id=PEER,
+                         user_name="Alex", message_type=MessageType.VIDEO, media_urls=["/cache/clip.mp4"],
+                         media_types=["video/mp4"])
+
+    async def run():
+        long_item = adapter._rtc_rooms.hold(ROOM, _text("$long", paste), 400)
+        image_item = adapter._rtc_rooms.hold(ROOM, image, 400)
+        await adapter._rtc_deliver_voice_request(ROOM, PEER, "can you open what I sent?", request_id="rtc-x",
+                                                 attributed=True)
+        await asyncio.sleep(0.01)
+        opened_receipts = list(receipts)
+        adapter._rtc_rooms.hold(ROOM, later, 400)  # sent after the handover, never opened
+        await adapter._rtc_call_ended(ROOM, "c1", "hung up")
+        await asyncio.sleep(0.01)
+        return long_item, image_item, opened_receipts
+
+    long_item, image_item, opened_receipts = asyncio.run(run())
+    assert json.loads(text_content(long_item)) == {"type": "matrix_notification", "from": "Alex", "kind": "long_text",
+                                                   "chars": len(paste.strip()), "starts": paste.strip()[:80]}
+    assert json.loads(text_content(image_item)) == {"type": "matrix_notification", "from": "Alex", "kind": "image",
+                                                    "file": "screenshot.png"}
+    voice_turn, wake = turns
+    assert voice_turn.message_type == MessageType.VOICE and voice_turn.media_urls == ["/cache/screenshot.png"]
+    assert sorted(opened_receipts) == ["$img", "$long"]
+    rows = [r for r in db.get_messages("s") if r["content"] == paste]
+    assert len(rows) == 1 and rows[0]["role"] == "user"  # the long text, in full, for Kip's turn
+    assert wake.media_urls == ["/cache/clip.mp4"] and "clip.mp4" in wake.text  # never opened: back at hang-up
+
+
+def test_a_group_calls_own_turn_can_hang_up_but_not_place_calls(monkeypatch):
+    import threading
+    import plugins.platforms.matrix.tools as T
+    import tools.send_message_tool as smt
+    from plugins.platforms.matrix.rtc.protocol import call_principal
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    try:
+        asked = []
+
+        class Rtc:
+            me = (ME, "DEV")
+
+            async def hangup(self, room_id, *, requested_by):
+                asked.append((room_id, requested_by))
+                return {"state": "ended", "ended_reason": "hung up"}
+
+        monkeypatch.setattr(smt, "_live_adapter", lambda platform, **kw: (SimpleNamespace(_gateway_loop=loop),
+                                                                         SimpleNamespace(_rtc=Rtc())))
+        env = {"HERMES_SESSION_PLATFORM": "matrix", "HERMES_SESSION_CHAT_ID": ROOM,
+               "HERMES_SESSION_USER_ID": call_principal(ROOM)}
+        monkeypatch.setattr(T, "get_session_env", lambda name, default="": env.get(name, default))
+        assert json.loads(T.matrix_call({"action": "hangup"}))["state"] == "ended"
+        assert asked == [(ROOM, ME)]  # ended as Kip, the call's own decision
+        assert "error" in json.loads(T.matrix_call({"action": "start"}))
+    finally:
+        loop.call_soon_threadsafe(loop.stop)

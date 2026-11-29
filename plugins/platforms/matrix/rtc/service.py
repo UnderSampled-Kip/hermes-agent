@@ -31,6 +31,21 @@ logger = logging.getLogger(__name__)
 RING_TIMEOUT_S = 60.0
 # How long an inbound auto-join waits for Kip's call-start brief (his turn on the ring) before it answers without one.
 BRIEF_TIMEOUT_S = 20.0
+# The voice's standing instructions (the session instructions: the one place for standing framing). The voice IS Kip:
+# delegating reaches its own deeper memory and tools, never someone else.
+VOICE_PERSONA = ("You are Kip, Alex's assistant, on a voice call. You are one assistant: besides this conversation "
+                 "you have a deeper memory, files, tools and past work, which you reach with your delegation tool "
+                 "(ask_kip). That is you checking, never someone else: do not speak of a 'real Kip' or an 'other Kip'. "
+                 "When what you looked up comes back, tell the caller the key takeaway briefly; do not read out lists, "
+                 "code or long text. Keep replies short and natural for speech.")
+CAPABILITIES = ("What you can do through ask_kip, so never refuse these: hang up this call; search the web; send texts; "
+                "read texts and mark them read; look at this machine (files, disk, running programs); remember things "
+                "and look up your memory and past work. Hand anything beyond small talk to ask_kip.")
+TEXT_RULE = ("When a text arrives during the call, respond to it: act on it, answer it, or simply acknowledge it. Do "
+             "not read it out or restate what it says; the person who sent it knows (to 'running late', say something "
+             "like 'No worries, take your time', not 'you texted that you're running late'). Some messages arrive only as a "
+             "notification (a long text, an image, a file): you can respond to that, and to open one, hand it to "
+             "ask_kip.")
 # The voice's standing rule for the start of a call (session instructions; the brief itself is startup data).
 CALL_START_RULE = ("When a call starts: if your startup data has a suggested opening and the line is quiet, open the "
                    "call with it in your own words; if the caller speaks first, answer them naturally instead.")
@@ -82,6 +97,8 @@ class RTCConfig:
     voice_model: str = ""
     voice: str = ""
     voice_speed: float = 0.0  # 0: the provider's default
+    # A plain text up to this long reaches the call's voice whole; longer texts, images and files only as a notification.
+    text_inline_chars: int = 400
 
     @classmethod
     def from_env(cls, extra: Optional[dict] = None) -> "RTCConfig":
@@ -116,7 +133,8 @@ class RTCConfig:
                                      or "phonic").strip().lower(),
                    voice_model=str(get("MATRIX_RTC_VOICE_MODEL", "rtc_voice_model", "") or "").strip(),
                    voice=str(get("MATRIX_RTC_VOICE", "rtc_voice", "") or "").strip(),
-                   voice_speed=float(get("MATRIX_RTC_VOICE_SPEED", "rtc_voice_speed", 0) or 0))
+                   voice_speed=float(get("MATRIX_RTC_VOICE_SPEED", "rtc_voice_speed", 0) or 0),
+                   text_inline_chars=int(get("MATRIX_RTC_TEXT_INLINE_CHARS", "rtc_text_inline_chars", 400) or 400))
 
 
 @dataclass
@@ -687,14 +705,26 @@ class MatrixRTCService:
         call = self.calls.get(room_id)
         return bool(call is not None and call.connected and call.state in {"calling", "active"})
 
-    def note_held_message(self, room_id: str, preview: dict) -> None:
-        """A held text's preview for the call's voice (the consumer shapes it into its realtime item)."""
+    def note_held_message(self, room_id: str, item: dict) -> None:
+        """A message that arrived in the call's room wakes the voice at the next gap (``notify``), like a smartwatch: a
+        short plain text whole, which makes it read (receipt; Kip's session gets it); anything else as a notification
+        only, which leaves it unread until the voice hands it to Kip (``ask_kip`` opens it) or the hang-up."""
         call = self.calls.get(room_id)
-        if call is None or call.voice != "on" or call.state not in {"calling", "active"}:
+        if call is None or call.voice != "on" or call.state not in {"calling", "active"} or call.direct is None:
             return
-        from .call_room import preview_content
-        if call.direct is not None:  # quiet context, shaped in one place
-            self._spawn(call, self._quiet(call.direct, preview_content(preview)))
+        self._spawn(call, self._give_text(call, call.direct, item))
+
+    async def _give_text(self, call: Call, direct: Any, item: dict) -> None:
+        from .call_room import text_content
+        content = text_content(item)
+        try:
+            await direct.notify(content)
+        except Exception as exc:
+            logger.warning("Matrix RTC: text not given to the voice: %s", _safe(exc))
+            return
+        delivered = getattr(self.host, "_rtc_text_delivered", None)
+        if delivered is not None and item.get("kind") == "text":
+            await delivered(call.room_id, str(item.get("id") or ""), call.call_id, content)
 
     def note_reply(self, request_id: str, text: str) -> bool:
         """The handed-off request's turn sent (or edited) its answer: the voice may speak it. True when the request
@@ -1154,14 +1184,8 @@ class MatrixRTCService:
     def _voice_instructions(self) -> str:
         """The voice layer's persona/delegation policy (non-secret); Hermes itself answers delegations. The standing
         call-start rule says how to use a suggested opening in the startup data; the voice keeps the turn-taking."""
-        override = os.environ.get("MATRIX_RTC_VOICE_INSTRUCTIONS", "").strip()
-        if override:
-            return f"{override[:8000]}\n\n{CALL_START_RULE}\n\n{QUIET_RULE}"
-        persona = "You are a voice front end for a Hermes agent. Delegate every real request to the backend."
-        with contextlib.suppress(Exception):
-            from tools.voice_live import live_instructions
-            persona = live_instructions()
-        return f"{persona}\n\n{CALL_START_RULE}\n\n{QUIET_RULE}"
+        persona = os.environ.get("MATRIX_RTC_VOICE_INSTRUCTIONS", "").strip()[:8000] or VOICE_PERSONA
+        return "\n\n".join((persona, CAPABILITIES, TEXT_RULE, CALL_START_RULE, QUIET_RULE))
 
     async def _launch_consumer(self, call: Call) -> ConsumerSession:
         if self._consumer_factory is not None:

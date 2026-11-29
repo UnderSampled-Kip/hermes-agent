@@ -13,6 +13,9 @@ Measured behaviour: ``PHONIC-RESEARCH.md`` §10.
   commentary    ``tool_call_output`` (read and paraphrased by the voice).
   thinking      ``add_system_message`` (silent, does not interrupt). It does not reach a pending tool call's reply,
                 so delegation progress is Unsupported.
+  notify        ``add_system_message``, then a bare ``generate_reply`` once neither side is speaking: the voice
+                brings it up in its own words (a text that arrived). Phonic applies a system message only to replies
+                that start after it, so without the wake the voice would hold it until the caller next spoke.
   transcripts   caller: the word-by-word ``input_text`` between ``user_started_speaking`` and
                 ``user_finished_speaking``; voice: ``audio_chunk.text`` from ``assistant_started_speaking`` to
                 ``assistant_finished_speaking``, or ``interrupted_response.text`` (what was actually spoken).
@@ -30,6 +33,7 @@ import base64
 import contextlib
 import json
 import logging
+import time
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
 from .voice_backend import Unsupported, startup_text
@@ -63,17 +67,24 @@ def kip_tool() -> dict:
         "type": "custom_websocket",
         "tool_schema": {"type": "function", "function": {
             "name": KIP_TOOL, "strict": True,
-            "description": "Hand a request to Kip, the caller's assistant, who has their tools, files and history and "
-                           "does the real work. Use it for anything beyond small talk; Kip's answer comes back as "
-                           "this tool's result.",
+            "description": "Your own deeper memory and tools: hang up this call, search the web, send texts, read "
+                           "texts and mark them read, look at this machine, recall memory and past work. Use it for "
+                           "anything beyond small talk; what you find comes back as this tool's result.",
             "parameters": {"type": "object", "additionalProperties": False, "required": ["request"],
                            "properties": {"request": {"type": "string",
-                                                      "description": "The caller's request, in their words."}}}}},
+                                                      "description": "What to do or find out, in the caller's words."}}}}},
         "execution_mode": "async",
         "wait_for_response": True,
         "allow_tool_chaining": False,  # required with wait_for_response
         "tool_call_output_timeout_ms": TOOL_TIMEOUT_MS,
     }
+
+
+# Interruption and turn-taking as the ``kip`` agent on Alex's Phonic account has them (read-only): a slower
+# interruption response (three words to cut in) and light backchannel. Its welcome is not interruptible; ours is,
+# because a caller who speaks first must never be talked over.
+KIP_AGENT_TURN_TAKING = {"turn_taking": "standard", "min_words_to_interrupt": 3, "enable_assistant_backchannel": True,
+                         "assistant_backchannel_aggressiveness": 0.1}
 
 
 # Phonic's own way to stay quiet: the model calls it instead of speaking (``assistant_chose_not_to_respond``);
@@ -94,6 +105,7 @@ def config_message(*, model: str, voice: str, speed: float, instructions: str, s
         "no_input_poke_sec": poke_s or MIDCALL_POKE_S, "generate_no_input_poke_text": True,
         "max_conversation_duration_sec": MAX_CALL_S,
         "tools": [kip_tool(), STAY_QUIET_TOOL],
+        **KIP_AGENT_TURN_TAKING,
     }
     return message
 
@@ -128,6 +140,10 @@ class PhonicVoice:
         self._tasks: list[asyncio.Task] = []
         self._heard: list[str] = []
         self._heard_done = False
+        self._user_speaking = self._voice_speaking = False
+        self._reply_due = 0.0  # when the caller stopped (or a result went back) and the voice's answer is still to come
+        self._voice_heard = 0.0  # when the voice's last non-silent audio went by (Phonic does not mark every utterance)
+        self._wake_pending = False
         self._said: list[str] = []
         self._n = 0
         self.conversation_id = ""
@@ -203,11 +219,25 @@ class PhonicVoice:
         if self._heard_done and kind not in {"input_text", "audio_chunk"}:  # last words can trail the finish
             self._heard_done = False
             self._transcript("user", self._heard)
+        if kind in _SPEAKING:
+            who, on = _SPEAKING[kind]
+            setattr(self, who, on)
+            if kind == "user_finished_speaking":
+                self._reply_due = time.monotonic()
+            elif kind in _REPLY_DONE:
+                self._reply_due = 0.0
+            self._wake_if_quiet()
+        elif kind in _REPLY_DONE:
+            self._reply_due = 0.0
+            self._wake_if_quiet()
         if kind == "audio_chunk":
             if message.get("text"):
                 self._said.append(message["text"])
             if message.get("audio"):
-                self._emit({"type": "audio", "pcm": base64.b64decode(message["audio"])})
+                pcm = base64.b64decode(message["audio"])
+                if pcm.strip(b"\0"):  # idle frames are digital silence; anything else is the voice talking
+                    self._voice_heard = time.monotonic()
+                self._emit({"type": "audio", "pcm": pcm})
         elif kind == "input_text" and message.get("text"):
             self._heard.append(message["text"])
         elif kind == "user_finished_speaking":
@@ -246,6 +276,7 @@ class PhonicVoice:
                 except Exception:
                     return  # the socket is closing; the reader reports it
             tick += FRAME_S
+            self._wake_if_quiet()  # a reply grace that ran out
             await asyncio.sleep(max(0.0, tick - loop.time()))
 
     async def events(self) -> AsyncIterator[dict]:
@@ -257,11 +288,29 @@ class PhonicVoice:
 
     async def commentary(self, delegation_id: str, text: str) -> None:
         await self._send({"type": "tool_call_output", "tool_call_id": delegation_id, "output": text})
+        self._reply_due = time.monotonic()  # the voice is about to speak the result
 
     async def thinking(self, text: str, delegation_id: Optional[str] = None) -> None:
         if delegation_id is not None:
             raise Unsupported("add_system_message does not reach a pending tool call's reply")
         await self._send({"type": "add_system_message", "system_message": text})
+
+    async def notify(self, text: str) -> None:
+        """Something the caller should hear about (a text that arrived): silent context now (``add_system_message``),
+        then a bare ``generate_reply`` at the next gap so the voice brings it up in its own words. Never mid-utterance."""
+        await self._send({"type": "add_system_message", "system_message": text})
+        self._wake_pending = True
+        self._wake_if_quiet()
+
+    def _wake_if_quiet(self) -> None:
+        """At a real gap: neither side speaking, and no answer to the caller about to start (the voice replies, or
+        ``REPLY_GRACE_S`` passes without one)."""
+        now = time.monotonic()
+        answering = self._reply_due and now - self._reply_due < REPLY_GRACE_S
+        talking = self._voice_speaking or now - self._voice_heard < VOICE_TAIL_S
+        if self._wake_pending and not (self._user_speaking or talking or answering) and self._ws is not None:
+            self._wake_pending = False
+            asyncio.ensure_future(self._send({"type": "generate_reply"}))
 
     async def send_audio(self, pcm: bytes) -> None:
         self._up += pcm
@@ -279,6 +328,18 @@ class PhonicVoice:
             if session is not None:
                 with contextlib.suppress(Exception):
                     await session.close()
+
+
+# The voice's answer to the caller is over (or it chose not to give one).
+_REPLY_DONE = {"assistant_finished_speaking", "interrupted_response", "assistant_chose_not_to_respond"}
+REPLY_GRACE_S = 3.0
+VOICE_TAIL_S = 1.0  # non-silent audio this recent: the voice is still talking (Phonic does not mark every utterance)
+
+# Phonic's speaking events -> (flag, value): a wake waits for both sides to be quiet.
+_SPEAKING = {"user_started_speaking": ("_user_speaking", True), "user_finished_speaking": ("_user_speaking", False),
+             "assistant_started_speaking": ("_voice_speaking", True),
+             "assistant_finished_speaking": ("_voice_speaking", False),
+             "interrupted_response": ("_voice_speaking", False)}
 
 
 def _error_text(message: dict) -> str:

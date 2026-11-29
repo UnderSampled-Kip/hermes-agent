@@ -2148,8 +2148,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             return
         self._note_edit_base(room_id, event_id, sender, source_content, msg_event.source.thread_id)
         if holding:
-            if msg_event.message_type == MessageType.TEXT:  # held: no turn, no receipt; the voice gets a preview
-                self._rtc.note_held_message(room_id, self._rtc_rooms.hold(room_id, msg_event))
+            if msg_event.message_type == MessageType.TEXT:  # held: no turn, no receipt; the voice is told
+                self._rtc.note_held_message(room_id, self._rtc_rooms.hold(room_id, msg_event, self._rtc_inline_chars()))
                 return
             self._background_read_receipt(room_id, event_id)  # a command is never held
         if msg_event.message_type == MessageType.TEXT and self._text_batch_delay_seconds > 0:
@@ -2215,10 +2215,14 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         # Unencrypted media may fall back to the HTTP download URL when caching failed.
         http_url = self._mxc_to_http(url) if url and not is_encrypted_media else ""
         media_urls = [cached_path] if cached_path else ([http_url] if http_url else None)
+        holding = self._rtc is not None and self._rtc.holding(room_id)  # during a call: held, the voice notified
         msg_event = await self._build_inbound_event(
             room_id, sender, event_id, body, source_content, relates_to, ctx=ctx, message_type=msg_type,
-            media_urls=media_urls, media_types=[media_type] if media_urls else None, media_msgtype=msgtype)
-        if msg_event is not None:
+            media_urls=media_urls, media_types=[media_type] if media_urls else None, media_msgtype=msgtype,
+            defer_receipt=holding)
+        if msg_event is not None and holding:
+            self._rtc.note_held_message(room_id, self._rtc_rooms.hold(room_id, msg_event, self._rtc_inline_chars()))
+        elif msg_event is not None:
             await self.handle_message(msg_event)
 
     @staticmethod
@@ -2358,6 +2362,15 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
     async def _rtc_record_utterance(self, room_id: str, call_id: str, role: str, text: str, utterance_id: str) -> None:
         await self._rtc_rooms.record(room_id, call_id, role, text, utterance_id)
 
+    def _rtc_inline_chars(self) -> int:
+        return int(getattr(getattr(self._rtc, "config", None), "text_inline_chars", 0) or 400)
+
+    async def _rtc_text_delivered(self, room_id: str, event_id: str, call_id: str, content: str) -> None:
+        """The call's voice has a held text: it is read now (Matrix receipt), and recorded for Kip's next turn."""
+        event = await self._rtc_rooms.given_to_voice(room_id, event_id, call_id, content)
+        if event is not None:
+            self._background_read_receipt(room_id, str(event.message_id))
+
     def rtc_held_messages(self, room_id: str) -> list[dict[str, Any]]:
         return self._rtc_rooms.listing(room_id)
 
@@ -2379,6 +2392,7 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         source = await self._rtc_room_source(room_id)
         group = source.chat_type != "dm"
         parts = [CALL_ENDED_TEXT] + [f"[{e.user_name or e.user_id}] {e.text}" if group else str(e.text) for e in unread]
+        media = [(u, t) for e in unread for u, t in zip(e.media_urls or (), e.media_types or ())]
         last = unread[-1] if unread else None
         if last is not None:
             source.message_id = last.message_id
@@ -2387,7 +2401,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         await self.handle_message(MessageEvent(
             text="\n\n".join(parts), source=source, message_type=MessageType.TEXT,
             message_id=last.message_id if last is not None else None, user_id=source.user_id,
-            user_name=source.user_name, allow_gateway_control=False))
+            user_name=source.user_name, allow_gateway_control=False,
+            media_urls=[u for u, _ in media], media_types=[t for _, t in media]))
 
     async def _rtc_ring_wake(self, room_id: str, user_id: str) -> None:
         """An authorized caller is ringing: one turn of the room's session for the ring itself, in which Kip may brief
@@ -2434,11 +2449,19 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             user_name=display_name, thread_id=None, chat_topic=identity.room_topic,
             guild_id=identity.server_name, parent_chat_id=None, message_id=message_id)
         source.role_authorized = not attributed  # adapter-vouched; native admission re-checks it
+        # Handing over opens what the voice only had notifications for (a long text, an image, a file): in full for
+        # this turn (a long text as a row of the call, media on this event), read now.
+        call = self._rtc.calls.get(room_id) if self._rtc is not None else None
+        opened = await self._rtc_rooms.open_for_kip(room_id, getattr(call, "call_id", ""), group=chat_type != "dm")
+        for event in opened:
+            self._background_read_receipt(room_id, str(event.message_id))
+        media = [(u, t) for e in opened for u, t in zip(e.media_urls or (), e.media_types or ())]
         # Speech is never gateway control: no slash command and no plain "yes"/"always" approval from a call.
         # Approvals stay on the typed command or the reaction card.
         await self.handle_message(MessageEvent(
             text=text, source=source, message_type=MessageType.VOICE, message_id=message_id, user_id=sender,
-            user_name=display_name, allow_gateway_control=False))
+            user_name=display_name, allow_gateway_control=False,
+            media_urls=[u for u, _ in media], media_types=[t for _, t in media]))
 
     async def _on_invite(self, event: Any) -> None:
         """Auto-join rooms when invited, recording DM rooms in m.direct."""
