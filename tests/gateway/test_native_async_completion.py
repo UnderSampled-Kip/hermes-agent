@@ -2,8 +2,8 @@
 
 The consumer is ``_inject_watch_notification`` (the async-delegation / process completion path every push adapter
 shares). Real pieces: that method, ``offer_native_completion`` and the runtime dispatch; each plugin's suite runs its
-own session half. What changes is only WHO takes the event: a running native turn short-circuits the session-FIFO text
-wake; everything else (ordinary Hermes, an idle session, a pinned-elsewhere event) stays exactly the old path.
+own session half. What changes is only WHO takes the event: a running turn short-circuits the session-FIFO text wake;
+everything else (an idle session, a pinned-elsewhere event) stays exactly the old path.
 """
 import asyncio
 import threading
@@ -101,6 +101,8 @@ async def test_a_running_native_turn_takes_the_completion_as_non_user_input_and_
     host = Host(agent)
     assert await host.inject("[IMPORTANT: finished]", evt()) is True
     assert agent._probe_session.sent == [("[IMPORTANT: finished]", True)] and host.woken == []
+    assert await host.inject("[WORKER sa-0]\nnearly there", evt(type="worker_message", event_id="e-1")) is True
+    assert agent._probe_session.sent[-1] == ("[WORKER sa-0]\nnearly there", True) and host.woken == []
 
 
 @pytest.mark.asyncio
@@ -120,13 +122,16 @@ async def test_a_completion_pinned_to_another_conversation_never_enters_the_live
 
 
 @pytest.mark.asyncio
-async def test_a_running_ordinary_hermes_turn_keeps_the_text_wake_too():
+async def test_a_running_ordinary_hermes_turn_takes_a_delegation_but_keeps_the_text_wake_for_a_process():
     held = []
     agent = types.SimpleNamespace(api_mode="chat_completions", session_id="sess-1", _turn_running=True,
                                   queue_external=held.append)
     host = Host(agent)
     assert await host.inject("[IMPORTANT: finished]", evt()) is True
-    assert held == [] and len(host.woken) == 1
+    assert held == ["[IMPORTANT: finished]"] and host.woken == []
+    process = evt(type="completion", delegation_id=None, session_id="proc-1", started_at=1.0)
+    assert await host.inject("[IMPORTANT: exited]", process) is True
+    assert held == ["[IMPORTANT: finished]"] and len(host.woken) == 1
 
 
 @pytest.mark.asyncio

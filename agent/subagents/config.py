@@ -116,9 +116,10 @@ def _get_max_concurrent_children() -> int:
     return result
 
 def _get_independent_completions() -> bool:
-    """delegation.independent_completions (bool, default False): split a background call into per-task / per-group
-    completion messages that land as each finishes. Off = one consolidated message when the whole call is done."""
-    return is_truthy_value(_load_config().get("independent_completions", False))
+    """delegation.independent_completions (bool, default True): a background call's completions land per task / per
+    `group` as each finishes, because a final waits for nothing but the delivery window. Off = one consolidated message
+    when the whole call is done."""
+    return is_truthy_value(_load_config().get("independent_completions", True))
 
 # delegation.gateway_mode: "background" (alias "async") always detaches; "inline" joins in the turn; anything else is
 # "auto". Read from the gateway turn's own (profile-scoped) user config, not from this process's config.
