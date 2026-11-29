@@ -52,6 +52,9 @@ logger = logging.getLogger("gateway.stream_consumer")
 # (_FLUSH, threading.Event) barrier; (_APPROVAL_BOUNDARY, future, cancelled_flag).
 _DONE = object()
 _NEW_SEGMENT = object()
+# Like _NEW_SEGMENT, but the gateway decided this segment is an exact whole-message silence marker where silence is allowed:
+# retract it instead of finalizing it (a marker already streamed live would otherwise stay visible).
+_SILENT_SEGMENT = object()
 _COMMENTARY = object()
 _TOOL_PROGRESS = object()
 _FINAL_TEXT = object()
@@ -88,6 +91,7 @@ class _Tick:
     """Everything one drain of the queue decided."""
     got_done: bool = False
     got_segment_break: bool = False
+    silent_segment: bool = False
     got_flush: bool = False
     flush_event: Any = None
     got_reopen_seed: bool = False
@@ -398,6 +402,10 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
             seen.append(self._visible_prefix())
         return self._shown_as(text, seen)
 
+    def on_silent_segment_break(self) -> None:
+        """Close the current segment as SILENT: if it is exactly a silence marker it is retracted, else a normal break."""
+        self._queue.put(_SILENT_SEGMENT)
+
     def on_segment_break(self) -> None:
         """Finalize the current stream segment and start a fresh message."""
         self._queue.put(_NEW_SEGMENT)
@@ -612,6 +620,12 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                     # would read as a bare marker the cleaner keeps. The transcript keeps it.
                     self._accumulated = _strip_trailing_silence_marker(self._accumulated)
 
+                if tick.silent_segment and _is_intentional_silence_response(self._clean_for_display(self._accumulated)):
+                    await self._suppress_silence_marker()   # streamed exact marker closed as silent: retract, nothing to finalize
+                    if tick.got_flush:
+                        self._signal_flush(tick.flush_event)
+                    continue
+
                 if self._should_edit(tick) and (
                     self._accumulated or (self._use_native_streaming and self._tool_progress_active)
                 ):
@@ -723,6 +737,9 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 return tick
             if item is _NEW_SEGMENT:
                 tick.got_segment_break = True
+                return tick
+            if item is _SILENT_SEGMENT:
+                tick.got_segment_break = tick.silent_segment = True
                 return tick
             if item is _REOPEN_SEED:
                 tick.got_reopen_seed = True

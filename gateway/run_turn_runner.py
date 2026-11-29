@@ -89,6 +89,19 @@ _FAILURE_DESCRIPTOR_KEYS = (
     "free_tier", "failure_retryable", "failure_resets_at", "usage_window_message", "primary_auth_failure")
 
 
+def _interim_silence_suppressed(ctx, text, already_streamed, stream_consumer) -> bool:
+    """An exact whole-message silence marker is not commentary where the final reply may also go silent (same
+    ``silence_allowed`` rule as run_turn_persistence), for every runtime. Prose that merely mentions a marker, ordinary
+    commentary and turns that expect a reply are untouched. A streamed copy is retracted by the stream consumer."""
+    from gateway.response_filters import is_intentional_silence_response, silence_allowed
+    if not (is_intentional_silence_response(text)
+            and silence_allowed(getattr(ctx, "persist_user_display_kind", None), getattr(ctx, "reply_expected", None))):
+        return False
+    if already_streamed and stream_consumer is not None:
+        stream_consumer.on_silent_segment_break()
+    return True
+
+
 def _finite_viewer_turn() -> bool:
     from gateway.session_finite import finite_turn_required
     return finite_turn_required() is True
@@ -382,6 +395,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
 
         def interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
             if not ctx._run_still_current():
+                return
+            if _interim_silence_suppressed(ctx, text, already_streamed, stream_consumer):
                 return
             unseen = False
             if local_viewer_route and not already_streamed and str(text or "").strip():
