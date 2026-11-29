@@ -66,10 +66,6 @@ class RTCConfig:
     # Media keys are exchanged only with devices at least this trusted (mautrix TrustState). Element devices are
     # cross-signed by their user, so "cross_signed_tofu" accepts them once the user's master key was seen.
     min_device_trust: str = "cross_signed_tofu"
-    consumer_sandbox: str = ""  # bubblewrap binary: run consumers with credential directories hidden
-    consumer_env: tuple[str, ...] = ()  # extra environment variable NAMES passed to consumers
-    consumer_sandbox_ro: tuple[str, ...] = ()  # directories under <hermes home>/tools/ re-exposed read-only
-    consumer_unsandboxed: bool = False  # explicit operator opt-out (MATRIX_RTC_CONSUMER_UNSANDBOXED=1)
 
     @classmethod
     def from_env(cls, extra: Optional[dict] = None) -> "RTCConfig":
@@ -93,15 +89,7 @@ class RTCConfig:
                    in {"1", "true", "yes"},
                    mode=str(get("MATRIX_RTC_MODE", "rtc_mode", "auto") or "auto").strip().lower(),
                    min_device_trust=str(get("MATRIX_RTC_MIN_DEVICE_TRUST", "rtc_min_device_trust", "cross_signed_tofu")
-                                        or "cross_signed_tofu").strip().lower(),
-                   consumer_sandbox=str(get("MATRIX_RTC_CONSUMER_SANDBOX", "rtc_consumer_sandbox", "")).strip(),
-                   consumer_env=tuple(n.strip() for n in str(get("MATRIX_RTC_CONSUMER_ENV", "rtc_consumer_env", "")).split(",")
-                                      if n.strip()),
-                   consumer_sandbox_ro=tuple(n.strip() for n in str(get("MATRIX_RTC_CONSUMER_SANDBOX_RO",
-                                                                        "rtc_consumer_sandbox_ro", "")).split(",")
-                                             if n.strip()),
-                   consumer_unsandboxed=str(get("MATRIX_RTC_CONSUMER_UNSANDBOXED", "rtc_consumer_unsandboxed", ""))
-                   .strip().lower() in {"1", "true", "yes"})
+                                        or "cross_signed_tofu").strip().lower())
 
 
 @dataclass
@@ -860,17 +848,7 @@ class MatrixRTCService:
             return await self._consumer_factory(call)
         if not self.config.consumer_command:
             raise CallError("no voice consumer is configured (MATRIX_RTC_CONSUMER_COMMAND)")
-        if not self.config.consumer_sandbox and not self.config.consumer_unsandboxed:
-            raise CallError("no consumer sandbox is configured (MATRIX_RTC_CONSUMER_SANDBOX); refusing to start the "
-                            "voice consumer unsandboxed (set MATRIX_RTC_CONSUMER_UNSANDBOXED=1 to allow it)")
-        from hermes_constants import get_hermes_home
-        try:
-            return await launch_subprocess(self.config.consumer_command, cwd=self.config.consumer_cwd or None,
-                                           allow_env=self.config.consumer_env, sandbox=self.config.consumer_sandbox,
-                                           hermes_home=str(get_hermes_home()), read_only=self.config.consumer_sandbox_ro,
-                                           unsandboxed=self.config.consumer_unsandboxed)
-        except ValueError as exc:
-            raise CallError(str(exc)) from None
+        return await launch_subprocess(self.config.consumer_command, cwd=self.config.consumer_cwd or None)
 
     async def _discover_service(self) -> str:
         if self._service_url:

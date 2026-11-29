@@ -17,12 +17,10 @@ consumer -> gateway
   ``hangup`` (the consumer ended the call) / ``error``.
 
 Never sent: the Matrix access token, device keys or crypto store, the OpenID token, SFU API secrets.
-The environment is an allowlist, and the consumer runs under ``MATRIX_RTC_CONSUMER_SANDBOX`` (a bubblewrap
-binary) with the Hermes home and other credential directories hidden behind empty tmpfs mounts
-(``MATRIX_RTC_CONSUMER_SANDBOX_RO`` re-exposes directories under ``<hermes home>/tools/`` read-only, such as
-the interpreter a consumer venv links to). Without a sandbox nothing is launched unless the operator
-explicitly sets ``MATRIX_RTC_CONSUMER_UNSANDBOXED=1``.
-Every send has a deadline: a consumer that stops reading is killed instead of stalling the gateway.
+The consumer is an ordinary process with the same privileges as the text agent; its environment is
+Hermes's standard non-terminal child environment (``hermes_subprocess_env``), which strips bot and
+Hermes-internal secrets such as the Matrix access token. Every send has a deadline: a consumer that
+stops reading is killed instead of stalling the gateway.
 """
 
 from __future__ import annotations
@@ -34,7 +32,6 @@ import logging
 import os
 import signal
 import socket
-from pathlib import Path
 from typing import Any, AsyncIterator, Optional, Sequence
 
 logger = logging.getLogger(__name__)
@@ -42,52 +39,16 @@ logger = logging.getLogger(__name__)
 FD_ENV = "HERMES_RTC_FD"
 MAX_LINE = 1 << 20
 SEND_TIMEOUT_S = 5.0
-ENV_ALLOWLIST = frozenset({"PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "LD_LIBRARY_PATH",
-                           "TALK_CODEX_BINARY", "TALK_LIVE_AUTH"})
-# Hidden (empty tmpfs) inside the sandbox; ~/.codex stays visible: the Codex CLI's own login is what the
-# GPT-Live consumer is allowed to use.
-HIDDEN_DIRS = (".hermes", ".ssh", ".gnupg", ".claude", ".config", ".password-store", ".local/share/keyrings",
-               ".mozilla", ".docker", ".aws", ".kube", ".netrc")
-
-
 class ConsumerTimeout(RuntimeError):
     """The consumer did not read its channel in time; it has been killed."""
 
 
-def scrubbed_env(extra: Optional[dict[str, str]] = None, allow: Sequence[str] = ()) -> dict[str, str]:
-    """Only allowlisted variables (plus operator-named ``allow``) reach the consumer: a denylist would
-    leak SSH agent sockets, D-Bus addresses, cloud credential files and the like."""
-    names = ENV_ALLOWLIST | {n for n in allow if n and not n.startswith("MATRIX_")}
-    env = {k: v for k, v in os.environ.items() if k in names}
+def child_env(extra: Optional[dict[str, str]] = None) -> dict[str, str]:
+    """The consumer's environment: Hermes's default for non-terminal children that need provider logins."""
+    from tools.environments.local import hermes_subprocess_env
+    env = hermes_subprocess_env(inherit_credentials=True)
     env.update(extra or {})
     return env
-
-
-def sandbox_argv(sandbox: str, argv: Sequence[str], hermes_home: Optional[str] = None,
-                 read_only: Sequence[str] = ()) -> list[str]:
-    """Wrap ``argv`` in bubblewrap: the same filesystem, with credential directories masked.
-
-    ``read_only`` re-exposes directories strictly under ``<hermes_home>/tools/`` read-only (e.g. the
-    Hermes-managed Python a consumer venv links to). Files, the tools directory itself and anything else
-    (``.env``, ``profiles/``, auth stores) are refused. Masked directories are hidden by their resolved path,
-    so a symlinked credential directory is still covered."""
-    home = Path.home()
-    hidden = {str((home / d).resolve()) for d in HIDDEN_DIRS if (home / d).is_dir()}
-    if hermes_home and Path(hermes_home).is_dir():
-        hidden.add(str(Path(hermes_home).resolve()))
-    tools = Path(hermes_home).resolve() / "tools" if hermes_home else None
-    exposed = []
-    for raw in read_only:
-        path = Path(raw).resolve()
-        if tools is None or not path.is_dir() or path == tools or not path.is_relative_to(tools):
-            raise ValueError(f"only directories under the Hermes tools directory can be re-exposed: {path}")
-        exposed.append(str(path))
-    args = [sandbox, "--dev-bind", "/", "/", "--die-with-parent", "--unshare-ipc"]
-    for path in sorted(hidden):
-        args += ["--tmpfs", path]
-    for path in exposed:  # after the tmpfs mounts, so they land inside them
-        args += ["--ro-bind", path, path]
-    return args + ["--", *argv]
 
 
 class ConsumerSession:
@@ -167,23 +128,15 @@ class ConsumerSession:
         return self._process.returncode
 
 
-async def launch_subprocess(argv: Sequence[str], *, cwd: Optional[str] = None, env: Optional[dict[str, str]] = None,
-                            allow_env: Sequence[str] = (), sandbox: str = "",
-                            hermes_home: Optional[str] = None, read_only: Sequence[str] = (),
-                            unsandboxed: bool = False) -> ConsumerSession:
-    """Start ``argv`` for one call with a private socketpair end on ``$HERMES_RTC_FD``.
-
-    Fails closed: without ``sandbox`` the caller must pass ``unsandboxed=True`` explicitly."""
+async def launch_subprocess(argv: Sequence[str], *, cwd: Optional[str] = None,
+                            env: Optional[dict[str, str]] = None) -> ConsumerSession:
+    """Start ``argv`` for one call with a private socketpair end on ``$HERMES_RTC_FD``."""
     if not argv:
         raise ValueError("no MatrixRTC consumer command configured")
-    if not sandbox and not unsandboxed:
-        raise ValueError("refusing to launch a voice consumer without a sandbox")
     ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        command = sandbox_argv(sandbox, argv, hermes_home, read_only) if sandbox else list(argv)
-        child_env = scrubbed_env({FD_ENV: str(theirs.fileno()), **(env or {})}, allow_env)
         process = await asyncio.create_subprocess_exec(
-            *command, cwd=cwd, env=child_env, pass_fds=(theirs.fileno(),), stdin=asyncio.subprocess.DEVNULL,
+            *argv, cwd=cwd, env=child_env({FD_ENV: str(theirs.fileno()), **(env or {})}), pass_fds=(theirs.fileno(),), stdin=asyncio.subprocess.DEVNULL,
             start_new_session=True)
     except BaseException:
         ours.close()

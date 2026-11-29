@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from plugins.platforms.matrix.rtc import protocol as p
-from plugins.platforms.matrix.rtc.consumer import in_process_pair, scrubbed_env
+from plugins.platforms.matrix.rtc.consumer import in_process_pair, launch_subprocess
 from plugins.platforms.matrix.rtc.service import CallError, MatrixRTCService, RTCConfig
 
 ME, DEV = "@kip:example.org", "KIPDEV"
@@ -56,12 +56,30 @@ def test_notification_liveness_window():
     assert p.notification_live(c, now + 1000) and not p.notification_live(c, now + c["lifetime"] + 1)
 
 
-def test_consumer_env_never_carries_matrix_or_api_secrets(monkeypatch):
+@pytest.mark.asyncio
+async def test_consumers_launch_as_ordinary_processes_with_hermes_default_child_env(monkeypatch, tmp_path):
+    """Same privileges as the text agent: no voice-only sandbox or env allowlist. Hermes's own child-process
+    scrub still keeps the gateway's Matrix identity out of the consumer."""
+    from plugins.platforms.matrix.rtc import service as S
     monkeypatch.setenv("MATRIX_ACCESS_TOKEN", "syt_secret")
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
-    monkeypatch.setenv("TALK_CODEX_BINARY", "/bin/codex")
-    env = scrubbed_env(allow=("MATRIX_ACCESS_TOKEN",))  # an operator allow-entry cannot re-admit MATRIX_*
-    assert "MATRIX_ACCESS_TOKEN" not in env and "OPENAI_API_KEY" not in env and env["TALK_CODEX_BINARY"] == "/bin/codex"
+    monkeypatch.setenv("RTC_ORDINARY_SETTING", "kept")
+    out = tmp_path / "env.txt"
+    session = await launch_subprocess(["sh", "-c", f"env > {out}"])
+    await session._process.wait()
+    await session.close(grace_s=0)
+    names = dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
+    assert "MATRIX_ACCESS_TOKEN" not in names and names["RTC_ORDINARY_SETTING"] == "kept" and "HERMES_RTC_FD" in names
+    monkeypatch.setenv("MATRIX_RTC_CONSUMER_COMMAND", "sh -c 'exit 0'")
+    launched = []
+
+    async def fake_launch(argv, **kw):
+        launched.append(list(argv))
+        return "session"
+
+    monkeypatch.setattr(S, "launch_subprocess", fake_launch)
+    svc = S.MatrixRTCService(_Host(), S.RTCConfig.from_env({}))
+    assert await svc._launch_consumer(S.Call(room_id=ROOM, controller=PEER, direction="incoming")) == "session"
+    assert launched == [["sh", "-c", "exit 0"]]  # the configured command itself, not wrapped
 
 
 class _Crypto:
@@ -450,22 +468,13 @@ async def test_consumer_close_kills_the_whole_process_group():
     from plugins.platforms.matrix.rtc.consumer import launch_subprocess
     import tempfile
     pid_file = tempfile.mktemp(prefix="rtc-pg-")
-    session = await launch_subprocess(["sh", "-c", f"sleep 30 & echo $! > {pid_file}; exit 0"], unsandboxed=True)
+    session = await launch_subprocess(["sh", "-c", f"sleep 30 & echo $! > {pid_file}; exit 0"])
     await session._process.wait()  # the consumer itself exited; its child is still in the group
     child = int(open(pid_file).read().strip())
     await session.close(grace_s=1)
     await asyncio.sleep(0.3)
     with pytest.raises(ProcessLookupError):
         os.kill(child, 0)
-
-
-def test_consumer_env_is_an_allowlist(monkeypatch):
-    for name, value in (("SSH_AUTH_SOCK", "/run/ssh"), ("DBUS_SESSION_BUS_ADDRESS", "unix:x"), ("DATABASE_URL", "pg://"),
-                        ("AWS_SHARED_CREDENTIALS_FILE", "/c"), ("SOME_KEY", "k"), ("PATH", "/bin"), ("HOME", "/home/k")):
-        monkeypatch.setenv(name, value)
-    env = scrubbed_env()
-    assert set(env) <= {"PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "LD_LIBRARY_PATH", "XDG_RUNTIME_DIR",
-                        "TALK_CODEX_BINARY", "TALK_LIVE_AUTH"} and env["PATH"] == "/bin"
 
 
 @pytest.mark.asyncio
@@ -523,67 +532,6 @@ def test_matrix_call_start_is_rate_limited(monkeypatch):
     finally:
         clear_session_vars(tokens)
     assert len(starts) == 1
-
-
-def test_sandbox_can_re_expose_toolchains_read_only_but_not_secret_roots(tmp_path, monkeypatch):
-    # The consumer's interpreter can live under ~/.hermes/tools (Hermes-managed Python); hiding all of ~/.hermes
-    # made the sandboxed consumer fail to exec. Operators re-expose such paths read-only, never a hidden root.
-    from plugins.platforms.matrix.rtc.consumer import sandbox_argv
-    tools = tmp_path / ".hermes" / "tools"
-    tools.mkdir(parents=True)
-    (tmp_path / ".ssh").mkdir()
-    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
-    tools = tools / "py"
-    tools.mkdir()
-    argv = sandbox_argv("bwrap", ["py"], str(tmp_path / ".hermes"), read_only=[str(tools)])
-    tmpfs = argv.index(str(tmp_path / ".hermes"))
-    ro = argv.index("--ro-bind")
-    assert argv[ro + 1:ro + 3] == [str(tools), str(tools)] and ro > tmpfs
-    for bad in (tmp_path / ".hermes", tmp_path / ".ssh", tmp_path):
-        with pytest.raises(ValueError):
-            sandbox_argv("bwrap", ["py"], str(tmp_path / ".hermes"), read_only=[str(bad)])
-
-
-@pytest.mark.asyncio
-async def test_consumers_never_launch_unsandboxed_unless_explicitly_allowed(monkeypatch):
-    from plugins.platforms.matrix.rtc import consumer as C, service as S
-    launched = []
-
-    async def fake_launch(argv, **kw):
-        launched.append(kw)
-        return "session"
-
-    monkeypatch.setattr(S, "launch_subprocess", fake_launch)
-    for name in ("MATRIX_RTC_CONSUMER_SANDBOX", "MATRIX_RTC_CONSUMER_UNSANDBOXED"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("MATRIX_RTC_CONSUMER_COMMAND", "consumer --x")
-    call = S.Call(room_id=ROOM, controller=PEER, direction="incoming")
-    svc = S.MatrixRTCService(_ReviewHost(), S.RTCConfig.from_env({}))
-    with pytest.raises(S.CallError, match="sandbox"):
-        await svc._launch_consumer(call)
-    assert launched == []
-    with pytest.raises(ValueError):
-        await C.launch_subprocess(["true"])  # the low-level launcher fails closed too
-    monkeypatch.setenv("MATRIX_RTC_CONSUMER_UNSANDBOXED", "1")
-    svc = S.MatrixRTCService(_ReviewHost(), S.RTCConfig.from_env({}))
-    assert await svc._launch_consumer(call) == "session" and launched[-1]["unsandboxed"] is True
-
-
-def test_sandbox_re_exposes_only_directories_under_the_hermes_tools_dir(tmp_path, monkeypatch):
-    from plugins.platforms.matrix.rtc.consumer import sandbox_argv
-    hermes = tmp_path / ".hermes"
-    (hermes / "tools" / "py").mkdir(parents=True)
-    (hermes / "profiles" / "p").mkdir(parents=True)
-    (hermes / ".env").write_text("X=1\n")
-    real_ssh = tmp_path / "real-ssh"
-    real_ssh.mkdir()
-    (tmp_path / ".ssh").symlink_to(real_ssh)
-    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
-    argv = sandbox_argv("bwrap", ["py"], str(hermes), read_only=[str(hermes / "tools" / "py")])
-    assert str(real_ssh) in argv  # masked by its resolved path: a symlinked credential dir is still hidden
-    for bad in (hermes / ".env", hermes / "profiles", hermes / "profiles" / "p", hermes / "tools", tmp_path / "elsewhere"):
-        with pytest.raises(ValueError):
-            sandbox_argv("bwrap", ["py"], str(hermes), read_only=[str(bad)])
 
 
 @pytest.mark.asyncio
