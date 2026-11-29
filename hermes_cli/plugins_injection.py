@@ -14,7 +14,7 @@ logger = logging.getLogger("hermes_cli.plugins")
 
 def inject_plugin_message(
     ctx: Any, content: str, role: str, *, session_key: Optional[str],
-    origin: Optional[Mapping[str, Any]], external: bool = False,
+    origin: Optional[Mapping[str, Any]], external: bool = False, confirm: bool = False,
 ) -> bool:
     manager = ctx._manager
     msg = content if role == "user" else f"[{role}] {content}"
@@ -66,6 +66,8 @@ def inject_plugin_message(
         target = {"session_key": session_key, "plugin_home": manager.home_path, **({"external": True} if external else {})}
     else:
         target = {"origin": dict(origin), "plugin_home": manager.home_path}
+    if confirm:
+        target["confirm"] = True
     try:
         return bool(manager.inject_gateway_message(**target, content=msg, plugin_id=ctx.plugin_id))
     except Exception:

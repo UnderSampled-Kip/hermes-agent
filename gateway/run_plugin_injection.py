@@ -136,6 +136,9 @@ def _wake_joined_turn(runner, authority, session_key):
                              person_input=True)
 
 
+_CONFIRM_TIMEOUT_S = 30.0
+
+
 class GatewayPluginInjectionMixin:
     def _install_plugin_message_injector(self) -> None:
         """Publish this live gateway's plugin message scheduler process-wide. Runs on the gateway
@@ -154,13 +157,15 @@ class GatewayPluginInjectionMixin:
     def _schedule_plugin_message_injection(
         self, *, content: str, plugin_id: str, session_key: Optional[str] = None,
         origin: Optional[Mapping[str, Any]] = None, plugin_home: Optional[Path] = None,
-        keyless: bool = False, calling_session_key: str = "", external: bool = False,
+        keyless: bool = False, calling_session_key: str = "", external: bool = False, confirm: bool = False,
     ) -> bool:
         """Schedule a plugin-triggered turn on the live gateway loop (thread-safe).
 
         With ``origin`` the profile, origin and adapter checks run here, synchronously, so the plugin
         gets ``False`` for a chat it may not start; authorization is rechecked at dispatch. ``keyless``
-        (neither given) picks the target here too (``gateway/plugin_keyless_inject.py``)."""
+        (neither given) picks the target here too (``gateway/plugin_keyless_inject.py``). ``confirm``:
+        off the gateway loop, wait for the dispatch and return what it did, so a route that cannot take
+        the turn is ``False``, not a ``True`` that was only ever a scheduling receipt."""
         from gateway.run import safe_schedule_threadsafe
         loop = getattr(self, "_gateway_loop", None)
         if not getattr(self, "_running", False) or loop is None or loop.is_closed():
@@ -230,6 +235,13 @@ class GatewayPluginInjectionMixin:
             logger.warning("Plugin message injection was not routed: plugin=%s %s", plugin_id, target)
 
         future.add_done_callback(_log_result)
+        if confirm and current_loop is not loop:
+            try:
+                return bool(future.result(timeout=_CONFIRM_TIMEOUT_S))
+            except concurrent.futures.TimeoutError:
+                return True  # still queued behind the loop: as far as anyone can tell, accepted
+            except Exception:
+                return False
         return True
 
     def _plugin_injection_accepting(self) -> bool:
