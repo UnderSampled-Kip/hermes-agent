@@ -102,7 +102,7 @@ class RTCConfig:
 @dataclass
 class Call:
     room_id: str
-    peer_user: str  # the authorized caller/callee this call is bound to
+    controller: str  # the authorized user who rang, answered or placed it: call control, not who may speak
     direction: str  # "incoming" | "outgoing"
     call_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     state: str = "ringing"  # ringing | accepting | joining | calling | active | ended
@@ -127,7 +127,7 @@ class Call:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def summary(self) -> dict[str, Any]:
-        return {"call_id": self.call_id, "room_id": self.room_id, "peer": self.peer_user, "state": self.state,
+        return {"call_id": self.call_id, "room_id": self.room_id, "peer": self.controller, "state": self.state,
                 "direction": self.direction, "mode": self.mode, "remote_participants": sorted(self.remote_keys),
                 "consumer_pid": self.consumer.pid if self.consumer else None, "ended_reason": self.ended_reason}
 
@@ -149,6 +149,7 @@ class MatrixRTCService:
         self._service_url: Optional[str] = None
         self._lock = asyncio.Lock()
         self._closing = False
+        self.joined: dict[str, set[str]] = {}  # room -> joined Matrix users (room membership, not call membership)
         self._inboxes: dict[str, asyncio.Queue] = {}
         self._workers: dict[str, asyncio.Task] = {}
 
@@ -166,9 +167,29 @@ class MatrixRTCService:
         me = self.me
         return [m for k, m in self.members.get(room_id, {}).items() if k != me and m.active(now)]
 
-    def _peer_members(self, call: "Call") -> list[p.Membership]:
-        """The call's participants: active memberships of the bound peer only. Nobody else gets keys or presence."""
-        return [m for m in self._remote_members(call.room_id) if m.user_id == call.peer_user]
+    def _participants(self, call: "Call") -> list[p.Membership]:
+        """Who Kip hears and speaks to: active MatrixRTC memberships of users currently joined to the call's room.
+        A call-membership state event alone (or an SFU participant) is never enough; leaving the room revokes it.
+        Each member's media key must also arrive Olm-encrypted from that exact device (``on_keys``)."""
+        joined = self.joined.get(call.room_id, set())
+        return [m for m in self._remote_members(call.room_id) if m.user_id in joined]
+
+    async def _refresh_joined(self, room_id: str) -> set[str]:
+        try:
+            self.joined[room_id] = set(await self.host._rtc_room_members(room_id))
+        except Exception as exc:
+            logger.warning("Matrix RTC: could not read the members of %s: %s", room_id, _safe(exc))
+        return self.joined.get(room_id, set())
+
+    async def _may_control(self, room_id: str, user_id: str) -> bool:
+        """Call control (ring handling, accept, hang up, start): a user the gateway authorizes in this room who is
+        joined to it. Any room Kip is in qualifies: a DM, a group room or a dedicated Element call room."""
+        check = getattr(self.host, "_is_authorized_user", None)
+        if callable(check):
+            authorized = check(user_id, room_id)
+        else:
+            authorized = user_id in (getattr(self.host, "_allowed_user_ids", set()) or set())
+        return bool(authorized) and user_id in await self._refresh_joined(room_id)
 
     # ── event intake: the sync loop only enqueues; one worker per room applies its events in order ─
     def enqueue(self, handler: Callable[[Any], Awaitable[None]], evt: Any) -> None:
@@ -234,42 +255,70 @@ class MatrixRTCService:
         call = self.calls.get(room_id)
         if call is None or call.state == "ended":
             return
-        if parsed is not None and parsed.active() and parsed.user_id != call.peer_user:
-            # A 1:1 call: anyone else in the call slot means this is no longer the call we answered.
-            await self._end(call, "another user joined the call")
+        for member in gone:
+            call.remote_keys.pop(member.livekit_identity, None)
+        if call.state in JOINED:
+            await self._reconcile(call)
+        elif call.state == "ringing" and not any(m.user_id == call.controller for m in self._participants(call)):
+            await self._end(call, "caller left before answer")
+
+    async def on_room_member(self, evt: Any) -> None:
+        """``m.room.member``: room membership bounds call participation. A leave, kick or ban revokes a user's call
+        presence at once (their call-membership event may never be retracted); a late join admits it."""
+        room_id, user = str(evt.room_id), str(getattr(evt, "state_key", "") or "")
+        membership = str(_content_dict(evt).get("membership") or "")
+        if not user or user == self.me[0]:
             return
-        if parsed is not None and parsed.active():
-            if call.state in JOINED:
-                await self._send_key_to(call, parsed)
-                if call.state == "calling":
-                    call.state = "active"
-                await self._push_members(call)
+        joined = self.joined.setdefault(room_id, set())
+        if membership == "join":
+            joined.add(user)
         else:
-            for member in gone:
-                call.remote_keys.pop(member.livekit_identity, None)
-            call.keyed_devices.discard(key)
-            if call.state in JOINED:
-                await self._push_members(call)
-                if self._peer_members(call):
-                    await self._rotate_own_key(call)
-                else:
-                    self._spawn(call, self._hangup_if_alone(call))
-            elif call.state == "ringing" and not self._peer_members(call):
-                await self._end(call, "caller left before answer")
+            joined.discard(user)
+        call = self.calls.get(room_id)
+        if call is None or call.state == "ended":
+            return
+        if membership != "join" and user == call.controller and call.state in {"ringing", "accepting"}:
+            await self._end(call, "the caller left the room")
+            return
+        if call.state in JOINED:
+            await self._reconcile(call)
+
+    async def _reconcile(self, call: Call) -> None:
+        """Bring keys and the consumer's hearing list in line with the current participants."""
+        participants = self._participants(call)
+        current = {(m.user_id, m.device_id) for m in participants}
+        identities = {m.livekit_identity for m in participants}
+        removed = {d for d in call.keyed_devices if d not in current}
+        for identity in [i for i in call.remote_keys if i not in identities]:
+            call.remote_keys.pop(identity, None)
+        call.keyed_devices -= removed
+        if call.state == "joining":
+            return  # the join shares keys and the hearing list once the consumer is connected
+        for member in participants:
+            if (member.user_id, member.device_id) not in call.keyed_devices:
+                await self._send_key_to(call, member)
+        if participants and call.state == "calling":
+            call.state = "active"
+        await self._push_members(call)
+        if removed and participants:
+            await self._rotate_own_key(call)  # whoever left cannot decrypt what Kip says next
+        elif not participants:
+            self._spawn(call, self._hangup_if_alone(call))
 
     async def on_notification(self, evt: Any) -> None:
         room_id, sender = str(evt.room_id), str(evt.sender)
         content = _content_dict(evt)
         if sender == self.me[0] or content.get("slot_id", p.SLOT_ID) != p.SLOT_ID or not p.notification_live(content):
             return
-        if not await self._peer_allowed(room_id, sender):
-            logger.info("Matrix RTC: ignoring call notification from unauthorized %s in %s", sender, room_id)
+        if not await self._may_control(room_id, sender):
+            # Anyone in the room may take part once Kip is in the call; only authorized users make Kip ring.
+            logger.info("Matrix RTC: not ringing for %s in %s (not authorized for call control)", sender, room_id)
             return
         async with self._lock:
             existing = self.calls.get(room_id)
             if existing is not None and existing.state != "ended":
                 return
-            call = Call(room_id=room_id, peer_user=sender, direction="incoming",
+            call = Call(room_id=room_id, controller=sender, direction="incoming",
                         notification_event=str(getattr(evt, "event_id", "") or ""))
             self.calls[room_id] = call
         logger.info("Matrix RTC: incoming call %s from %s in %s", call.call_id, sender, room_id)
@@ -281,12 +330,12 @@ class MatrixRTCService:
 
     async def _auto_accept(self, call: Call) -> None:
         """Answer without a typed accept only when every device the caller is in the call with is trusted."""
-        peers = self._peer_members(call)
+        peers = [m for m in self._participants(call) if m.user_id == call.controller]
         if not peers or not all([await self._device_trusted(m.user_id, m.device_id) for m in peers]):
             await self._notice(call.room_id, "📞 Incoming call from an unverified device. Reply `!call accept` to answer.")
             return
         try:
-            await self.accept(call.room_id, requested_by=call.peer_user)
+            await self.accept(call.room_id, requested_by=call.controller)
         except CallError as exc:
             logger.warning("Matrix RTC: auto-accept failed: %s", exc)
 
@@ -294,7 +343,7 @@ class MatrixRTCService:
         call = self.calls.get(str(evt.room_id))
         content = _content_dict(evt)
         rel = content.get("m.relates_to") if isinstance(content.get("m.relates_to"), dict) else {}
-        if (call and call.direction == "outgoing" and call.state == "calling" and str(evt.sender) == call.peer_user
+        if (call and call.direction == "outgoing" and call.state == "calling" and str(evt.sender) == call.controller
                 and rel.get("event_id") == call.notification_event):
             await self._end(call, "declined")
 
@@ -307,8 +356,8 @@ class MatrixRTCService:
         call = self.calls.get(key.room_id)
         if call is None or call.state not in JOINED:
             return
-        if sender != call.peer_user:
-            logger.warning("Matrix RTC: dropping media key from %s: not this call's peer", sender)
+        if sender not in self.joined.get(key.room_id, set()):
+            logger.warning("Matrix RTC: dropping media key from %s: not joined to the call's room", sender)
             return
         member = self.members.get(key.room_id, {}).get((sender, key.device_id))
         if member is None or not member.active():
@@ -337,14 +386,14 @@ class MatrixRTCService:
 
     # ── actions ────────────────────────────────────────────────────────────────────────────────
     async def start_call(self, room_id: str, *, requested_by: str) -> dict[str, Any]:
-        """Place a call to the authorized ``requested_by`` in ``room_id`` (ring them, then join)."""
-        if not await self._peer_allowed(room_id, requested_by):
-            raise CallError("calls are only placed for authorized users in their DM rooms")
+        """Place a call in ``room_id`` for the authorized ``requested_by`` (ring them, then join)."""
+        if not await self._may_control(room_id, requested_by):
+            raise CallError("calls are only placed for users authorized in this room")
         async with self._lock:
             existing = self.calls.get(room_id)
             if existing is not None and existing.state != "ended":
                 raise CallError(f"a call is already {existing.state} in this room")
-            call = Call(room_id=room_id, peer_user=requested_by, direction="outgoing", state="accepting")
+            call = Call(room_id=room_id, controller=requested_by, direction="outgoing", state="accepting")
             self.calls[room_id] = call
         try:
             await self._join(call)
@@ -359,14 +408,20 @@ class MatrixRTCService:
         return call.summary()
 
     async def accept(self, room_id: str, *, requested_by: str) -> dict[str, Any]:
-        call = self.calls.get(room_id)
+        """Answer a ringing call, or join a call already running in the room (e.g. a dedicated call room)."""
+        if requested_by != self.me[0] and not await self._may_control(room_id, requested_by):
+            raise CallError("only a user authorized in this room can bring Kip into its call")
+        async with self._lock:
+            call = self.calls.get(room_id)
+            if (call is None or call.state == "ended") and self._participants(Call(room_id=room_id, controller="",
+                                                                                     direction="incoming")):
+                call = self.calls[room_id] = Call(room_id=room_id, controller=requested_by, direction="incoming")
         if call is None:
             raise CallError("there is no ringing call in this room")
         async with call.lock:  # one transition at a time: a second accept sees "accepting"
             if call.state != "ringing":
                 raise CallError("there is no ringing call in this room")
-            if requested_by != call.peer_user and requested_by != self.me[0]:
-                raise CallError("only the caller can accept this call")
+            call.controller = requested_by if requested_by != self.me[0] else call.controller
             call.state = "accepting"
         try:
             await self._join(call)
@@ -381,8 +436,8 @@ class MatrixRTCService:
         call = self.calls.get(room_id)
         if call is None or call.state == "ended":
             raise CallError("there is no call in this room")
-        if requested_by not in {call.peer_user, self.me[0]}:
-            raise CallError("only the call's participant can end it")
+        if requested_by != self.me[0] and not await self._may_control(room_id, requested_by):
+            raise CallError("only a user authorized in this room can end Kip's call")
         await self._end(call, reason)  # never waits for a join in progress: the join notices and unwinds
         return call.summary()
 
@@ -437,7 +492,7 @@ class MatrixRTCService:
                 call.delegations += 1
                 try:
                     await self.host._rtc_deliver_voice_request(
-                        call.room_id, call.peer_user, message["text"][:4000], str(message.get("context") or "")[:6000])
+                        call.room_id, call.controller, message["text"][:4000], str(message.get("context") or "")[:6000])
                 except Exception as exc:
                     logger.warning("Matrix RTC: voice request delivery failed: %s", exc)
                     await self._send_consumer(call, {"type": "reply", "text": "I couldn't pass that to Hermes."})
@@ -468,8 +523,8 @@ class MatrixRTCService:
     async def _join_steps(self, call: Call) -> None:
         service = await self._discover_service()
         self._check_live(call)
-        if not await self._room_private(call.room_id, call.peer_user):
-            raise CallError("this room is no longer a private DM with the caller")
+        if call.controller not in await self._refresh_joined(call.room_id):
+            raise CallError("the user who answered is no longer in this room")
         self._check_live(call)
         user, device = self.me
         call.mode = await self._mode_for(call)
@@ -516,19 +571,15 @@ class MatrixRTCService:
             "own_key": {"index": call.own_index, "key": _b64(call.own_key)},
             "remote_keys": [{"identity": ident, "index": i, "key": _b64(k)}
                             for ident, ks in call.remote_keys.items() for i, k in ks.items()],
-            "peer": call.peer_user, "direction": call.direction, "instructions": self._voice_instructions()})
+            "peer": call.controller, "direction": call.direction, "instructions": self._voice_instructions()})
         self._check_live(call)
         consumer = call.consumer
         self._spawn(call, self._consume(call, consumer))
         self._spawn(call, self._refresh_membership(call, content, state_key))
         if call.delay_id:
             self._spawn(call, self._restart_delayed_leave(call))
-        call.state = "active" if self._peer_members(call) else "calling"
-        for member in self._peer_members(call):
-            if (member.user_id, member.device_id) not in call.keyed_devices:
-                await self._send_key_to(call, member)
-                self._check_live(call)
-        await self._push_members(call)
+        call.state = "calling"
+        await self._reconcile(call)
 
     async def _end(self, call: Call, reason: str) -> None:
         if call.state == "ended":
@@ -576,12 +627,12 @@ class MatrixRTCService:
         await asyncio.sleep(self.config.ring_timeout_s)
         if call.state == "ringing":
             await self._end(call, "not answered")
-        elif call.state == "calling" and not self._peer_members(call):
+        elif call.state == "calling" and not self._participants(call):
             await self._end(call, "no answer")
 
     async def _hangup_if_alone(self, call: Call) -> None:
         await asyncio.sleep(ALONE_GRACE_S)
-        if call.state in {"calling", "active"} and not self._peer_members(call):
+        if call.state in {"calling", "active"} and not self._participants(call):
             await self._end(call, "everyone else left")
 
     async def _refresh_membership(self, call: Call, content: dict, state_key: str) -> None:
@@ -609,8 +660,8 @@ class MatrixRTCService:
                 return
 
     async def _send_key_to(self, call: Call, member: p.Membership) -> None:
-        if member.user_id != call.peer_user:
-            return  # media keys go to the call's peer only
+        if member.user_id not in self.joined.get(call.room_id, set()) or member.user_id == self.me[0]:
+            return  # media keys go to members joined to the call's room only
         if call.state == "ended" or len(call.own_key) != p.MEDIA_KEY_BYTES:
             return  # never distribute an empty or wrong-length key
         crypto = getattr(self.client, "crypto", None)
@@ -637,7 +688,7 @@ class MatrixRTCService:
     async def _rotate_own_key(self, call: Call) -> None:
         call.own_index = (call.own_index + 1) % (p.MAX_KEY_INDEX + 1)
         call.own_key = secrets.token_bytes(p.MEDIA_KEY_BYTES)
-        for member in self._peer_members(call):
+        for member in self._participants(call):
             await self._send_key_to(call, member)
         await asyncio.sleep(USE_KEY_DELAY_S)
         if call.consumer and call.state in {"calling", "active"} and len(call.own_key) == p.MEDIA_KEY_BYTES:
@@ -645,7 +696,7 @@ class MatrixRTCService:
 
     async def _push_members(self, call: Call) -> None:
         if call.consumer:
-            await self._send_consumer(call, {"type": "members", "identities": [m.livekit_identity for m in self._peer_members(call)]})
+            await self._send_consumer(call, {"type": "members", "identities": [m.livekit_identity for m in self._participants(call)]})
 
     async def _send_consumer(self, call: Call, message: dict) -> None:
         """Every gateway→consumer message: bounded; a consumer that stops reading is killed and the call ends."""
@@ -674,14 +725,6 @@ class MatrixRTCService:
             return False
         return int(trust) >= required
 
-    async def _room_private(self, room_id: str, peer: str) -> bool:
-        """A 1:1 call needs a 1:1 room: exactly us and the peer joined, checked when we join (not only at ring)."""
-        try:
-            members = await self.host._rtc_room_members(room_id)
-        except Exception:
-            return False
-        return set(members) == {self.me[0], peer}
-
     def _voice_instructions(self) -> str:
         """The voice layer's persona/delegation policy (non-secret); Hermes itself answers delegations."""
         override = os.environ.get("MATRIX_RTC_VOICE_INSTRUCTIONS", "").strip()
@@ -708,12 +751,6 @@ class MatrixRTCService:
                                            unsandboxed=self.config.consumer_unsandboxed)
         except ValueError as exc:
             raise CallError(str(exc)) from None
-
-    async def _peer_allowed(self, room_id: str, user_id: str) -> bool:
-        allowed = getattr(self.host, "_allowed_user_ids", set()) or set()
-        if not allowed or user_id not in allowed:
-            return False  # calls always require an explicit allow-list
-        return await self.host._is_dm_room(room_id)
 
     async def _discover_service(self) -> str:
         if self._service_url:
@@ -798,8 +835,8 @@ class MatrixRTCService:
     async def _mode_for(self, call: Call) -> str:
         if self.config.mode in {p.MATRIX_2_0, p.COMPATIBILITY}:
             return self.config.mode
-        peers = [m for m in self._remote_members(call.room_id) if m.user_id == call.peer_user]
-        if peers:  # answer in the caller's own encoding so its client can map our identity
+        peers = self._participants(call)
+        if peers:  # answer in the participants' own encoding so their clients can map our identity
             return max(peers, key=lambda m: m.created_ts).mode
         return p.MATRIX_2_0 if await self._sticky_supported() else p.COMPATIBILITY
 
