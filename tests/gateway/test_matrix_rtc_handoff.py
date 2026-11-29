@@ -33,11 +33,43 @@ class _HandoffHost(_GroupHost):
         self.delivered.append({"room": room_id, "user": user_id, "text": text, **call})
 
 
-async def _delegate(consumers, text="check the disk", context="caller: check the disk", delegation_id="d-x"):
-    _session, reader, writer = consumers[-1]
-    writer.write((json.dumps({"type": "delegate", "id": delegation_id, "text": text, "context": context}) + "\n")
-                 .encode())
-    await writer.drain()
+class FakeVoice:
+    """The voice model's session as the call service holds it (``voice_backend``), scripted by the test."""
+
+    def __init__(self):
+        self.q, self.commentaries, self.thoughts, self.closed = asyncio.Queue(), [], [], False
+
+    async def create_call(self, offer_sdp, instructions, history=()):
+        return "v=0 answer"
+
+    async def connect_sideband(self):
+        pass
+
+    async def events(self):
+        while True:
+            yield await self.q.get()
+
+    async def commentary(self, delegation_id, text):
+        self.commentaries.append((delegation_id, text))
+
+    async def thinking(self, text, delegation_id=None):
+        self.thoughts.append((delegation_id, text))
+
+    async def close(self):
+        self.closed = True
+
+
+async def _voice(svc, room=ROOM):
+    """The call's voice session, opened for the consumer's offer as the consumer's media would ask for it."""
+    call = svc.calls[room]
+    if call.direct is None:
+        svc._direct_factory = FakeVoice
+        await svc._direct_open(call, call.consumer, "v=0 offer")
+    return call.direct
+
+
+async def _delegate(svc, text="check the disk", delegation_id="d-x"):
+    (await _voice(svc)).q.put_nowait({"type": "delegation", "id": delegation_id, "text": text})
     await asyncio.sleep(0.05)
 
 
@@ -56,10 +88,10 @@ async def test_a_group_backed_call_sends_work_to_the_group_room_even_when_owner_
     host_, svc, consumers = _review_service(host=host)
     await _ring(svc)
     await svc.accept(ROOM, requested_by=PEER)
-    await _delegate(consumers)
+    await _delegate(svc)
     (d,) = host.delivered
     assert d["room"] == ROOM and d["room"] != DM and d["text"] == "check the disk"
-    assert set(d) == {"room", "user", "text", "request_id", "attributed"}  # the consumer's transcript context is not passed on
+    assert set(d) == {"room", "user", "text", "request_id", "attributed"}  # the request's words, nothing beside them
     assert d["attributed"] is False  # Alex being the only human does not make the speech his
     _end_tasks(svc)
 
@@ -70,16 +102,15 @@ async def test_the_same_room_session_keeps_taking_work_when_an_authorized_member
     host_, svc, consumers = _review_service(host=host)
     await _ring(svc)
     await svc.accept(ROOM, requested_by=PEER)
-    await _delegate(consumers, delegation_id="d-1")
+    await _delegate(svc, delegation_id="d-1")
     await svc.on_member_event(_member_evt(BOB, BOB_DEV))
     await _consumer_lines(consumers)
     svc.note_reply(host.delivered[0]["request_id"], "About 15 GB free.")  # answer of the solo-phase request
     svc.note_turn_complete(host.delivered[0]["request_id"], True)
-    await _delegate(consumers, delegation_id="d-2")
+    await _delegate(svc, delegation_id="d-2")
     await asyncio.sleep(0.05)
     assert [(d["room"], d["attributed"]) for d in host.delivered] == [(ROOM, False), (ROOM, False)]
-    msgs = await _consumer_lines(consumers)
-    assert [(m["text"], m["request"]) for m in msgs if m.get("type") == "reply"] == [("About 15 GB free.", "d-1")]
+    assert svc.calls[ROOM].direct.commentaries == [("d-1", "About 15 GB free.")]
     _end_tasks(svc)
 
 
@@ -91,12 +122,10 @@ async def test_no_dispatch_while_someone_on_the_call_is_not_authorized_in_the_ro
     await svc.accept(ROOM, requested_by=PEER)
     await svc.on_member_event(_member_evt(BOB, BOB_DEV))
     await _consumer_lines(consumers)
-    await _delegate(consumers, text="delete the shared drive", delegation_id="d-bob")
+    await _delegate(svc, text="delete the shared drive", delegation_id="d-bob")
     assert host.delivered == [] and not svc.dispatch_authorized(ROOM)
-    msgs = await _consumer_lines(consumers)
-    assert [(m.get("request"), m.get("ok"), m.get("error")) for m in msgs if m.get("type") == "turn_done"] == [
-        ("d-bob", False, "not_authorized")]
-    assert not [m for m in msgs if m.get("type") == "reply"]  # a structured refusal, no gateway-written prose
+    # a structured refusal, no gateway-written prose
+    assert svc.calls[ROOM].direct.commentaries == [("d-bob", json.dumps({"status": "failed", "error": "not_authorized"}))]
     leave = p.member_state_key(BOB, BOB_DEV)
     await svc.on_member_event(SimpleNamespace(room_id=ROOM, sender=BOB, state_key=leave, content={},
                                               event_id="$l", timestamp=0))
@@ -121,7 +150,7 @@ async def test_a_dm_backed_call_sends_work_to_that_dm_as_its_owner():
     host_, svc, consumers = _review_service(host=host)
     await _ring(svc)
     await svc.accept(ROOM, requested_by=PEER)
-    await _delegate(consumers)
+    await _delegate(svc)
     (d,) = host.delivered
     assert d["room"] == ROOM and d["user"] == PEER and d["attributed"] is True
     _end_tasks(svc)
@@ -133,7 +162,7 @@ async def test_only_the_correlated_answer_of_a_pending_request_is_spoken():
     host_, svc, consumers = _review_service(host=host)
     await _ring(svc)
     await svc.accept(ROOM, requested_by=PEER)
-    await _delegate(consumers, delegation_id="d-1")
+    await _delegate(svc, delegation_id="d-1")
     await _consumer_lines(consumers)
     request = host.delivered[0]["request_id"]
     assert request.startswith("rtc-")
@@ -142,9 +171,8 @@ async def test_only_the_correlated_answer_of_a_pending_request_is_spoken():
     svc.note_turn_complete(request, True)
     svc.note_reply(request, "a late second message from the same turn")  # after completion: not spoken
     await asyncio.sleep(0.05)
-    msgs = await _consumer_lines(consumers)
-    assert [(m["text"], m.get("request")) for m in msgs if m.get("type") == "reply"] == [("About 15 GB free.", "d-1")]
-    assert [m.get("request") for m in msgs if m.get("type") == "turn_done"] == ["d-1"]
+    voice = svc.calls[ROOM].direct
+    assert voice.thoughts == [("d-1", "About 15 GB free.")] and voice.commentaries == [("d-1", "About 15 GB free.")]
     _end_tasks(svc)
 
 
@@ -154,17 +182,16 @@ async def test_a_reply_arriving_after_hangup_never_reaches_a_later_call():
     host_, svc, consumers = _review_service(host=host)
     await _ring(svc)
     await svc.accept(ROOM, requested_by=PEER)
-    await _delegate(consumers, delegation_id="d-1")
+    await _delegate(svc, delegation_id="d-1")
     request = host.delivered[0]["request_id"]
     await svc.hangup(ROOM, requested_by=PEER)
     await _ring(svc)  # a new call in the same room
     await svc.accept(ROOM, requested_by=PEER)
-    await _consumer_lines(consumers)
+    voice = await _voice(svc)  # the new call's session
     svc.note_reply(request, "answer to the old call's question")
     svc.note_turn_complete(request, True)
     await asyncio.sleep(0.05)
-    msgs = await _consumer_lines(consumers)
-    assert not [m for m in msgs if m.get("type") in {"reply", "turn_done"}]
+    assert voice.thoughts == [] and voice.commentaries == []
     _end_tasks(svc)
 
 

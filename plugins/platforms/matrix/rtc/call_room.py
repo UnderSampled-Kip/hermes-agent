@@ -53,6 +53,18 @@ def preview(event: Any) -> dict[str, Any]:
             "truncated": len(first) > PREVIEW_CHARS or len(str(event.text or "").strip()) > len(first)}
 
 
+PREVIEW_TYPE = "matrix_text"
+
+
+def preview_content(preview: dict[str, Any]) -> str:
+    """How the voice model sees a held text: the one place its shape is decided (tailor here). It reaches the model as
+    quiet context (the backend's ``thinking``); no wording of ours goes with it."""
+    import json
+    return json.dumps({"type": PREVIEW_TYPE, "from": preview.get("name") or preview.get("sender") or "",
+                       "preview": preview.get("text") or "", "truncated": bool(preview.get("truncated"))},
+                      ensure_ascii=False)
+
+
 class CallRooms:
     """The adapter's call-mode state, by room. ``record`` / ``flush`` need the gateway runner (its session store and
     SessionDB); without one (a bare adapter) nothing is recorded."""
