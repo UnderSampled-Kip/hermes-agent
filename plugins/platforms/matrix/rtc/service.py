@@ -126,11 +126,19 @@ class Call:
     pending: dict[str, str] = field(default_factory=dict)  # handed-off request id -> the consumer's delegation id
     prior_members: Optional[set] = None  # the room's joined users when Kip's call session started (None before)
     verified: set = field(default_factory=set)  # (user, device) of later-added members with a verified device
+    # The voice (the consumer's LiveKit media and its provider session, e.g. GPT-Live) runs only while an eligible
+    # participant is on the call, whoever it is (the owner's presence drives auto-join, not the voice); with nobody
+    # eligible (ringing, unanswered, everyone left) the consumer idles unconnected and Kip just stays in the call.
+    voice: str = "off"  # off | on: whether the current consumer was sent "connect"
+    voice_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    own_identity: str = ""
+    sfu: Optional[tuple[str, str]] = None  # the join's SFU token, used by the first voice start if still valid
 
     def summary(self) -> dict[str, Any]:
         return {"call_id": self.call_id, "room_id": self.room_id, "peer": self.controller, "state": self.state,
                 "direction": self.direction, "mode": self.mode, "remote_participants": sorted(self.remote_keys),
-                "consumer_pid": self.consumer.pid if self.consumer else None, "ended_reason": self.ended_reason}
+                "consumer_pid": self.consumer.pid if self.consumer else None, "voice": self.voice,
+                "ended_reason": self.ended_reason}
 
 
 ConsumerFactory = Callable[[Call], Awaitable[ConsumerSession]]
@@ -152,6 +160,7 @@ class MatrixRTCService:
         self._closing = False
         self.joined: dict[str, set[str]] = {}  # room -> joined Matrix users (room membership, not call membership)
         self._auto_tasks: set = set()  # pending auto-joins (kept referenced)
+        self._voice_tasks: set = set()  # voice start/stop passes (kept referenced; never cancelled mid-launch)
         self._loop: Optional[asyncio.AbstractEventLoop] = None  # the gateway loop this service's state belongs to
         # room -> memberships present when someone hung Kip up: their refreshes must not pull Kip back in
         self._auto_suppressed: dict[str, set[tuple[str, str, str]]] = {}
@@ -346,6 +355,7 @@ class MatrixRTCService:
                 await self._send_key_to(call, member)
         if participants and call.state == "calling":
             call.state = "active"
+        self._kick_voice(call)
         await self._push_members(call)
         if removed and participants:
             await self._rotate_own_key(call)  # whoever left cannot decrypt what Kip says next
@@ -466,7 +476,7 @@ class MatrixRTCService:
             return
         identity = member.livekit_identity
         call.remote_keys.setdefault(identity, {})[key.index] = key.key
-        if call.consumer and call.state != "joining":
+        if call.consumer and call.voice == "on":
             await self._send_consumer(call, {"type": "key", "identity": identity, "index": key.index, "key": _b64(key.key)})
 
     # ── actions ────────────────────────────────────────────────────────────────────────────────
@@ -567,7 +577,7 @@ class MatrixRTCService:
         by room: nothing else the DM says (other conversation, approval cards, background notices) and nothing
         after the call ended or the request finished can reach the call's audio."""
         for call in self.calls.values():
-            if request_id in call.pending and call.state in {"calling", "active"} and call.consumer:
+            if request_id in call.pending and call.state in {"calling", "active"} and call.voice == "on":
                 return call
         return None
 
@@ -702,31 +712,95 @@ class MatrixRTCService:
             own = p.parse_membership(call.room_id, user, state_key, content, call.membership_event, call.created_ts)
         self._check_live(call)
         self.members.setdefault(call.room_id, {})[(user, device)] = own
-        livekit_url, jwt = await self._sfu_token(service, call)
+        call.own_identity = own.livekit_identity
+        call.sfu = await self._sfu_token(service, call)  # a broken SFU setup fails the call now, not at pickup
         self._check_live(call)
         if call.consumer is not None:  # never orphan an earlier consumer
             with contextlib.suppress(Exception):
                 await call.consumer.close()
+        # Started now so pickup does not wait for its process start, but idle: no media, no provider session
+        # until an eligible participant is on the call (``_sync_voice``). Ringing needs only the Matrix side.
         call.consumer = await self._launch_consumer(call)
         if call.state == "ended":
             raise _Aborted()
         if len(call.own_key) != p.MEDIA_KEY_BYTES:
             raise _Aborted()
-        await self._send_consumer(call, {
-            "type": "connect", "call_id": call.call_id, "livekit_url": livekit_url, "jwt": jwt,
-            "identity": own.livekit_identity, "e2ee": dict(p.E2EE_PARAMS), "mode": call.mode,
-            "own_key": {"index": call.own_index, "key": _b64(call.own_key)},
-            "remote_keys": [{"identity": ident, "index": i, "key": _b64(k)}
-                            for ident, ks in call.remote_keys.items() for i, k in ks.items()],
-            "peer": call.controller, "direction": call.direction, "instructions": self._voice_instructions()})
-        self._check_live(call)
-        consumer = call.consumer
-        self._spawn(call, self._consume(call, consumer))
+        self._spawn(call, self._consume(call, call.consumer))
         self._spawn(call, self._refresh_membership(call, content, state_key))
         if call.delay_id:
             self._spawn(call, self._restart_delayed_leave(call))
         call.state = "calling"
         await self._reconcile(call)
+        await self._sync_voice(call)
+
+    # ── the voice runs only while an eligible participant is on the call ───────────────────────
+    def _kick_voice(self, call: Call) -> None:
+        task = asyncio.ensure_future(self._sync_voice(call))
+        self._voice_tasks.add(task)
+        task.add_done_callback(self._voice_tasks.discard)
+        task.add_done_callback(_log_task_error)
+
+    async def _voice_wanted(self, call: Call) -> bool:
+        """Someone is an eligible participant: room-joined, active call membership, prior member or verified newcomer,
+        on a trusted device. A ring, a notification, an SFU participant or a bare membership is not enough."""
+        for m in self._participants(call):
+            if await self._device_trusted(m.user_id, m.device_id):
+                return True
+        return False
+
+    async def _sync_voice(self, call: Call) -> None:
+        """Start or stop the voice to match whether anyone eligible is on the call. One pass at a time per call,
+        re-checked after every step, so a quick leave/rejoin always settles on the current presence with at most one
+        consumer; while anyone eligible stays, the same consumer and provider session keep running."""
+        async with call.voice_lock:
+            while call.state in {"calling", "active"}:
+                want = await self._voice_wanted(call)
+                if call.state not in {"calling", "active"} or want == (call.voice == "on"):
+                    return
+                try:
+                    await (self._voice_start(call) if want else self._voice_stop(call))
+                except Exception as exc:
+                    await self._end(call, f"voice start failed: {_safe(exc)}")
+                    return
+
+    async def _voice_start(self, call: Call) -> None:
+        if call.consumer is None:
+            consumer = await self._launch_consumer(call)
+            if call.state not in {"calling", "active"}:
+                with contextlib.suppress(Exception):
+                    await consumer.close()
+                return
+            call.consumer = consumer
+            self._spawn(call, self._consume(call, consumer))
+        livekit_url, jwt = await self._voice_token(call)
+        if call.state not in {"calling", "active"} or len(call.own_key) != p.MEDIA_KEY_BYTES:
+            return
+        call.voice = "on"
+        logger.info("Matrix RTC: voice started for call %s", call.call_id)
+        await self._send_consumer(call, {
+            "type": "connect", "call_id": call.call_id, "livekit_url": livekit_url, "jwt": jwt,
+            "identity": call.own_identity, "e2ee": dict(p.E2EE_PARAMS), "mode": call.mode,
+            "own_key": {"index": call.own_index, "key": _b64(call.own_key)},
+            "remote_keys": [{"identity": ident, "index": i, "key": _b64(k)}
+                            for ident, ks in call.remote_keys.items() for i, k in ks.items()],
+            "peer": call.controller, "direction": call.direction, "instructions": self._voice_instructions()})
+        await self._push_members(call)
+
+    async def _voice_stop(self, call: Call) -> None:
+        """Close the provider session and media (the consumer); Kip stays in the call. Requests still in flight
+        are answered in text (``note_reply`` sees no live voice), never spoken into a later session."""
+        consumer, call.consumer, call.voice = call.consumer, None, "off"
+        call.pending.clear()
+        logger.info("Matrix RTC: voice stopped for call %s (nobody eligible is on the call)", call.call_id)
+        if consumer is not None:
+            with contextlib.suppress(Exception):
+                await consumer.close()
+
+    async def _voice_token(self, call: Call) -> tuple[str, str]:
+        cached, call.sfu = call.sfu, None
+        if cached is not None and _jwt_exp(cached[1]) > time.time() + JWT_MIN_TTL_S:
+            return cached
+        return await self._sfu_token(await self._discover_service(), call)
 
     async def _end(self, call: Call, reason: str) -> None:
         if call.state == "ended":
@@ -749,6 +823,7 @@ class MatrixRTCService:
         ``_end`` and again by a join that discovers mid-way that the call ended (it may have created more)."""
         call.own_key = b""
         call.remote_keys.clear()
+        call.voice, call.sfu = "off", None
         consumer, call.consumer = call.consumer, None
         if consumer is not None:
             with contextlib.suppress(Exception):
@@ -855,8 +930,8 @@ class MatrixRTCService:
     async def _send_consumer(self, call: Call, message: dict) -> None:
         """Every gateway→consumer message: bounded; a consumer that stops reading is killed and the call ends."""
         consumer = call.consumer
-        if consumer is None or call.state == "ended":
-            return
+        if consumer is None or call.state == "ended" or (call.voice != "on" and message.get("type") != "connect"):
+            return  # an idle consumer gets nothing: no keys, roster, context or replies before its connect
         try:
             await consumer.send(message)
         except ConsumerTimeout:
@@ -1074,6 +1149,11 @@ def _jwt_claims(jwt: str) -> dict:
         payload = jwt.split(".")[1]
         return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
     return {}
+
+
+def _jwt_exp(jwt: str) -> float:
+    exp = _jwt_claims(jwt).get("exp")
+    return exp if isinstance(exp, (int, float)) else 0
 
 
 def _b64(data: bytes) -> str:

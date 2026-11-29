@@ -18,6 +18,7 @@ from plugins.platforms.matrix.rtc import protocol as p
 from tests.gateway.test_matrix_rtc import (ME, PEER, PEER_DEV, ROOM, _end_tasks, _member_evt, _review_service,
                                            _ReviewHost, _ring)
 from tests.gateway.test_matrix_rtc_roster import BOB, BOB_DEV, _sent_to
+from tests.waiting import async_wait_until
 
 
 class _RoomHost(_ReviewHost):
@@ -150,7 +151,7 @@ async def test_an_outgoing_call_keeps_ringing_until_answered_or_the_ring_timeout
     svc, consumers = _svc(host, auto=())
     svc.config = dataclasses.replace(svc.config, ring_timeout_s=0.6)
     await svc.start_call(ROOM, requested_by=PEER)
-    await asyncio.sleep(0.3)  # well past the alone grace, inside the ring timeout
+    await asyncio.sleep(0.3)  # health: allow HX013 -- well past the alone grace, inside the ring timeout: still ringing
     assert svc.calls[ROOM].state == "calling"
     await svc.on_member_event(_member_evt(PEER, PEER_DEV))  # Alex answers
     assert svc.calls[ROOM].state == "active"
@@ -158,7 +159,7 @@ async def test_an_outgoing_call_keeps_ringing_until_answered_or_the_ring_timeout
     from types import SimpleNamespace
     await svc.on_member_event(SimpleNamespace(room_id=ROOM, sender=PEER, state_key=leave, content={},
                                               event_id="$l", timestamp=0))  # and later leaves
-    await asyncio.sleep(0.3)
+    await async_wait_until(lambda: svc.calls[ROOM].state == "ended", timeout=5)
     assert svc.calls[ROOM].state == "ended" and svc.calls[ROOM].ended_reason == "everyone else left"
     _end_tasks(svc)
 
@@ -171,6 +172,6 @@ async def test_an_unanswered_outgoing_call_ends_at_the_ring_timeout(monkeypatch)
     svc, consumers = _svc(host, auto=())
     svc.config = dataclasses.replace(svc.config, ring_timeout_s=0.4)
     await svc.start_call(ROOM, requested_by=PEER)
-    await asyncio.sleep(0.7)
+    await async_wait_until(lambda: svc.calls[ROOM].state == "ended", timeout=5)
     assert svc.calls[ROOM].state == "ended" and svc.calls[ROOM].ended_reason == "no answer"
     _end_tasks(svc)
