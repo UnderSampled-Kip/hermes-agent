@@ -43,6 +43,9 @@ def _subagent_auto_deny(command: str, description: str, **kwargs) -> str:
     )
     return "deny"
 
+# Default placeholder only: where an answerable gateway session exists, the native runtimes ask its human instead.
+_subagent_auto_deny.defers_to_gateway = True
+
 def _subagent_auto_approve(command: str, description: str, **kwargs) -> str:
     """Auto-approve (opt-in YOLO via delegation.subagent_auto_approve): returns 'once'."""
     logger.warning("Subagent auto-approved dangerous command: %s (%s)", command, description)

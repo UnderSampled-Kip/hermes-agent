@@ -16,11 +16,13 @@ def resolve_approval_callback():
     if _no_user_can_answer() and not answerable_run:
         return None
     callback = _get_approval_callback()
-    if callback is not None:
+    gateway_answers = ((_is_gateway_approval_context() or answerable_run)
+                       and _gateway_notify_cb(get_current_session_key()) is not None)
+    # A delegated child's worker carries a placeholder deny callback only so a prompt can't fall back to input();
+    # with an answerable gateway session it must not shadow the human (an explicit auto-approve opt-in still wins).
+    if callback is not None and not (gateway_answers and getattr(callback, "defers_to_gateway", False)):
         return callback
-    if (_is_gateway_approval_context() or answerable_run) and _gateway_notify_cb(get_current_session_key()) is not None:
-        return gateway_approval_prompt
-    return None
+    return gateway_approval_prompt if gateway_answers else None
 
 
 def gateway_approval_prompt(command, description, *, allow_permanent=False):
