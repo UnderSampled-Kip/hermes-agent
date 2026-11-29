@@ -1635,6 +1635,8 @@ def test_tui_verbose_default_cap_stays_small(monkeypatch):
 
 
 def test_tui_verbose_tool_events_omit_details_when_redaction_fails(monkeypatch):
+    import agent.display  # noqa: F401  (loaded before the stub below, as the label path expects)
+
     redact_module = types.ModuleType("agent.redact")
 
     def fail_redaction(*_args, **_kwargs):
