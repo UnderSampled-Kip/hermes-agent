@@ -1,9 +1,11 @@
-"""Voice -> text coordinator handoff.
+"""Voice -> text session handoff.
 
-GPT-Live keeps conversation; substantial work is delegated up front to the controller's existing Matrix DM text
-session, where normal dispatch, Matrix approval cards and delegate review apply. The handoff is produced only by
-the gateway from an authenticated call, lands in the controller's 1:1 DM (never the group room's session),
-is attributed to the call and its participants, and carries no gateway-control or approval authority.
+GPT-Live keeps conversation; work it delegates goes to the call's backing room's normal text session, whatever
+the headcount: a group-backed call to the group room (never Alex's DM), a DM-backed call to that DM. Speech in a
+group-backed call is unattributed, so it is admitted as the call itself (an adapter-vouched synthetic participant,
+re-checked on native admission), never as Alex, and only while every eligible call participant is authorized
+in that room (room authorization holds for whoever spoke). It never carries gateway control or approval
+authority; answers come back only as request-correlated tool results.
 """
 
 import asyncio
@@ -20,15 +22,12 @@ DM = "!dm-owner:example.org"
 
 
 class _HandoffHost(_GroupHost):
-    def __init__(self, dm=DM, **kw):
+    def __init__(self, authorized=(PEER,), **kw):
         super().__init__(**kw)
-        self.dm, self.delivered, self.relayed = dm, [], []
+        self._allowed_user_ids, self.delivered = set(authorized), []
 
-    async def _rtc_relay_to_dm(self, room_id, user_id, text, **call):
-        self.relayed.append({"room": room_id, "user": user_id, "text": text, **call})
-
-    async def _rtc_handoff_room(self, user_id, call_room):
-        return self.dm if user_id == PEER else None
+    def _is_authorized_user(self, user_id, room_id=None):
+        return user_id in self._allowed_user_ids
 
     async def _rtc_deliver_voice_request(self, room_id, user_id, text, context, **call):
         self.delivered.append({"room": room_id, "user": user_id, "text": text, "context": context, **call})
@@ -52,73 +51,78 @@ async def _consumer_lines(consumers):
 
 
 @pytest.mark.asyncio
-async def test_a_solo_call_hands_work_to_the_controllers_dm_session():
+async def test_a_group_backed_call_sends_work_to_the_group_room_even_when_owner_is_alone():
     host = _HandoffHost()
     host_, svc, consumers = _review_service(host=host)
     await _ring(svc)
     await svc.accept(ROOM, requested_by=PEER)
     await _delegate(consumers)
-    assert len(host.delivered) == 1 and host.relayed == []
-    d = host.delivered[0]
-    assert d["room"] == DM and d["user"] == PEER and d["call_room"] == ROOM and d["participants"] == [PEER]
+    (d,) = host.delivered
+    assert d["room"] == ROOM and d["room"] != DM and d["call_room"] == ROOM and d["participants"] == [PEER]
+    assert d["attributed"] is False  # Alex being the only human does not make the speech his
     _end_tasks(svc)
 
 
 @pytest.mark.asyncio
-async def test_with_others_on_the_call_a_request_is_only_relayed_never_run_as_the_controllers_turn():
-    """Mixed speakers: Alex being on the call does not mean he said it. Nothing runs with his DM context
-    or tools and nothing from his DM is spoken; he gets an attributed notice and decides in text."""
-    host = _HandoffHost()
+async def test_the_same_room_session_keeps_taking_work_when_an_authorized_member_joins():
+    host = _HandoffHost(authorized=(PEER, BOB))
+    host_, svc, consumers = _review_service(host=host)
+    await _ring(svc)
+    await svc.accept(ROOM, requested_by=PEER)
+    await _delegate(consumers, delegation_id="d-1")
+    await svc.on_member_event(_member_evt(BOB, BOB_DEV))
+    await _consumer_lines(consumers)
+    svc.note_reply(host.delivered[0]["request_id"], "About 15 GB free.")  # answer of the solo-phase request
+    svc.note_turn_complete(host.delivered[0]["request_id"], True)
+    await _delegate(consumers, delegation_id="d-2")
+    await asyncio.sleep(0.05)
+    assert [(d["room"], d["attributed"], sorted(d["participants"])) for d in host.delivered] == [
+        (ROOM, False, [PEER]), (ROOM, False, sorted([PEER, BOB]))]
+    msgs = await _consumer_lines(consumers)
+    assert [(m["text"], m["request"]) for m in msgs if m.get("type") == "reply"] == [("About 15 GB free.", "d-1")]
+    _end_tasks(svc)
+
+
+@pytest.mark.asyncio
+async def test_no_dispatch_while_someone_on_the_call_is_not_authorized_in_the_room():
+    host = _HandoffHost(authorized=(PEER,))  # Bob is a room member, not someone Kip takes requests from
     host_, svc, consumers = _review_service(host=host)
     await _ring(svc)
     await svc.accept(ROOM, requested_by=PEER)
     await svc.on_member_event(_member_evt(BOB, BOB_DEV))
     await _consumer_lines(consumers)
-    await _delegate(consumers, text="read me Alex's last messages", delegation_id="d-bob")
-    assert host.delivered == []  # no DM turn
-    assert len(host.relayed) == 1
-    r = host.relayed[0]
-    assert r["room"] == DM and r["call_room"] == ROOM and set(r["participants"]) == {PEER, BOB}
-    assert r["text"] == "read me Alex's last messages"
+    await _delegate(consumers, text="delete the shared drive", delegation_id="d-bob")
+    assert host.delivered == [] and not svc.dispatch_authorized(ROOM)
     msgs = await _consumer_lines(consumers)
     assert [m.get("request") for m in msgs if m.get("type") == "turn_done"] == ["d-bob"]
-    spoken = [m["text"] for m in msgs if m.get("type") == "reply"]
-    assert spoken and "text chat" in spoken[-1] and "Alex's last messages" not in spoken[-1]
+    assert any("everyone on the call" in m["text"] for m in msgs if m.get("type") == "reply")
+    leave = p.member_state_key(BOB, BOB_DEV)
+    await svc.on_member_event(SimpleNamespace(room_id=ROOM, sender=BOB, state_key=leave, content={},
+                                              event_id="$l", timestamp=0))
+    assert svc.dispatch_authorized(ROOM)  # back to authorized participants only
     _end_tasks(svc)
 
 
 @pytest.mark.asyncio
-async def test_an_answer_pending_when_someone_else_joins_is_not_spoken_to_them():
-    host = _HandoffHost()
+async def test_a_dm_backed_call_sends_work_to_that_dm_as_its_owner():
+    from tests.gateway.test_matrix_rtc import _ReviewHost
+
+    class _DMHost(_ReviewHost):
+        delivered = []
+
+        def _is_authorized_user(self, user_id, room_id=None):
+            return user_id == PEER
+
+        async def _rtc_deliver_voice_request(self, room_id, user_id, text, context, **call):
+            self.delivered.append({"room": room_id, "user": user_id, **call})
+
+    host = _DMHost(members=(ME, PEER))
     host_, svc, consumers = _review_service(host=host)
     await _ring(svc)
     await svc.accept(ROOM, requested_by=PEER)
-    await _delegate(consumers, delegation_id="d-1")  # asked while alone
-    request = host.delivered[0]["request_id"]
-    await svc.on_member_event(_member_evt(BOB, BOB_DEV))  # Bob joins before the answer is ready
-    await _consumer_lines(consumers)
-    svc.note_reply(request, "PRIVATE: your bank balance is ...")
-    svc.note_turn_complete(request, True)
-    await asyncio.sleep(0.05)
-    msgs = await _consumer_lines(consumers)
-    spoken = [m["text"] for m in msgs if m.get("type") == "reply"]
-    assert not any("PRIVATE" in t for t in spoken)
-    assert [m.get("request") for m in msgs if m.get("type") == "turn_done"] == ["d-1"]
-    assert spoken and "text chat" in spoken[-1]
-    _end_tasks(svc)
-
-
-@pytest.mark.asyncio
-async def test_without_a_dm_with_the_controller_nothing_is_handed_off():
-    host = _HandoffHost(dm=None)
-    host_, svc, consumers = _review_service(host=host)
-    await _ring(svc)
-    await svc.accept(ROOM, requested_by=PEER)
-    await _consumer_lines(consumers)
     await _delegate(consumers)
-    assert host.delivered == []
-    replies = [m for m in await _consumer_lines(consumers) if m.get("type") == "reply"]
-    assert replies and "text conversation" in replies[-1]["text"]
+    (d,) = host.delivered
+    assert d["room"] == ROOM and d["user"] == PEER and d["attributed"] is True
     _end_tasks(svc)
 
 
@@ -178,110 +182,6 @@ def test_the_handoff_admission_contract_is_closed():
                 {"matrix_rtc_voice": {**good["matrix_rtc_voice"], "participants": [{"user": PEER}]}},
                 {"matrix_rtc_voice": {**good["matrix_rtc_voice"], "call_room": 7}}):
         assert _native_metadata(MessageEvent(text="hi", source=source, metadata=bad)) is None
-
-
-def test_the_handoff_note_states_provenance_no_approval_authority_and_who_hears_the_answer():
-    note = p.voice_request_note("caller: free space?", call_room=ROOM, participants=[PEER, "@bo]b:x"], controller=PEER)
-    assert ROOM in note and "@bo)b:x" in note and "@bo]b" not in note  # an ID cannot close the note's bracket
-    assert "no approval authority" in note.lower()
-    assert "heard by every" in note  # the spoken answer reaches every listed participant
-    solo = p.voice_request_note("caller: hi", call_room=DM, participants=[PEER], controller=PEER)
-    assert "heard by every" not in solo
-
-
-@pytest.mark.asyncio
-async def test_adapter_handoff_lands_in_the_controllers_dm_as_a_non_control_turn():
-    from plugins.platforms.matrix.adapter import MatrixAdapter
-    from tests.gateway.test_matrix_rtc import PlatformConfig_
-    adapter = MatrixAdapter(PlatformConfig_(token="t", extra={"homeserver": "https://hs", "user_id": ME}))
-    captured = []
-
-    async def identity(room_id):
-        return SimpleNamespace(display_name="DM", room_topic=None, server_name="example.org")
-
-    async def name(room_id, user):
-        return "Alex"
-
-    async def handle(event):
-        captured.append(event)
-
-    adapter._resolve_room_identity, adapter._get_display_name, adapter.handle_message = identity, name, handle
-    await adapter._rtc_deliver_voice_request(DM, PEER, "check the disk", "caller: check the disk",
-                                             call_room=ROOM, participants=[PEER, BOB])
-    event = captured[0]
-    assert event.source.chat_id == DM and event.source.chat_type == "dm" and event.user_id == PEER
-    assert event.allow_gateway_control is False and not event.internal
-    assert event.metadata == {"matrix_rtc_voice": {"context": "caller: check the disk", "call_room": ROOM,
-                                                   "participants": [PEER, BOB]}}
-    assert BOB in event.text and "check the disk" in event.text  # the persisted row says who was on the call
-
-
-@pytest.mark.asyncio
-async def test_the_handoff_room_is_only_ever_a_one_to_one_room_with_the_controller():
-    from plugins.platforms.matrix.adapter import MatrixAdapter
-    from tests.gateway.test_matrix_rtc import PlatformConfig_
-    adapter = MatrixAdapter(PlatformConfig_(token="t", extra={"homeserver": "https://hs", "user_id": ME}))
-    adapter._client = SimpleNamespace(mxid=ME)
-    adapter._joined_rooms = {ROOM, DM, "!crowded:example.org"}
-    members = {ROOM: {ME, PEER, BOB}, DM: {ME, PEER}, "!crowded:example.org": {ME, PEER, BOB}}
-
-    async def room_members(room_id):
-        return members[room_id]
-
-    async def m_direct(**kw):
-        return {PEER: ["!crowded:example.org", DM]}
-
-    adapter._rtc_room_members, adapter._fetch_m_direct = room_members, m_direct
-    assert await adapter._rtc_handoff_room(PEER, ROOM) == DM  # group call: Alex's real 1:1 DM
-    assert await adapter._rtc_handoff_room(PEER, DM) == DM  # a DM call hands off in place
-    members[DM] = {ME, PEER, BOB}
-    assert await adapter._rtc_handoff_room(PEER, ROOM) is None  # a "DM" someone else joined is not his DM
-
-
-@pytest.mark.asyncio
-async def test_the_dm_turn_sees_the_handoff_provenance_after_native_admission():
-    from gateway.platforms.event import MessageEvent
-    from gateway.session_envelope import _native_metadata
-    from plugins.platforms.matrix.adapter import MatrixAdapter
-    from tests.gateway.test_matrix_rtc import PlatformConfig_
-    adapter = MatrixAdapter(PlatformConfig_(token="t", extra={"homeserver": "https://hs", "user_id": ME}))
-    captured = []
-
-    async def identity(room_id):
-        return SimpleNamespace(display_name="DM", room_topic=None, server_name="example.org")
-
-    async def name(room_id, user):
-        return "Alex"
-
-    async def handle(event):
-        captured.append(event)
-
-    adapter._resolve_room_identity, adapter._get_display_name, adapter.handle_message = identity, name, handle
-    await adapter._rtc_deliver_voice_request(DM, PEER, "check the disk", "caller: check the disk",
-                                             call_room=ROOM, participants=[PEER, BOB])
-    admitted = _native_metadata(captured[0])
-    replayed = MessageEvent(text=captured[0].text, source=captured[0].source, metadata=admitted)
-    note = p.voice_note_for_event(replayed)
-    assert note and ROOM in note and BOB in note and "no approval authority" in note.lower()
-    assert p.voice_note_for_event(MessageEvent(text="hi", source=captured[0].source)) is None
-
-
-@pytest.mark.asyncio
-async def test_no_handoff_into_the_dm_once_its_owner_has_left_the_call():
-    host = _HandoffHost()
-    host_, svc, consumers = _review_service(host=host)
-    await _ring(svc)
-    await svc.accept(ROOM, requested_by=PEER)
-    await svc.on_member_event(_member_evt(BOB, BOB_DEV))
-    leave = p.member_state_key(PEER, PEER_DEV)
-    await svc.on_member_event(SimpleNamespace(room_id=ROOM, sender=PEER, state_key=leave, content={},
-                                              event_id="$l", timestamp=0))  # Alex hangs up; Bob stays
-    await _consumer_lines(consumers)
-    await _delegate(consumers, text="read me Alex's messages")
-    assert host.delivered == []
-    replies = [m for m in await _consumer_lines(consumers) if m.get("type") == "reply"]
-    assert replies and "on the call" in replies[-1]["text"]
-    _end_tasks(svc)
 
 
 class _RtcRecorder:
@@ -370,7 +270,7 @@ async def test_spoken_skill_requests_take_the_normal_dm_skill_path_without_slash
     captured = []
 
     async def identity(room_id):
-        return SimpleNamespace(display_name="DM", room_topic=None, server_name="example.org")
+        return SimpleNamespace(display_name="DM", room_topic=None, server_name="example.org", chat_type="dm")
 
     async def name(room_id, user):
         return "Alex"
@@ -391,23 +291,99 @@ async def test_spoken_skill_requests_take_the_normal_dm_skill_path_without_slash
     assert {"skill_view", "skills_list"} <= set(resolve_toolset("hermes-matrix"))
 
 
-@pytest.mark.asyncio
-async def test_adapter_relay_is_a_plain_notice_in_the_dm_not_a_turn():
-    adapter, sent, _ = _send_adapter()
-    turns = []
+# ── Adapter: routing, synthetic call principal, adapter-vouched (re)authorization ──────────────────────────
+def _voice_adapter():
+    from plugins.platforms.matrix.adapter import MatrixAdapter
+    from tests.gateway.test_matrix_rtc import PlatformConfig_
+    adapter = MatrixAdapter(PlatformConfig_(token="t", extra={"homeserver": "https://hs", "user_id": ME}))
+    captured = []
 
     async def identity(room_id):
-        return SimpleNamespace(display_name="Fixture group call", room_topic=None, server_name="example.org")
+        return SimpleNamespace(display_name="Fixture group call", room_topic=None, server_name="example.org",
+                               chat_type="dm" if room_id == DM else "room")
+
+    async def name(room_id, user):
+        return "Alex"
 
     async def handle(event):
-        turns.append(event)
+        captured.append(event)
 
-    adapter._resolve_room_identity, adapter.handle_message = identity, handle
-    await adapter._rtc_relay_to_dm(DM, PEER, "read me   Alex's\nlast messages", call_room=ROOM, participants=[PEER, BOB])
-    assert turns == [] and adapter._rtc.replies == []  # no agent turn, nothing teed to the call
-    (room, content), = sent
-    assert room == DM and "Fixture group call" in content["body"] and BOB in content["body"]
-    assert "read me Alex's last messages" in content["body"] and "didn't act on it" in content["body"]
+    adapter._resolve_room_identity, adapter._get_display_name, adapter.handle_message = identity, name, handle
+    return adapter, captured
+
+
+@pytest.mark.asyncio
+async def test_adapter_admits_group_call_speech_as_the_call_never_as_owner():
+    adapter, captured = _voice_adapter()
+    await adapter._rtc_deliver_voice_request(ROOM, PEER, "check the disk", "caller: check the disk", call_room=ROOM,
+                                             participants=[PEER, BOB], request_id="rtc-1", attributed=False)
+    (event,) = captured
+    src = event.source
+    assert src.chat_id == ROOM and src.chat_type == "group" and src.user_id == p.call_principal(ROOM)
+    assert src.user_id != PEER and event.user_id == src.user_id and src.role_authorized is True
+    assert event.allow_gateway_control is False and not event.internal and event.message_id == "rtc-1"
+    assert "speaker not identified" in event.text and BOB in event.text and "check the disk" in event.text
+    assert event.metadata == {"matrix_rtc_voice": {"context": "caller: check the disk", "call_room": ROOM,
+                                                   "participants": [PEER, BOB]}}
+
+
+@pytest.mark.asyncio
+async def test_adapter_admits_dm_call_speech_as_the_dm_owner():
+    adapter, captured = _voice_adapter()
+    await adapter._rtc_deliver_voice_request(DM, PEER, "check the disk", "", call_room=DM, participants=[PEER],
+                                             request_id="rtc-2", attributed=True)
+    (event,) = captured
+    assert event.source.chat_type == "dm" and event.source.user_id == PEER and event.source.role_authorized is False
+    assert event.text == "check the disk"
+
+
+@pytest.mark.asyncio
+async def test_the_call_principal_is_vouched_for_only_while_its_call_may_dispatch():
+    from gateway.config import Platform
+    from gateway.session import SessionSource
+    adapter, _ = _voice_adapter()
+
+    class _Rtc:
+        ok = True
+
+        def dispatch_authorized(self, room_id):
+            return room_id == ROOM and self.ok
+
+    adapter._rtc = _Rtc()
+    src = lambda room, user: SessionSource(platform=Platform.MATRIX, chat_id=room, chat_type="group", user_id=user,
+                                           role_authorized=True)
+    assert await adapter.reauthorize_native_roles(src(ROOM, p.call_principal(ROOM))) is True
+    assert await adapter.reauthorize_native_roles(src(ROOM, PEER)) is False  # not a call principal
+    assert await adapter.reauthorize_native_roles(src(DM, p.call_principal(ROOM))) is False  # another room
+    adapter._rtc.ok = False  # hung up, or someone unauthorized is on the call
+    assert await adapter.reauthorize_native_roles(src(ROOM, p.call_principal(ROOM))) is False
+    adapter._rtc = None
+    assert await adapter.reauthorize_native_roles(src(ROOM, p.call_principal(ROOM))) is False
+
+
+def test_core_authz_honours_the_call_principal_only_through_adapter_delegation(monkeypatch):
+    from gateway.config import GatewayConfig, Platform
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionSource
+    monkeypatch.setenv("MATRIX_ALLOWED_USERS", PEER)
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig(platforms={})
+    runner.adapters = {}
+    src = SessionSource(platform=Platform.MATRIX, chat_id=ROOM, chat_type="group", user_id=p.call_principal(ROOM),
+                        role_authorized=True)
+    assert runner._is_user_authorized(src, allow_adapter_delegation=True) is True
+    assert runner._is_user_authorized(src, allow_adapter_delegation=False) is False  # the allowlist never names it
+    src.role_authorized = False
+    assert runner._is_user_authorized(src, allow_adapter_delegation=True) is False
+
+
+def test_the_note_marks_unattributed_group_speech_and_its_listeners():
+    note = p.voice_request_note("caller: free space?", call_room=ROOM, participants=[PEER, "@bo]b:x"],
+                                controller=p.call_principal(ROOM))
+    assert ROOM in note and "@bo)b:x" in note and "@bo]b" not in note
+    assert "no approval authority" in note.lower() and "not identified" in note and "heard by every" in note
+    solo = p.voice_request_note("caller: hi", call_room=DM, participants=[PEER], controller=PEER)
+    assert "not identified" not in solo
 
 
 # ── Room-scoped text context: only the call's own backing room, never a separate DM ─────────────────────
@@ -492,3 +468,13 @@ async def test_adapter_forwards_admitted_room_messages():
     ctx = ("can you also book the dentist?", True, "dm", None, "Alex", source)
     event = await adapter._build_inbound_event(DM, PEER, "$e1", ctx[0], {"body": ctx[0]}, {}, ctx=ctx)
     assert event is not None and notes == [(DM, PEER, "can you also book the dentist?")]
+
+
+@pytest.mark.asyncio
+async def test_group_call_speech_obeys_the_rooms_allowlist_gate_like_typed_text():
+    adapter, captured = _voice_adapter()
+    adapter._allowed_room_ids = {"!some-other-room:example.org"}  # MATRIX_ALLOWED_ROOMS without this group room
+    with pytest.raises(RuntimeError):
+        await adapter._rtc_deliver_voice_request(ROOM, PEER, "check the disk", "", call_room=ROOM,
+                                                 participants=[PEER], request_id="rtc-3", attributed=False)
+    assert captured == []

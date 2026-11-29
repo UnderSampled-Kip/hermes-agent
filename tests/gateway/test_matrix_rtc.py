@@ -360,7 +360,7 @@ def test_voice_requests_cannot_drive_gateway_control_and_context_is_fenced():
         adapter = MatrixAdapter(PlatformConfig_(token="t", extra={"homeserver": "https://hs", "user_id": ME}))
 
         async def identity(room_id):
-            return SimpleNamespace(display_name="DM", room_topic=None, server_name="example.org")
+            return SimpleNamespace(display_name="DM", room_topic=None, server_name="example.org", chat_type="dm")
 
         async def name(room_id, user):
             return "Alex"

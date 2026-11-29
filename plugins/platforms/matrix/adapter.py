@@ -2314,68 +2314,53 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
     def _is_ignored_sender(self, sender: str) -> bool:
         return any(pattern.search(sender) for pattern in self._ignored_user_patterns)
 
-    async def _rtc_handoff_room(self, user_id: str, call_room: str) -> Optional[str]:
-        """The controller's existing 1:1 DM with Kip: the call room itself when it is one, else an ``m.direct``
-        room for them. Exactly Kip and the controller must be joined (checked fresh), so a "DM" someone else
-        joined never receives call work."""
-        me = str(getattr(self._client, "mxid", "") or "")
-
-        async def one_to_one(room_id: str) -> bool:
-            try:
-                return set(await self._rtc_room_members(room_id)) == {me, user_id}
-            except Exception:
-                return False
-
-        if await one_to_one(call_room):
-            return call_room
-        direct = await self._fetch_m_direct() or {}
-        rooms = direct.get(user_id) if isinstance(direct, dict) else None
-        for room_id in rooms if isinstance(rooms, list) else []:
-            if isinstance(room_id, str) and room_id in self._joined_rooms and await one_to_one(room_id):
-                return room_id
-        return None
-
-    async def _rtc_relay_to_dm(self, room_id: str, user_id: str, text: str, *, call_room: str = "",
-                               participants: Sequence[str] = ()) -> None:
-        """A request heard on a call with other people present, posted to the controller's DM as Kip's own notice:
-        not a turn (no DM context, tools or approvals are used on the call's behalf) and never spoken back."""
-        identity = await self._resolve_room_identity(call_room) if call_room else None
-        where = getattr(identity, "display_name", None) or call_room or "a call"
-        people = ", ".join(str(u) for u in list(participants)[:64]) or "unknown"
-        quoted = " ".join(str(text).split())[:1000]
-        await self.send(room_id, (
-            f"🎙 Heard on the call in {where} (participants: {people}):\n> {quoted}\n\n"
-            "I didn't act on it: with others on the call I can't tell who said it. Reply here if you want me to."))
+    async def reauthorize_native_roles(self, source: Any) -> bool:
+        """Adapter-vouched grant (core ``reauthorize_roles``): a group call's synthetic principal is authorized in
+        its own room only while that room's live call may dispatch (every eligible participant authorized)."""
+        from plugins.platforms.matrix.rtc.protocol import call_principal
+        rtc = self._rtc
+        room = str(getattr(source, "chat_id", "") or "")
+        return bool(rtc is not None and room and getattr(source, "user_id", None) == call_principal(room)
+                    and rtc.dispatch_authorized(room))
 
     async def _rtc_deliver_voice_request(self, room_id: str, user_id: str, text: str, context: str, *,
                                          call_room: str = "", participants: Sequence[str] = (),
-                                         request_id: str = "") -> None:
-        """Delegated voice work becomes a turn of the controller's existing DM text session.
+                                         request_id: str = "", attributed: bool = True) -> None:
+        """Delegated voice work becomes a turn of the call's backing room's normal text session.
 
-        Same session, persona, dispatch, tools and approval cards as typed DM messages, but never gateway
-        control. When others were on the call the persisted row says so: the request is attributed to the
-        call, not presented as something the controller typed. The spoken-turn note rides as a one-shot
-        sidecar, never the persisted user row.
+        ``attributed`` (only a DM-backed call with only its owner on it): the DM owner's own turn, as typed DM
+        messages are. Otherwise the speaker is not identified, so the turn is admitted as the call itself, a
+        synthetic participant of the room (``call_principal``) that this adapter vouches for while the call may
+        dispatch (``reauthorize_native_roles``), never as the controller; the persisted row says so. Either way
+        it is never gateway control, and the room's own approval cards apply. The spoken-turn note rides as a
+        one-shot sidecar, never the persisted user row.
         """
         import uuid
+        from plugins.platforms.matrix.rtc.protocol import call_principal
         identity = await self._resolve_room_identity(room_id)
-        display_name = await self._get_display_name(room_id, user_id)
+        chat_type = "dm" if identity.chat_type == "dm" else "group"
+        people = [str(u) for u in participants][:64]
         message_id = request_id or f"{_RTC_REQUEST_PREFIX}{uuid.uuid4().hex}"
+        if attributed:
+            sender, display_name = user_id, await self._get_display_name(room_id, user_id)
+        else:
+            if not await self._is_allowed_matrix_room_event(room_id):  # the room gate typed text also passes
+                raise RuntimeError("this room is not one Kip answers in")
+            sender, display_name = call_principal(room_id), "Voice call"
+            text = (f"🎙 Spoken in this room's call (speaker not identified; participants: {', '.join(people)}):\n"
+                    f"{text}")
         source = self.build_source(
-            chat_id=room_id, chat_name=identity.display_name, chat_type="dm", user_id=user_id,
+            chat_id=room_id, chat_name=identity.display_name, chat_type=chat_type, user_id=sender,
             user_name=display_name, thread_id=None, chat_topic=identity.room_topic,
             guild_id=identity.server_name, parent_chat_id=None, message_id=message_id)
-        people = [str(u) for u in participants][:64]
+        source.role_authorized = not attributed  # adapter-vouched; native admission re-checks it
         voice: dict[str, Any] = {"context": context[:6000]}
         if call_room:
             voice.update(call_room=call_room, participants=people)
-        others = [u for u in people if u != user_id]
-        if others:
-            text = f"🎙 Relayed from the call in {call_room} (participants: {', '.join(people)}):\n{text}"
         # Speech is never gateway control: no slash command and no plain "yes"/"always" approval from a call.
         # Approvals stay on the typed command or the reaction card.
         await self.handle_message(MessageEvent(
-            text=text, source=source, message_type=MessageType.TEXT, message_id=message_id, user_id=user_id,
+            text=text, source=source, message_type=MessageType.TEXT, message_id=message_id, user_id=sender,
             user_name=display_name, allow_gateway_control=False,
             metadata={"matrix_rtc_voice": voice}))
 
