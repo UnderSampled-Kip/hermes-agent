@@ -16,6 +16,7 @@ from typing import Callable
 # extra name -> module that proves it is installed
 ANCHORS: dict[str, str | tuple[str, ...]] = {
     "anthropic": "anthropic",
+    "claude-code": "claude_agent_sdk",
     "bedrock": "boto3",
     "vertex": "google.auth",
     "azure-identity": "azure.identity",

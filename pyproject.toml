@@ -234,6 +234,9 @@ uvloop = [
 # Native Anthropic provider — only needed when provider=anthropic (not via
 # OpenRouter or other aggregators).
 anthropic = ["anthropic==0.125.0"] # CVE-2026-34450, CVE-2026-34452
+# Claude Code's subscription-backed interactive runtime. Kept opt-in because
+# the official Agent SDK bundles a sizeable CLI even when cli_path is supplied.
+claude-code = ["claude-agent-sdk==0.2.161"]
 # Web search backends — each only loaded when the user picks it as their
 # search provider (configured via `hermes tools` or config.yaml).
 exa = ["exa-py==2.26.0"]
