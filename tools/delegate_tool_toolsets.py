@@ -65,6 +65,13 @@ def _strip_blocked_tools(toolsets: list[str]) -> list[str]:
     }
     return [t for t in toolsets if t not in blocked_toolset_names]
 
+def _off_surface_toolsets() -> list[str]:
+    """Toolsets scoped to platforms a child is not on (``hermes_cli.toolset_scope``): a child runs on platform
+    ``subagent``, so a Matrix chat's ``matrix_messages``/``matrix_calls``/``matrix_reactions`` (which act in the
+    parent's room) or a Discord chat's ``discord`` never pass to it."""
+    from hermes_cli.toolset_scope import _TOOLSET_PLATFORM_RESTRICTIONS, toolset_allowed_for_platform
+    return sorted(name for name in _TOOLSET_PLATFORM_RESTRICTIONS if not toolset_allowed_for_platform(name, "subagent"))
+
 def _blocked_toolsets_for_role(role: str) -> list[str]:
     """One-tool deny toolsets for the role; passed as ``disabled_toolsets`` so
     blocked names inside mixed bundles are subtracted AFTER composite expansion."""
@@ -108,7 +115,8 @@ def _resolve_child_toolsets(
         child_toolsets = parent_enabled
     else:
         child_toolsets = sorted(parent_toolsets) or DEFAULT_TOOLSETS
-    child_toolsets = _strip_blocked_tools(child_toolsets)
+    off_surface = _off_surface_toolsets()
+    child_toolsets = [t for t in _strip_blocked_tools(child_toolsets) if t not in off_surface]
 
     raw_parent_disabled = getattr(parent_agent, "disabled_toolsets", None)
     inherited_disabled = (
@@ -119,6 +127,6 @@ def _resolve_child_toolsets(
         if "delegation" not in child_toolsets:
             child_toolsets.append("delegation")
     child_disabled_toolsets = list(
-        dict.fromkeys(inherited_disabled + _blocked_toolsets_for_role(effective_role) + ["kanban"])
+        dict.fromkeys(inherited_disabled + _blocked_toolsets_for_role(effective_role) + ["kanban"] + off_surface)
     )
     return child_toolsets, child_disabled_toolsets
