@@ -105,10 +105,15 @@ class GatewaySessionAgentMixin:
             if not cached:
                 return out
             if cached[1] != sig:
-                # Another route (a one-turn /moa, a refreshed credential): the fresh build replaces
-                # this entry, so release the displaced agent instead of orphaning its clients.
-                out.evicted = self._pop_cached_agent_for_eviction()
-                return out
+                # Another route (a one-turn /moa, a refreshed credential, a config change): the rebuild overwrites this
+                # entry, the gateway's last way to the old agent, and a runtime's owner stays alive on its own thread, so
+                # the displaced agent goes through the eviction path instead of orphaning its clients. Work that owner
+                # still runs outlasts a config change; the agent serves on, and the next turn looks again.
+                from agent.agent_runtime import pending_runtime_work
+                if not pending_runtime_work(cached[0]):
+                    logger.info("Agent cache replaced for session %s: config signature changed", ctx.session_key)
+                    out.evicted = self._pop_cached_agent_for_eviction()
+                    return out
             # cached[2] = message_count at cache time (stale when a second process appended rows);
             # cached[3] = the session_id the snapshot was taken for.
             cached_mc = cached[2] if len(cached) > 2 else None
@@ -148,10 +153,19 @@ class GatewaySessionAgentMixin:
         return out
 
     def _release_evicted_agent(self, agent) -> None:
-        """Off-lock soft release on a daemon thread so teardown never blocks the gateway loop."""
-        self._runner._spawn_release_thread(
-            self._runner._release_evicted_agent_soft, (agent,), f"agent-xproc-evict-{str(self._ctx.session_key)[:24]}",
-            inline_fallback=True, session_key=self._ctx.session_key,
+        """Off-lock soft release on a daemon thread so teardown never blocks the gateway loop. A runtime session closes
+        first, here on the turn's worker thread: the fresh agent may resume that native session, which takes one writer,
+        so the old owner has to be gone before the new one launches. An agent still in its slot waits for the slot."""
+        runner, session_key = self._runner, self._ctx.session_key
+        if id(agent) in runner._running_agent_ids():
+            runner._session_state(session_key).turn.retired_agents.append(agent)
+            return
+        from agent.agent_runtime import close_runtime_sessions
+        with suppress(Exception):
+            close_runtime_sessions(agent)
+        runner._spawn_release_thread(
+            runner._release_evicted_agent_soft, (agent,), f"agent-xproc-evict-{str(session_key)[:24]}",
+            inline_fallback=True, session_key=session_key,
         )
 
     def _build_fresh_agent(self, turn_route, platform_key, combined_ephemeral, max_iterations,

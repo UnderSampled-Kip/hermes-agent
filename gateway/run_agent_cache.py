@@ -56,6 +56,11 @@ def _defers_for_pending_work(agent: Any, last_activity: Any, idle_ttl: Callable[
     return idle <= idle_ttl() * _PENDING_WORK_GRACE_FACTOR
 
 
+def _holds_runtime_session(agent: Any) -> bool:
+    from agent.agent_runtime import runtimes_for_agent
+    return any(runtime.session(agent) is not None for runtime in runtimes_for_agent(agent))
+
+
 def _tuple_agent(entry: Any) -> Any:
     """Agent of a ``(agent, sig, ...)`` cache tuple; None for any other entry shape."""
     return entry[0] if isinstance(entry, tuple) and entry else None
@@ -868,6 +873,7 @@ class GatewayAgentCacheMixin:
 
         ``release_after_turn``: an agent still mid-turn is released when that turn's running slot
         clears (``_release_running_agent_state``) instead of being left to the garbage collector.
+        One holding a runtime session always is: its owner thread keeps it from the collector for good.
         """
         from gateway.run import _AGENT_PENDING_SENTINEL
         # Prompt-stability state rides the agent-cache lifecycle: a fresh agent must re-render its
@@ -892,7 +898,7 @@ class GatewayAgentCacheMixin:
         if agent is None or agent is _AGENT_PENDING_SENTINEL:
             return
         if id(agent) in self._running_agent_ids():
-            if release_after_turn and state is not None:
+            if state is not None and (release_after_turn or _holds_runtime_session(agent)):
                 state.turn.retired_agents.append(agent)
             return
         if commit_memory:
