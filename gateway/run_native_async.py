@@ -1,20 +1,22 @@
-"""Offer a queued background completion to the session's live native runtime before the host wakes it with a text turn.
+"""Offer a queued background completion to the session's running turn before the host wakes it with a text turn.
 
 The completion route (``run_notifications._inject_watch_notification``) turns a completion into an internal user-role
-message. A running Claude or Codex turn can instead take it as non-user input (``send(external=True)``): it joins that
-turn. Whatever does not join (an idle session, an ordinary Hermes turn, a stale pin) keeps the session-FIFO wake.
+message. A running turn can instead take it as non-user input (``send(external=True)``): it joins that turn. Whatever
+does not join (an idle session, a stale pin) keeps the session-FIFO wake. Worker mail takes the same route, one delivery
+per controller per watcher tick (``deliver_worker_mail``).
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import OrderedDict
-from typing import Any
+from typing import Any, Optional
 
 from agent.agent_runtime import Fate, SessionRef, live_native_session, send
 
 logger = logging.getLogger(__name__)
-_COMPLETIONS = frozenset({"async_delegation", "completion"})
+_COMPLETIONS = frozenset({"async_delegation", "completion", "worker_message"})
 _OFFERED_BOUND = 256
 
 
@@ -28,13 +30,14 @@ def live_session_agent(runner: Any, session_key: str) -> Any:
 
 
 async def offer_native_completion(runner: Any, evt: dict, text: str, source: Any) -> bool:
-    """True when a running native turn took this finished delegation or background process. Ticks, watch matches and
-    interim failure notices stay on the host route, which words and categorises them."""
+    """True when a running turn took this worker's message or finished delegation, or a running native turn this
+    finished background process. Ticks, watch matches and interim failure notices stay on the host route, which words
+    and categorises them."""
     if evt.get("type", "completion") not in _COMPLETIONS or not text or evt.get("task_failure_notice"):
         return False
     session_key = runner._session_key_for_source(source)
     agent = live_session_agent(runner, session_key)
-    if agent is None or live_native_session(agent) is None:
+    if agent is None or (evt.get("type", "completion") == "completion" and live_native_session(agent) is None):
         return False
     owner = str(evt.get("parent_session_id") or "")
     if owner and owner != str(getattr(agent, "session_id", "") or ""):
@@ -52,3 +55,45 @@ async def offer_native_completion(runner: Any, evt: dict, text: str, source: Any
         while len(offered) > _OFFERED_BOUND:
             offered.popitem(last=False)
     return True
+
+
+async def deliver_worker_mail(runner: Any, mail: list[dict]) -> None:
+    """Every word each controller has waiting, as one delivery. What a platform refused waits for a later tick."""
+    from tools.process_registry import process_registry
+    groups: dict[tuple, list[dict]] = {}
+    for evt in mail:
+        runner._enrich_async_delegation_routing(evt)
+        groups.setdefault((evt.get("session_key"), evt.get("parent_session_id")), []).append(evt)
+    for group in groups.values():
+        if any(evt.get("_watch_next_retry_at", 0) > time.monotonic() for evt in group):
+            delivered = False
+        else:
+            async with runner._completion_event_scope(group[0]):
+                delivered = await _deliver_group(runner, group)
+            if delivered is False:
+                runner._back_off_refused_completions(group)
+        if delivered is False:
+            for evt in group:
+                process_registry.completion_queue.put(evt)
+
+
+async def _deliver_group(runner: Any, group: list[dict]) -> Optional[bool]:
+    first = group[0]
+    parent = str(first.get("parent_session_id") or "")
+    if parent and await runner._classify_completion_target(parent, str(first.get("session_key") or "")) == "terminal":
+        return None  # /new or similar: the next conversation is not the one that asked
+    return await runner._inject_watch_notification("\n\n".join(evt["text"] for evt in group), first)
+
+
+async def close_released_and_flush(runner: Any) -> None:
+    """Graceful stop: what released sessions still ran reports itself stopped, and the window's mail goes out with it."""
+    from agent.agent_runtime import close_released_runtimes
+    from tools.process_registry import process_registry
+    await asyncio.to_thread(close_released_runtimes)
+    queued, mail = process_registry.completion_queue, []
+    for evt in [queued.get_nowait() for _ in range(queued.qsize())]:
+        if evt.get("type") == "worker_message":
+            mail.append(evt)
+        else:
+            queued.put(evt)
+    await deliver_worker_mail(runner, mail)

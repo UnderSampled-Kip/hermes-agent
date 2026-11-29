@@ -387,15 +387,14 @@ def _batch_progress_token(child_agents: list[Any]) -> tuple:
 
 _BACKGROUND_NOTES = {
     "one": (
-        "Subagent is running in the background; its full result re-enters the conversation as a new message when it "
-        "finishes. Results are delivered only after you END YOUR TURN: do anything that does not depend on it, then "
-        "stop with a one-line status. Do not poll its transcript or artifacts to wait for it."
+        "Subagent is running in the background; its commentary and full result reach you as messages as they happen: "
+        "do anything that does not depend on them, then stop with a one-line status and they wake you. Do not poll its "
+        "transcript or artifacts to wait for it."
     ),
     "many": (
-        "{n} subagents are running in parallel in the background as {k} completion unit(s); each unit's results "
-        "re-enter the conversation as their own new message when THAT unit finishes. Results are delivered only "
-        "after you END YOUR TURN: do anything that does not depend on them, then stop with a one-line status. Do not "
-        "poll transcripts or artifacts to wait for them."
+        "{n} subagents are running in parallel in the background as {k} completion unit(s); their commentary reaches "
+        "you as it happens, and each unit's results when THAT unit finishes: do anything that does not depend on them, "
+        "then stop with a one-line status and they wake you. Do not poll transcripts or artifacts to wait for them."
     ),
     "control_hint": (
         "With this same tool: delegate_task(action='list') shows your workers, action='message' with subagent_id + "
@@ -437,8 +436,7 @@ def _units_of(batch: _Batch) -> list[_Batch]:
     one per ungrouped task. Each unit is a ``_Batch`` sharing the call's task_list/transcripts but owning a subset of
     ``children``, so a unit joins only on itself and its completion re-enters the conversation on its own.
 
-    Off by default (``delegation.independent_completions``): the whole call is ONE unit and returns as one message.
-    A per-task flurry of completions (one new turn each) fragmented orchestrators that had no plan for it."""
+    With ``delegation.independent_completions`` off the whole call is ONE unit and returns as one message."""
     from tools.delegate_tool_config import _get_independent_completions
     if not _get_independent_completions():
         return [batch]
@@ -502,6 +500,9 @@ def _dispatch_background(batch: _Batch) -> str:
         session_key=session_key, origin_ui_session_id=origin_ui_session_id, origin_session_id=wake_sid,
         parent_session_id=getattr(parent_agent, "session_id", None), max_async_children=_get_max_async_children(),
     )
+    from tools.delegate_mail import open_mailbox
+    for _, _, child in batch.children:
+        open_mailbox(child, routing)
 
     units = [replace(unit, refused=[]) for unit in _units_of(batch)]
     dispatched: list[tuple[_Batch, str]] = []

@@ -34,6 +34,7 @@ class ScriptedAgent:
         self.tool_progress_callback = kw.get("tool_progress_callback")
         self._parent_session_id, self._interrupt_requested, self._pending_steer = kw.get("parent_session_id"), False, None
         self.api_calls, self.closed, self.steers, self.last_activity = 0, False, [], time.time()
+        self.interim_assistant_callback, self._native_background_publish = None, None
         self.db.create_session(self.session_id, "subagent", model=self.model, parent_session_id=self._parent_session_id)
         world.built.append(self)
 
@@ -428,6 +429,67 @@ def test_a_compressed_worker_whose_tip_is_missing_refuses_rather_than_lose_work(
     one.db.end_session(one.turns[0].child.session_id, "compression")
     assert "no saved transcript" in one.act("message", sid, "go on")["error"]
     assert one.worker(sid)["state"] == "idle"
+
+
+# -- upward: what a worker says reaches its controller -----------------------------------------------------------------
+
+def _mail(events):
+    return [e for e in events if e.get("type") == "worker_message"]
+
+
+def test_commentary_goes_up_verbatim_and_in_order_before_the_final(one):
+    def talking(child, _message):
+        child.interim_assistant_callback("reading the tree")
+        child.interim_assistant_callback("two failures, both in  the parser\n  with this indentation")
+        return "fixed"
+    sid = one.spawn(talking)["subagent_ids"][0]
+    events = one.events()
+    while not any("results" in e for e in events):
+        events += one.events()
+    said = [format_process_notification(e) for e in _mail(events)]
+    assert [line.split("\n", 1)[1] for line in said] == [
+        "reading the tree", "two failures, both in  the parser\n  with this indentation"]
+    assert all(sid in line for line in said)
+    assert [e["type"] for e in events][-1] == "async_delegation"
+    assert {e["parent_session_id"] for e in _mail(events)} == {one.parent.session_id}
+
+
+def test_a_worker_whose_commentary_the_user_hid_still_reaches_its_controller(one):
+    """``display.show_commentary`` is what a person sees; a controller reads every word that was paid for."""
+    seen = []
+    one.spawn(lambda child, _m: seen.append(child.show_commentary) or "done")
+    one.result()
+    assert seen == [True]
+
+
+def test_a_native_background_result_goes_up_to_the_controller(one):
+    published = []
+
+    def launching(child, _message):
+        published.append(child._native_background_publish(
+            {"kind": "agent_task", "task_id": "t-7", "text": "ran the suite: 3 failed", "task_status": "completed"}))
+        return "launched it"
+    one.spawn(launching)
+    said = [e for e in one.events() if e.get("type") == "worker_message"]
+    assert published == [True]
+    assert "t-7" in said[0]["text"] and said[0]["text"].endswith("ran the suite: 3 failed")
+
+
+def test_secrets_are_scrubbed_from_commentary_as_from_finals(one):
+    def leaking(child, _message):
+        child.interim_assistant_callback("token sk-ant-api03-" + "a" * 40)
+        return "done"
+    one.spawn(leaking)
+    with patch.dict("os.environ", {}, clear=False):
+        said = _mail(one.events())
+    assert said and "a" * 40 not in said[0]["text"]
+
+
+def test_a_child_joined_in_the_tool_call_has_no_mailbox(one):
+    """Nothing could read it: its controller is blocked in this call, and the final comes back as the tool result."""
+    with patch("tools.delegate_tool_dispatch._resolve_async_wake_sid", return_value=None):
+        one.spawn(lambda child, _m: child.interim_assistant_callback and child.interim_assistant_callback("hi") or "done")
+    assert _mail(one.events(block=False)) == []
 
 
 def test_the_durable_table_exists_on_a_fresh_database(tmp_path):

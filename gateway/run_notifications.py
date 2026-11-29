@@ -1017,6 +1017,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         evt_type = str(evt.get("type") or "")
         if evt_type == "pending_external":
             return (evt_type, str(evt["external_id"]), None)
+        if evt_type == "worker_message":
+            return (evt_type, str(evt["event_id"]), None)
         if evt_type == "async_delegation":
             producer_id = str(evt.get("delegation_id") or "")
             if not producer_id:
@@ -1651,6 +1653,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         consumer; both must progress without a later foreground turn.
         """
         await asyncio.sleep(3)  # let platforms finish connecting
+        from gateway.run_native_async import deliver_worker_mail
         from tools.async_delegation import ORPHAN_SWEEP_INTERVAL_S
         from tools.process_registry import process_registry as _pr
         last_orphan_sweep = None
@@ -1665,14 +1668,16 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 # Process completions remain owned by their per-process watchers.
                 requeue = []
                 async_events = []
+                worker_mail = []
                 while not _pr.completion_queue.empty():
                     try:
                         evt = _pr.completion_queue.get_nowait()
                     except Exception:
                         break
-                    (async_events if evt.get("type") == "async_delegation" else requeue).append(evt)
+                    {"async_delegation": async_events, "worker_message": worker_mail}.get(evt.get("type"), requeue).append(evt)
                 for evt in requeue:
                     _pr.completion_queue.put(evt)
+                await deliver_worker_mail(self, worker_mail)  # ahead of the finals this tick: commentary led to them
                 # A fan-out finishing together yields N completions for one session; group by full route +
                 # parent session so each group becomes ONE consolidated turn.
                 # A same-tick drain often carries several completions for the SAME originating session (a

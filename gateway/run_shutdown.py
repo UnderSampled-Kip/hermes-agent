@@ -1847,9 +1847,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         if self._restart_requested and self._restart_detached:
             with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart: %s"):
                 await self._launch_detached_restart_command()
-        from agent.agent_runtime import close_released_runtimes
+        from gateway.run_native_async import close_released_and_flush
         with _log_suppressed(logging.WARNING, "Released runtimes did not close: %s"):
-            await asyncio.wait_for(asyncio.to_thread(close_released_runtimes), timeout=30)
+            await asyncio.wait_for(close_released_and_flush(self), timeout=30)
         await self._finalize_shutdown_agents(ctx.active_agents)
         # Idle cached agents too: their MemoryProviders may never have seen on_session_end().
         _cache_lock = getattr(self, "_agent_cache_lock", None)

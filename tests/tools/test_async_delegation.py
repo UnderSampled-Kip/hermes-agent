@@ -998,11 +998,10 @@ def test_units_of_one_call_share_a_single_capacity_slot():
     gate.set()
 
 
-def test_multi_task_call_is_one_completion_unless_independent_completions(monkeypatch):
-    """Default: a background fan-out returns as ONE message when every task is done, so an orchestrator
-    is not woken N times per call; `group` is inert until delegation.independent_completions is on."""
+def test_multi_task_call_is_one_completion_with_independent_completions_off(monkeypatch):
+    """Off: a background fan-out returns as ONE message when every task is done, and `group` is inert."""
     import tools.delegate_tool as dt
-    monkeypatch.setattr("tools.delegate_tool_config._load_config", dict)
+    monkeypatch.setattr("tools.delegate_tool_config._load_config", lambda: {"independent_completions": False})
     gates = [threading.Event() for _ in range(3)]
     tasks = [{"goal": "review PR 1 thoroughly and report"}, {"goal": "review PR 2 thoroughly and report", "group": "g"},
              {"goal": "review PR 3 thoroughly and report", "group": "g"}]

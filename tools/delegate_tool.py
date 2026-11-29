@@ -785,17 +785,17 @@ _DELIVERY_INDEPENDENT = (
 _DESCRIPTION_DELIVERY = (
     "Sessions without a later-result consumer (including one-shot CLI and cron) join parallel children "
     "and return results in this tool call. "
-    "Otherwise runs in the background: dispatch returns live transcript paths and results re-enter "
-    "as a new message when subagents finish{delivery}. Background results are delivered only "
-    "BETWEEN your turns: finish whatever does not depend on them, then give a one-line status and END YOUR TURN. Never "
+    "Otherwise runs in the background: dispatch returns live transcript paths, and each worker's commentary and final "
+    "reach you as messages as they happen{delivery}, joining your turn if one is running and waking you if not. Finish "
+    "whatever does not depend on them, then give a one-line status and END YOUR TURN. Never "
     "wait or poll on transcripts, artifact files, or CI for a child. "
     "A question from a worker is simply its final: reply with action='message'. See `action` for what you can do to one.\n\n"
 )
 _ONESHOT_DESCRIPTION_DELIVERY = "Parallel children are joined and their results return in this tool call.\n\n"
 _DESCRIPTION_HEAD = (
     "Spawn workers: subagents in isolated contexts, each with its own conversation, terminal session, and toolset. "
-    "Only a worker's summary returns to you, but it stays resumable: action='message' with its subagent_id continues the "
-    "same conversation at any time, even after a restart; a worker you never message simply stays idle at no cost. Pass "
+    "A worker stays resumable: action='message' with its subagent_id continues the same conversation at any time, even "
+    "after a restart; a worker you never message simply stays idle at no cost. Pass "
     "every task in `tasks` — one entry spawns one worker, several run in parallel (limit in the tasks description).\n\n"
     + _DESCRIPTION_DELIVERY +
     "USE FOR: reasoning-heavy subtasks, work that would flood your context, or independent parallel workstreams.\n"
