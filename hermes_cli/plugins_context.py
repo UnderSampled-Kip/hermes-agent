@@ -490,9 +490,31 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         from hermes_cli.plugin_choices import ask_choice
         return ask_choice(question, choices)
 
+    def gateway_injection_allowed(self) -> bool:
+        """Whether this plugin has permission to trigger gateway session turns.
+
+        Read from the plugin's own profile config, never the calling thread's ambient home.
+        """
+        return self._gateway_injection_allowed()
+
+    def message_injection_allowed(self) -> bool:
+        """Whether inject_message can currently notify this session.
+
+        The classic local CLI queue needs no gateway grant. Gateway delivery requires the
+        plugin's explicit grant, a live injection host, and a session key bound to this turn.
+        """
+        if self._manager._cli_ref is not None:
+            return True
+        if not self.gateway_injection_allowed() or not self._manager.has_gateway_message_injector:
+            return False
+        try:
+            from gateway.session_context import bound_session_key
+            return bool(bound_session_key())
+        except Exception:
+            return False
+
     def _gateway_injection_allowed(self) -> bool:
-        """Return whether this plugin may trigger gateway session turns (read from the plugin's
-        own profile config, never the calling thread's ambient home)."""
+        """Compatibility helper for existing host/plugin-injection call sites."""
         try:
             with _facade()._plugin_home_scope(self._manager.owner_home):
                 cfg = _facade().load_config_readonly() or {}
