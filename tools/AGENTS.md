@@ -156,7 +156,7 @@ schema marks `group` required per task (`_build_dynamic_schema_overrides`) so th
 every call; the handler never enforces it.
 Every child is a **worker** (`tools/delegate_worker.py`, row in `delegation_workers`): `running`, `draining`
 (final out, child live while its work runs), `idle`, `closed`. Delegation code uses only `send`,
-`pending_work` and `release`, never a runtime's name. Upward mail is `tools/delegate_mail.py`: `worker_message`
+`pending_work`, `release` and `stop_surviving_writer`, never a runtime's name. Upward mail is `tools/delegate_mail.py`: `worker_message`
 events on the completion queue, delivered on each surface's tick, and `flush_worker_events` for a controller that
 is itself a worker. Units of one call share ONE pool slot (`slot_key` in
 `async_delegation._dispatch`) — never count units against capacity; the executor is sized by live UNITS

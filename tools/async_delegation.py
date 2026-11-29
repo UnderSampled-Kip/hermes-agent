@@ -1026,8 +1026,11 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
     if lease is not None:
         lease.release()
     # Before the completion is published, and here rather than at the worker's exit so a forced (stall) finalization
-    # ends the unit's plugin-owned state while its worker thread is still unwinding.
-    _fire_lifecycle_hook("background_delegation_end", snapshot)
+    # ends the unit's plugin-owned state while its worker thread is still unwinding. A child a final parked keeps it:
+    # its background work can still ask, through the route this unit bound.
+    from tools.delegate_worker import after_workers_close
+    after_workers_close(snapshot.get("worker_ids"), lambda: snapshot["_context"].copy().run(
+        _fire_lifecycle_hook, "background_delegation_end", snapshot))
     final = result(snapshot) if callable(result) else result
     _push_completion_event(snapshot, _keep_finished_children(snapshot, final, status), status)
     with _records_lock:

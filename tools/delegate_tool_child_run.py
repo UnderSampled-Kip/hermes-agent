@@ -1197,7 +1197,7 @@ class _ChildRun:
         """A final releases the child's runtime: its native work runs on, holding no worker thread, and the child parks
         until that work ends. Without a final (stopped, failed) the child closes now, which ends that work and reports
         it stopped."""
-        from tools.delegate_worker import park
+        from tools.delegate_worker import child_closed, park
         child = self.child
 
         def close() -> None:
@@ -1206,6 +1206,7 @@ class _ChildRun:
             park(child, self.parent_agent, close, unread=self.unread)
         else:
             close()
+            child_closed(child)
 
     def emit_complete(self, result: dict[str, Any], entry: dict[str, Any], duration: float) -> None:
         """Fire ``subagent.complete`` with the per-branch observability payload (tokens, cost, files touched,

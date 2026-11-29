@@ -225,6 +225,7 @@ class _Parked:
 
 _parked: dict[str, _Parked] = {}  # worker id -> its parked child; the lock also spans the row's state change
 _parked_lock = threading.RLock()
+_held_ends: list[tuple[set[str], Callable[[], None]]] = []  # workers still holding a finished unit open, and its end
 _stopping = False
 
 
@@ -255,6 +256,35 @@ def park(child: Any, parent_agent: Any, close: Callable[[], None], *, unread: bo
     release(child, report_to=report_to, on_closed=session_closed)
 
 
+def after_workers_close(worker_ids: Optional[list[str]], end: Callable[[], None]) -> None:
+    """``end`` once none of these workers has a live child: now, unless a final parked one. It holds through the worker's
+    later turns, because work launched in this one keeps asking as this one."""
+    with _parked_lock:
+        held = {worker_id for worker_id in worker_ids or () if worker_id in _parked}
+        if held:
+            _held_ends.append((held, end))
+    if not held:
+        end()
+
+
+def child_closed(child: Any) -> None:
+    """This worker's child is gone: the unit ends it was holding, as far as it alone was holding them."""
+    worker_id = worker_id_of(child)
+    with _parked_lock:
+        for held, _end in _held_ends:
+            held.discard(worker_id)
+        done = [end for held, end in _held_ends if not held]
+        _held_ends[:] = [item for item in _held_ends if item[0]]
+    for end in done:
+        end()
+
+
+def root_session(session_id: str) -> str:
+    """The conversation at the top of this session's workers; the session itself when no worker runs it."""
+    rows = _read("SELECT owner_session_id FROM delegation_workers WHERE session_id=?", (session_id,))
+    return root_session(rows[0][0]) if rows else session_id
+
+
 def _controlled(worker_id: str) -> list[str]:
     """Its own workers that still have work, or a parked child that could yet speak to it."""
     return [row[0] for row in _read("SELECT worker_id FROM delegation_workers WHERE controller_worker=? "
@@ -276,6 +306,7 @@ def _close_if_done(worker_id: str, entry: _Parked) -> None:
         entry.closing = True
     entry.child._delegate_closed = True
     entry.close()
+    child_closed(entry.child)
     with _parked_lock:
         del _parked[worker_id]
         if _stopping:
@@ -406,6 +437,24 @@ def _record_settled(child: Any, entry: dict[str, Any]) -> None:
         _recheck_controller(worker_id)
 
 
+def _stop_survivor(worker: Worker) -> bool:
+    """The dead process's native writer can outlive it. False when one may still be running this worker's session."""
+    from agent.agent_runtime import external_runtimes
+    from hermes_state_registry import acquire, release_or_close
+    from tools.async_delegation import _db_path
+    try:
+        db = acquire(_db_path())
+        try:
+            session_id = _compression_tip(db, worker.session_id) or worker.session_id
+            binding = lambda key: db.get_session_model_config_value(session_id, key)
+            return all([runtime.stop_surviving_writer(binding) for runtime in external_runtimes()])
+        finally:
+            release_or_close(db)
+    except Exception:  # one worker's check must not end the ledger's recovery; its next turn looks again
+        logger.warning("worker %s: could not check for a surviving writer", worker.worker_id, exc_info=True)
+        return False
+
+
 def reconcile_workers(alive: Any) -> int:
     """A ``running`` worker whose owner process is gone: its turn is lost, its conversation is not. A ``draining`` one's
     final stands, but its work died with that process, and nobody else can tell its controller. Called from the ledger's
@@ -416,6 +465,7 @@ def reconcile_workers(alive: Any) -> int:
     for worker in map(_worker, rows):
         if alive(worker.owner_pid, worker.owner_started_at):
             continue
+        stopped = _stop_survivor(worker)
         for item in worker.mail:
             if item["fate"] == "queued":
                 item["fate"] = "missed"
@@ -427,8 +477,9 @@ def reconcile_workers(alive: Any) -> int:
             (outcome, json.dumps(worker.mail), time.time(), worker.worker_id, worker.state, worker.turn))
         lost += changed
         if changed and worker.state == "draining" and pending:
+            fate = "stopped when its process ended" if stopped else "lost its process and may still be running"
             post_on(worker.spec.get("mail_route"), worker.worker_id,
-                    f"Its background work stopped when its process ended: {', '.join(pending)}.", "lost")
+                    f"Its background work {fate}: {', '.join(pending)}.", "lost")
     return lost
 
 

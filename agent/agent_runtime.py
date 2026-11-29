@@ -203,6 +203,12 @@ class AgentRuntime(ABC):
         Callers go through the module-level ``send``."""
         return Fate.MISSED
 
+    def stop_surviving_writer(self, binding: Callable[[str], Any]) -> bool:
+        """End what a dead host process left running the conversation whose binding ``binding(key)`` reads, so that "it
+        stopped" is true. Never a writer with a live owner. False when one may still be running; nothing to do for a
+        runtime whose native process ends with its owner."""
+        return True
+
     def export_context(self, source: Any, *, allow_model: bool = True) -> Any:
         """A portable copy of this runtime's CURRENT working context of the conversation ``source``
         (``agent.runtime_context.ContextSource``, a read-only view: no agent, no live session) as a ``ContextExport``,

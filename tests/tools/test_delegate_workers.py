@@ -26,6 +26,13 @@ class ScriptedRuntime(agent_runtime.AgentRuntime):
     session_attr = "_scripted_session"
     post_final_work = "runtime"
 
+    def __init__(self):
+        self.survivors, self.on_stop = [], lambda: True
+
+    def stop_surviving_writer(self, binding):
+        self.survivors.append(binding("native_id"))
+        return self.on_stop()
+
     def eligible(self, provider, requested_provider=""):
         return True
 
@@ -234,6 +241,13 @@ def shared_db(tmp_path_factory):
     db.close()
 
 
+def _settled_units():
+    """A unit still finishing would land its completion in the next test's queue, read there as that test's own final."""
+    deadline = time.time() + 5
+    while ledger.active_count() and time.time() < deadline:
+        time.sleep(0.01)
+
+
 @pytest.fixture
 def one(shared_db, monkeypatch):
     monkeypatch.setitem(agent_runtime._REGISTRY, "scripted", ScriptedRuntime())
@@ -258,6 +272,7 @@ def one(shared_db, monkeypatch):
             patch("tools.delegate_tool_dispatch._resolve_async_wake_sid", return_value=""), \
             patch("tools.delegate_tool_dispatch._resolve_async_session_key", return_value=("agent:main:x", "")):
         yield w
+    _settled_units()
     w.restart()
     while not process_registry.completion_queue.empty():
         process_registry.completion_queue.get_nowait()
@@ -688,6 +703,53 @@ def test_a_draining_worker_whose_process_died_tells_its_controller_and_its_next_
     assert "task-1" in one.turns[-1].message and one.turns[-1].message.endswith("where were we")
 
 
+def _scripted():
+    return agent_runtime._REGISTRY["scripted"]
+
+
+def test_a_dead_processs_survivor_is_stopped_before_its_worker_can_be_resumed(one):
+    sid = one.spawn(_with_work())["subagent_ids"][0]
+    one.result()
+    native = one.built[0].db.get_session_model_config_value(one.built[0].session_id, "native_id")
+    one.restart()
+    states = []
+    _scripted().on_stop = lambda: states.append(workers.get_worker(sid).state) or True
+    workers.reconcile_workers(lambda _pid, _started: False)
+    assert _scripted().survivors == [native] and states == ["draining"]
+    assert "stopped when its process ended" in one.said()[0]["text"]
+
+
+def test_a_worker_whose_process_lives_is_left_alone(one):
+    one.spawn(_with_work())
+    one.result()
+    workers.reconcile_workers(lambda _pid, _started: True)
+    assert _scripted().survivors == []
+    one.built[0].work_ends()
+
+
+def test_work_that_could_not_be_stopped_is_not_called_stopped(one):
+    sid = one.spawn(_with_work())["subagent_ids"][0]
+    one.result()
+    one.restart()
+    _scripted().on_stop = lambda: False
+    workers.reconcile_workers(lambda _pid, _started: False)
+    text = one.said()[0]["text"]
+    assert "may still be running" in text and "task-1" in text and "stopped" not in text
+    assert one.worker(sid)["state"] == "idle"  # its next turn looks again, and is refused while it still runs
+
+
+def test_a_runtime_that_fails_does_not_end_recovery(one):
+    sid = one.spawn(_with_work())["subagent_ids"][0]
+    one.result()
+    one.restart()
+
+    def boom():
+        raise RuntimeError("no")
+    _scripted().on_stop = boom
+    workers.reconcile_workers(lambda _pid, _started: False)
+    assert "may still be running" in one.said()[0]["text"] and one.worker(sid)["state"] == "idle"
+
+
 def test_a_graceful_stop_reports_draining_work_as_a_crash_does(one):
     """Nobody can be told while a gateway stops, so the row stays for the next boot, which can."""
     sid = one.spawn(_with_work())["subagent_ids"][0]
@@ -710,6 +772,70 @@ def test_a_parked_workers_background_work_keeps_a_lease_until_the_worker_closes(
     child.work_ends()
     assert _state(one, sid, "idle") == "idle"
     assert not lease.valid()
+
+
+# -- a unit's plugin-owned state (its approval route) lasts as long as the work that asks through it ---------------------
+
+def _ended(monkeypatch):
+    ends = []
+    monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", lambda name, **fields: ends.append(fields["delegation_id"])
+                        if name == "background_delegation_end" else None)
+    return ends
+
+
+def test_a_units_end_waits_for_the_child_a_final_parked(one, monkeypatch):
+    ends = _ended(monkeypatch)
+    spawned = one.spawn(_with_work())
+    sid = spawned["subagent_ids"][0]
+    one.result()
+    assert ends == []
+    one.built[0].work_ends()
+    _state(one, sid, "idle")
+    assert ends == [spawned["delegation_id"]]
+
+
+def test_a_unit_with_nothing_left_running_ends_at_its_final(one, monkeypatch):
+    ends = _ended(monkeypatch)
+    spawned = one.spawn("done")
+    one.result()
+    assert ends == [spawned["delegation_id"]]
+
+
+def test_a_units_end_outlasts_the_workers_later_turns(one, monkeypatch):
+    """Work launched in turn 1 still asks through turn 1's route while turn 2 runs, so both end with the child."""
+    ends = _ended(monkeypatch)
+    spawned = one.spawn(_with_work())
+    sid = spawned["subagent_ids"][0]
+    one.result()
+    second = one.message(sid, "carry on", "second answer")
+    one.result()
+    assert ends == []
+    one.built[0].work_ends()
+    _state(one, sid, "idle")
+    assert set(ends) == {spawned["delegation_id"], second["delegation_id"]} and len(ends) == 2
+
+
+def test_a_unit_of_several_workers_ends_with_the_last_of_them(monkeypatch):
+    monkeypatch.setitem(workers._parked, "first", object())
+    monkeypatch.setitem(workers._parked, "second", object())
+    ended = []
+    workers.after_workers_close(["first", "second"], lambda: ended.append(True))
+    workers.child_closed(types.SimpleNamespace(_delegate_worker_id="first"))
+    assert ended == []
+    workers.child_closed(types.SimpleNamespace(_delegate_worker_id="second"))
+    assert ended == [True]
+
+
+def test_a_held_units_end_runs_when_a_later_turn_closes_the_child_without_a_final(one, monkeypatch):
+    ends = _ended(monkeypatch)
+    spawned = one.spawn(_with_work())
+    sid = spawned["subagent_ids"][0]
+    one.result()
+    one.message(sid, "carry on", lambda child, _text: {"final_response": "", "interrupted": True, "completed": False,
+                                                       "api_calls": 1, "messages": []})
+    one.result()
+    _state(one, sid, "idle")
+    assert spawned["delegation_id"] in ends
 
 
 # -- every level: a worker controls its own background workers ---------------------------------------------------------
@@ -784,6 +910,16 @@ def test_a_final_with_workers_running_parks_and_their_final_wakes_the_same_live_
     assert "sub final" in one.turns[-1].message and "not from your controller" in one.turns[-1].message
     assert one.result()["summary"] == "read it, all good"
     assert _state(one, sid, "idle") == "idle" and controller.closed
+
+
+def test_a_session_reviews_for_the_conversation_at_the_top_of_its_workers(one):
+    """A worker's own worker asks the human conversation: nothing below it is a coordinator."""
+    one.spawn(lambda child, _text: _below(one, child, "leaf done") and "controller done")
+    assert one.result()["summary"] == "controller done"
+    controller, leaf = one.built
+    assert workers.root_session(leaf.session_id) == one.parent.session_id
+    assert workers.root_session(controller.session_id) == one.parent.session_id
+    assert workers.root_session(one.parent.session_id) == one.parent.session_id
 
 
 def test_a_worker_stays_open_while_its_own_worker_drains(one):
