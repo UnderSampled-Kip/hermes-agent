@@ -21,7 +21,7 @@ class _Rtc:
     def __init__(self):
         self.loops = []
 
-    async def start_call(self, room_id, *, requested_by):
+    async def start_call(self, room_id, *, requested_by, **brief):
         self.loops.append(asyncio.get_running_loop())
         return {"state": "calling", "direction": "outgoing", "mode": "matrix_2_0", "ended_reason": ""}
 

@@ -13,7 +13,8 @@ context. Reference: openai/codex ``codex-api`` realtime call + "frameless bidi" 
 The interface concepts map onto V3 events: ``commentary`` -> ``delegation.context.append`` on the ``commentary``
 channel (the model voices it in its own words); ``thinking`` -> ``delegation.context.append`` /
 ``session.context.append`` with no channel (quiet); ``instructions_append`` -> ``session.update`` with the
-session's instructions extended; startup history -> the session's ``initial_items``. V3 has no cancel event.
+session's instructions extended; the call-start memory -> one developer-role message in the session's
+``initial_items``; the opening -> ``session.context.append`` on the ``speakable`` channel (Codex's appendSpeech).
 """
 
 from __future__ import annotations
@@ -22,16 +23,13 @@ import asyncio
 import json
 import logging
 import uuid
-from typing import Any, AsyncIterator, Callable, Optional, Sequence
-
-from .voice_backend import Unsupported
+from typing import Any, AsyncIterator, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "gpt-live-1.1-codex"
 SIDEBAND_URL = "wss://api.openai.com/v1/live/{call_id}"
 CONTEXT_CHUNK_BYTES = 500
-MAX_INITIAL_ITEMS = 128
 
 
 class DirectLiveError(RuntimeError):
@@ -57,14 +55,11 @@ def _content(text: str) -> list[dict]:
     return [{"type": "input_text", "text": text}]
 
 
-def session_json(instructions: str, history: Sequence[dict] = (), model: str = DEFAULT_MODEL) -> dict:
-    """The V3 session: instructions, client delegation, startup history as ``initial_items`` (role-typed messages)."""
+def session_json(instructions: str, memory: str = "", model: str = DEFAULT_MODEL) -> dict:
+    """The V3 session: instructions, client delegation, and the call-start memory as a developer-role startup item."""
     session: dict[str, Any] = {"model": model, "instructions": instructions, "delegation": {"type": "client"}}
-    items = [{"type": "message", "role": m["role"],
-              "content": [{"type": "output_text" if m["role"] == "assistant" else "input_text", "text": m["text"]}]}
-             for m in history if m.get("role") in {"user", "assistant", "developer"} and m.get("text")]
-    if items:
-        session["initial_items"] = items[-MAX_INITIAL_ITEMS:]
+    if memory:
+        session["initial_items"] = [{"type": "message", "role": "developer", "content": _content(memory)}]
     return session
 
 
@@ -127,7 +122,7 @@ class DirectGptLive:
             self._http = self._http_factory()
         return self._http
 
-    async def create_call(self, offer_sdp: str, instructions: str, history: Sequence[dict] = ()) -> str:
+    async def create_call(self, offer_sdp: str, instructions: str, memory: str = "") -> str:
         """Create the call for the consumer's WebRTC ``offer_sdp``; returns the SDP answer."""
         from agent.codex_headers import codex_cloudflare_headers
         creds = await asyncio.to_thread(self._credentials)
@@ -138,7 +133,7 @@ class DirectGptLive:
                          "openai-alpha": "quicksilver=v2", "x-session-id": str(uuid.uuid4())}
         self.instructions = instructions
         http = await self._client()
-        body = {"sdp": offer_sdp, "session": session_json(instructions, history, self.model)}
+        body = {"sdp": offer_sdp, "session": session_json(instructions, memory, self.model)}
         async with http.post(f"{base}/realtime/calls?intent=quicksilver&architecture=avas", json=body,
                              headers=self._headers) as resp:
             text = await resp.text()
@@ -191,8 +186,9 @@ class DirectGptLive:
         await self._send({"type": "session.update", "session": {"instructions": self.instructions,
                                                                   "delegation": {"type": "client"}}})
 
-    async def cancel(self) -> None:
-        raise Unsupported("V3 has no cancel event")
+    async def opening(self, text: str) -> None:
+        for chunk in _chunks(text):
+            await self._send({"type": "session.context.append", "channel": "speakable", "content": _content(chunk)})
 
     async def close(self) -> None:
         if self._ws is not None:

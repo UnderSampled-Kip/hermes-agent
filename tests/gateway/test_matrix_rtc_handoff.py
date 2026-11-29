@@ -39,8 +39,12 @@ class FakeVoice:
     def __init__(self):
         self.q, self.commentaries, self.thoughts, self.closed = asyncio.Queue(), [], [], False
 
-    async def create_call(self, offer_sdp, instructions, history=()):
+    async def create_call(self, offer_sdp, instructions, memory=""):
+        self.memory, self.openings = memory, []
         return "v=0 answer"
+
+    async def opening(self, text):
+        self.openings.append(text)
 
     async def connect_sideband(self):
         pass

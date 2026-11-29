@@ -29,6 +29,10 @@ from .consumer import ConsumerSession, ConsumerTimeout, launch_subprocess
 logger = logging.getLogger(__name__)
 
 RING_TIMEOUT_S = 60.0
+# How long an inbound auto-join waits for Kip's call-start brief (his turn on the ring) before it answers without one.
+BRIEF_TIMEOUT_S = 20.0
+MAX_MEMORY_CHARS = 6000
+MAX_OPENING_CHARS = 1000
 JOINED = frozenset({"joining", "calling", "active"})
 TRUST_LEVELS = {"verified": 300, "cross_signed_trusted": 200, "cross_signed_tofu": 100}
 # A user added to the room after Kip's call session started needs a *verified* device to take part: mautrix
@@ -61,6 +65,7 @@ class RTCConfig:
     consumer_command: tuple[str, ...] = ()
     consumer_cwd: str = ""
     ring_timeout_s: float = RING_TIMEOUT_S
+    brief_timeout_s: float = BRIEF_TIMEOUT_S
     allow_insecure_loopback: bool = False  # fixtures only: http://127.0.0.1 services
     mode: str = "auto"  # auto (Matrix 2.0 when the homeserver supports sticky events) | matrix_2_0 | compatibility
     # Media keys are exchanged only with devices at least this trusted (mautrix TrustState). Element devices are
@@ -92,6 +97,7 @@ class RTCConfig:
                    service_url=str(get("MATRIX_RTC_SERVICE_URL", "rtc_service_url", "")).strip(),
                    consumer_command=tuple(command), consumer_cwd=str(get("MATRIX_RTC_CONSUMER_CWD", "rtc_consumer_cwd", "")),
                    ring_timeout_s=float(get("MATRIX_RTC_RING_TIMEOUT", "rtc_ring_timeout", RING_TIMEOUT_S) or RING_TIMEOUT_S),
+                   brief_timeout_s=float(get("MATRIX_RTC_BRIEF_TIMEOUT", "rtc_brief_timeout", BRIEF_TIMEOUT_S) or BRIEF_TIMEOUT_S),
                    allow_insecure_loopback=str(get("MATRIX_RTC_ALLOW_LOOPBACK_HTTP", "rtc_allow_loopback_http", "")).lower()
                    in {"1", "true", "yes"},
                    mode=str(get("MATRIX_RTC_MODE", "rtc_mode", "auto") or "auto").strip().lower(),
@@ -136,6 +142,12 @@ class Call:
     voice: str = "off"  # off | on: whether the current consumer was sent "connect"
     connected: bool = False  # the voice ran at some point: the call holds the room's texts and wakes Kip at its end
     direct: Any = None  # the voice model's session (``voice_backend``), held here once the consumer's offer is answered
+    # Kip's call-start brief: what the voice should know for this call, and the opening it says once the call's media
+    # is up, either direction. Explicit only (``matrix_call`` start/answer).
+    memory: str = ""
+    opening: str = ""
+    brief: str = "none"  # kip | timeout | turn_failed | turn_without_brief | none
+    opening_said: bool = False
     answers: dict[str, str] = field(default_factory=dict)  # a delegation's latest answer text, by request
     voice_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     own_identity: str = ""
@@ -145,7 +157,7 @@ class Call:
         return {"call_id": self.call_id, "room_id": self.room_id, "peer": self.controller, "state": self.state,
                 "direction": self.direction, "mode": self.mode, "remote_participants": sorted(self.remote_keys),
                 "consumer_pid": self.consumer.pid if self.consumer else None, "voice": self.voice,
-                "ended_reason": self.ended_reason}
+                "ended_reason": self.ended_reason, "brief": self.brief}
 
 
 ConsumerFactory = Callable[[Call], Awaitable[ConsumerSession]]
@@ -160,6 +172,7 @@ class MatrixRTCService:
         self.config = config
         self._consumer_factory = consumer_factory
         self._direct_factory: Optional[Callable[[], Any]] = None  # tests: a fake direct voice session
+        self._briefs: dict[str, asyncio.Future] = {}  # room -> the ring waiting for Kip's call-start brief
         self._http = http
         self.calls: dict[str, Call] = {}
         self.members: dict[str, dict[tuple[str, str], p.Membership]] = {}
@@ -196,6 +209,15 @@ class MatrixRTCService:
         now = int(time.time() * 1000)
         me = self.me
         return [m for k, m in self.members.get(room_id, {}).items() if k != me and m.active(now)]
+
+    def _membership_summary(self, room_id: str) -> str:
+        """The room's remote call memberships as Kip sees them now, for the log: who, mode, active or expired, and
+        whether they are still joined to the room."""
+        now, joined = int(time.time() * 1000), self.joined.get(room_id, set())
+        rows = [f"{m.user_id}/{m.device_id} {m.mode} {'active' if m.active(now) else 'expired'}"
+                f"{'' if m.user_id in joined else ' not-in-room'}"
+                for k, m in self.members.get(room_id, {}).items() if k != self.me]
+        return ", ".join(rows) or "none"
 
     def _participants(self, call: "Call") -> list[p.Membership]:
         """Who Kip hears and speaks to: active MatrixRTC memberships of users currently joined to the call's room
@@ -308,6 +330,12 @@ class MatrixRTCService:
                     gone.append(room.pop(k))
         if key is None or key == self.me:
             return
+        for member in gone:  # every call-membership change is logged: it decides who the voice may serve
+            logger.info("Matrix RTC: call membership of %s/%s in %s ended (%s)", member.user_id, member.device_id,
+                        room_id, "re-joined under a new member id" if parsed is not None else "left")
+        if parsed is not None:
+            logger.info("Matrix RTC: call membership of %s/%s in %s (%s, %s)", parsed.user_id, parsed.device_id,
+                        room_id, parsed.mode, "active" if parsed.active() else "expired")
         for member in gone:
             self._auto_suppressed.get(room_id, set()).discard((member.user_id, member.device_id, member.livekit_identity))
         if parsed is not None and parsed.active() and parsed.user_id in self.config.auto_accept_users:
@@ -382,6 +410,8 @@ class MatrixRTCService:
         async with self._lock:
             existing = self.calls.get(room_id)
             if existing is not None and existing.state != "ended":
+                logger.info("Matrix RTC: ring from %s in %s for call %s, already %s", sender, room_id, existing.call_id,
+                            existing.state)
                 return
             call = Call(room_id=room_id, controller=sender, direction="incoming",
                         notification_event=str(getattr(evt, "event_id", "") or ""))
@@ -422,8 +452,8 @@ class MatrixRTCService:
         """"If I'm in the call, then you join": an auto-join user's authenticated presence in a call in a room
         Kip is in and allowed to use brings Kip in (no ring or typed accept needed). One join per call."""
         existing = self.calls.get(room_id)
-        if existing is not None and existing.state not in {"ringing", "ended"}:
-            return
+        if (existing is not None and existing.state not in {"ringing", "ended"}) or room_id in self._briefs:
+            return  # joined, or already waiting for Kip's brief to join
         why = await self._auto_gate(room_id, user_id)
         if why:
             logger.info("Matrix RTC: not auto-joining %s for %s: %s", room_id, user_id, why)
@@ -432,10 +462,54 @@ class MatrixRTCService:
                                    if why == "unverified device" else
                                    "📞 Incoming call. Reply `!call accept` to answer or `!call hangup` to decline.")
             return
+        if not rung:  # the caller's call membership came before (or without) a ring notification
+            logger.info("Matrix RTC: %s is in a call in %s; answering it", user_id, room_id)
+        briefed = await self._ring_brief(room_id, user_id)
+        if briefed is None:
+            return
+        memory, opening, brief = briefed
         try:
-            await self.accept(room_id, requested_by=user_id)
+            await self.accept(room_id, requested_by=user_id, memory=memory, opening=opening, brief=brief)
         except CallError as exc:
             logger.info("Matrix RTC: auto-join of %s not needed or failed: %s", room_id, exc)
+
+    async def _ring_brief(self, room_id: str, user_id: str) -> Optional[tuple[str, str, str]]:
+        """Before answering (a ring, or the caller's call membership): the call wakes the room's session for one turn,
+        in which Kip supplies the call-start brief (``matrix_call`` answer: memory and opening). Answers without one
+        when that turn fails, ends without it, or outlasts ``brief_timeout_s``; the outcome is the call's structured
+        ``brief`` status. None when another join of this call is already waiting for the brief."""
+        if room_id in self._briefs:
+            return None
+        wake = getattr(self.host, "_rtc_ring_wake", None)
+        if wake is None or self.config.brief_timeout_s <= 0:
+            return "", "", "none"
+        waiting = self._briefs[room_id] = asyncio.get_running_loop().create_future()
+        try:
+            await wake(room_id, user_id)
+            memory, opening, brief = await asyncio.wait_for(asyncio.shield(waiting), self.config.brief_timeout_s)
+        except asyncio.TimeoutError:
+            memory, opening, brief = "", "", "timeout"
+        except Exception as exc:
+            logger.warning("Matrix RTC: the ring did not reach the room's session: %s", _safe(exc))
+            memory, opening, brief = "", "", "turn_failed"
+        finally:
+            self._briefs.pop(room_id, None)
+        logger.info("Matrix RTC: answering %s with brief status %s", room_id, brief)
+        return memory, opening, brief
+
+    def brief_answer(self, room_id: str, memory: str, opening: str) -> bool:
+        """Kip's brief for the ring his turn is about (``matrix_call`` answer); False when no ring waits for one."""
+        waiting = self._briefs.get(room_id)
+        if waiting is None or waiting.done():
+            return False
+        waiting.set_result((str(memory or "")[:MAX_MEMORY_CHARS], str(opening or "")[:MAX_OPENING_CHARS], "kip"))
+        return True
+
+    def ring_turn_done(self, room_id: str, ok: bool) -> None:
+        """The ring's turn ended: without a brief it answers now, never waiting out the timeout."""
+        waiting = self._briefs.get(room_id)
+        if waiting is not None and not waiting.done():
+            waiting.set_result(("", "", "turn_without_brief" if ok else "turn_failed"))
 
     async def on_decline(self, evt: Any) -> None:
         call = self.calls.get(str(evt.room_id))
@@ -488,8 +562,9 @@ class MatrixRTCService:
             await self._send_consumer(call, {"type": "key", "identity": identity, "index": key.index, "key": _b64(key.key)})
 
     # ── actions ────────────────────────────────────────────────────────────────────────────────
-    async def start_call(self, room_id: str, *, requested_by: str) -> dict[str, Any]:
-        """Place a call in ``room_id`` for the authorized ``requested_by`` (ring them, then join)."""
+    async def start_call(self, room_id: str, *, requested_by: str, memory: str = "", opening: str = "") -> dict[str, Any]:
+        """Place a call in ``room_id`` for the authorized ``requested_by`` (ring them, then join), with Kip's brief: the
+        voice's memory for this call and the opening it says when they pick up."""
         self._require_owner_loop()
         if not await self._may_control(room_id, requested_by):
             raise CallError("calls are only placed for users authorized in this room")
@@ -497,7 +572,9 @@ class MatrixRTCService:
             existing = self.calls.get(room_id)
             if existing is not None and existing.state != "ended":
                 raise CallError(f"a call is already {existing.state} in this room")
-            call = Call(room_id=room_id, controller=requested_by, direction="outgoing", state="accepting")
+            call = Call(room_id=room_id, controller=requested_by, direction="outgoing", state="accepting",
+                        memory=str(memory or "")[:MAX_MEMORY_CHARS], opening=str(opening or "")[:MAX_OPENING_CHARS])
+            call.brief = "kip" if (call.memory or call.opening) else "none"
             self.calls[room_id] = call
         try:
             await self._join(call)
@@ -511,8 +588,10 @@ class MatrixRTCService:
         self._spawn(call, self._ring_timeout(call))
         return call.summary()
 
-    async def accept(self, room_id: str, *, requested_by: str) -> dict[str, Any]:
-        """Answer a ringing call, or join a call already running in the room (e.g. a dedicated call room)."""
+    async def accept(self, room_id: str, *, requested_by: str, memory: str = "", opening: str = "",
+                     brief: str = "") -> dict[str, Any]:
+        """Answer a ringing call, or join a call already running in the room (e.g. a dedicated call room), with Kip's
+        brief when he wrote one (``brief``: its status; derived from memory/opening when not given)."""
         self._require_owner_loop()
         if requested_by != self.me[0] and not await self._may_control(room_id, requested_by):
             raise CallError("only a user authorized in this room can bring Kip into its call")
@@ -528,6 +607,8 @@ class MatrixRTCService:
                 raise CallError("there is no ringing call in this room")
             call.controller = requested_by if requested_by != self.me[0] else call.controller
             call.state = "accepting"
+            call.memory, call.opening = str(memory or "")[:MAX_MEMORY_CHARS], str(opening or "")[:MAX_OPENING_CHARS]
+            call.brief = brief or ("kip" if (call.memory or call.opening) else "none")
         try:
             await self._join(call)
         except _Aborted:
@@ -643,6 +724,8 @@ class MatrixRTCService:
                 logger.warning("Matrix RTC: consumer error: %s", str(message.get("message"))[:300])
             elif kind in {"ready", "connected"}:
                 logger.info("Matrix RTC: consumer %s for call %s", kind, call.call_id)
+                if kind == "connected":
+                    await self._say_opening(call)
         if call.state != "ended" and consumer is call.consumer:
             await self._end(call, "consumer exited")
 
@@ -658,7 +741,7 @@ class MatrixRTCService:
             await self._send_consumer(call, {"type": "answer", "error": "voice session not opened"})
             return
         try:
-            answer = await direct.create_call(offer_sdp, self._voice_instructions())
+            answer = await direct.create_call(offer_sdp, self._voice_instructions(), memory=call.memory)
             await direct.connect_sideband()
         except Exception as exc:
             logger.warning("Matrix RTC: direct voice session for %s not opened: %s", call.call_id, _safe(exc))
@@ -672,6 +755,17 @@ class MatrixRTCService:
         call.direct = direct
         await self._send_consumer(call, {"type": "answer", "sdp": answer})
         self._spawn(call, self._direct_events(call, direct))
+
+    async def _say_opening(self, call: Call) -> None:
+        """Kip's opening, once, as soon as the call's media is up (the consumer's ``connected``): whoever picks up hears
+        it first, without having to speak."""
+        if call.direct is None or not call.opening or call.opening_said:
+            return
+        call.opening_said = True
+        try:
+            await call.direct.opening(call.opening)
+        except Exception as exc:
+            logger.warning("Matrix RTC: opening for %s not sent: %s", call.call_id, _safe(exc))
 
     async def _direct_events(self, call: Call, direct: Any) -> None:
         heard = 0
@@ -856,7 +950,8 @@ class MatrixRTCService:
         if direct is not None:
             with contextlib.suppress(Exception):
                 await direct.close()
-        logger.info("Matrix RTC: voice stopped for call %s (nobody eligible is on the call)", call.call_id)
+        logger.info("Matrix RTC: voice stopped for call %s (nobody eligible is on the call; memberships: %s)",
+                    call.call_id, self._membership_summary(call.room_id))
         if consumer is not None:
             with contextlib.suppress(Exception):
                 await consumer.close()

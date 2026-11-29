@@ -143,13 +143,24 @@ def matrix_messages(args, **kw) -> str:
 MATRIX_CALL_SCHEMA = {
     "name": "matrix_call",
     "description": (
-        "Start, end or check an Element Call voice call with the person in this Matrix DM. 'start' rings them; they "
-        "answer in their Matrix client and talk to you live. Only for the DM's own authorized person; never call "
-        "anyone unprompted or at an unreasonable hour."
+        "Start, answer, end or check an Element Call voice call with the person in this Matrix DM. 'start' rings "
+        "them; they answer in their Matrix client and talk to you live. 'answer' picks up when they are ringing you. "
+        "On the call a voice model listens and speaks for you and hands each request to you as a turn; 'memory' and "
+        "'opening' brief it as the call starts. Only for the DM's own authorized person; never call anyone "
+        "unprompted or at an unreasonable hour."
     ),
     "parameters": {
         "type": "object",
-        "properties": {"action": {"type": "string", "enum": ["start", "hangup", "status"], "description": "Default: status."}},
+        "properties": {
+            "action": {"type": "string", "enum": ["start", "answer", "hangup", "status"], "description": "Default: status."},
+            "memory": {"type": "string", "description": (
+                "For start/answer: what the voice should know for this call, in plain sentences (what you were just "
+                "doing together, what is pending, what they likely want). Optional; at most 6000 characters.")},
+            "opening": {"type": "string", "description": (
+                "For start/answer: what the voice says as soon as the call connects, before anyone speaks (on a "
+                "call you start they just pick up and listen, so give one: why you are calling). At most 1000 "
+                "characters.")},
+        },
         "required": [],
     },
 }
@@ -164,8 +175,9 @@ def matrix_call(args, **kw) -> str:
     that the callee is allow-listed and the room is their DM."""
     import json
     action = (args.get("action") or "status").strip().lower()
-    if action not in ("start", "hangup", "status"):
-        return tool_error("action must be 'start', 'hangup' or 'status'")
+    if action not in ("start", "answer", "hangup", "status"):
+        return tool_error("action must be 'start', 'answer', 'hangup' or 'status'")
+    memory, opening = str(args.get("memory") or "").strip(), str(args.get("opening") or "").strip()
     if get_session_env("HERMES_SESSION_PLATFORM", "") != "matrix":
         return tool_error("matrix_call only works in a Matrix conversation.")
     room_id = get_session_env("HERMES_SESSION_CHAT_ID", "")
@@ -192,7 +204,13 @@ def matrix_call(args, **kw) -> str:
 
     try:
         if action == "start":
-            result = on_gateway_loop(lambda: rtc.start_call(room_id, requested_by=peer))
+            result = on_gateway_loop(lambda: rtc.start_call(room_id, requested_by=peer, memory=memory, opening=opening))
+        elif action == "answer":
+            async def brief():  # the ring's waiting future belongs to the gateway loop
+                return rtc.brief_answer(room_id, memory, opening)
+            if not on_gateway_loop(brief):
+                return tool_error("No call is ringing for you to answer in this room.")
+            result = {**(rtc.status(room_id) or {}), "state": "answering", "brief": "kip"}
         elif action == "hangup":
             result = on_gateway_loop(lambda: rtc.hangup(room_id, requested_by=peer))
         else:
@@ -201,7 +219,7 @@ def matrix_call(args, **kw) -> str:
         return tool_error(str(exc))
     if isinstance(result, dict) and result.get("error") and "state" not in result:
         return tool_error(str(result["error"]))
-    return json.dumps({k: result.get(k) for k in ("state", "direction", "mode", "ended_reason")})
+    return json.dumps({k: result.get(k) for k in ("state", "direction", "mode", "ended_reason", "brief")})
 
 
 def register_tools(ctx) -> None:

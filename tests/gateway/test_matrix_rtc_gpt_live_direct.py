@@ -74,14 +74,14 @@ def _direct(http):
 def test_the_call_is_created_as_codex_does_with_hermes_own_login():
     http = _Http()
     live = _direct(http)
-    answer = asyncio.run(live.create_call("v=0\r\noffer", "Be brief.", history=[{"role": "user", "text": "hi"},
-                                                                                 {"role": "assistant", "text": "hey"}]))
+    answer = asyncio.run(live.create_call("v=0\r\noffer", "Be brief.", memory="Alex asked about the disk earlier."))
     (url, body, headers), = http.posts
     assert answer.startswith("v=0") and live.call_id == "rtc_abc123"
     assert url == "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"
     assert body["sdp"] == "v=0\r\noffer" and body["session"]["instructions"] == "Be brief."
     assert body["session"]["delegation"] == {"type": "client"} and body["session"]["model"] == d.DEFAULT_MODEL
-    assert [i["content"][0]["type"] for i in body["session"]["initial_items"]] == ["input_text", "output_text"]
+    assert body["session"]["initial_items"] == [{"type": "message", "role": "developer", "content": [
+        {"type": "input_text", "text": "Alex asked about the disk earlier."}]}]
     assert headers["Authorization"] == f"Bearer {FAKE_JWT}" and headers["ChatGPT-Account-ID"] == "acct-1"
     assert headers["openai-alpha"] == "quicksilver=v2" and headers["originator"] == "hermes-agent" and headers["x-session-id"]
     asyncio.run(live.connect_sideband())
@@ -103,15 +103,21 @@ def test_the_interface_maps_onto_v3_events_in_500_byte_chunks():
     asyncio.run(live.commentary("dl-1", "é" * 400))  # 800 bytes
     asyncio.run(live.thinking("progress", delegation_id="dl-1"))
     asyncio.run(live.thinking('{"type": "matrix_text"}'))
+    asyncio.run(live.opening("Hi Alex, about the disk."))
     asyncio.run(live.instructions_append("Speak slowly."))
     sent = http.ws.sent
     assert [(e["type"], e.get("channel")) for e in sent] == [
         ("delegation.context.append", "commentary"), ("delegation.context.append", "commentary"),
-        ("delegation.context.append", None), ("session.context.append", None), ("session.update", None)]
-    assert all(len(e["content"][0]["text"].encode()) <= 500 for e in sent[:4])
+        ("delegation.context.append", None), ("session.context.append", None),
+        ("session.context.append", "speakable"), ("session.update", None)]
+    assert all(len(e["content"][0]["text"].encode()) <= 500 for e in sent[:5])
+    assert sent[4]["content"][0]["text"] == "Hi Alex, about the disk."
     assert sent[-1]["session"]["instructions"] == "Base.\n\nSpeak slowly."
-    with pytest.raises(d.Unsupported):
-        asyncio.run(live.cancel())
+    assert not hasattr(live, "cancel")
+
+
+def test_no_memory_means_no_startup_items():
+    assert "initial_items" not in d.session_json("Base.")
 
 
 def test_sideband_events_become_the_interfaces_events():
@@ -128,9 +134,12 @@ class _FakeDirect:
     def __init__(self, events):
         self._events, self.commentaries, self.thoughts, self.closed = list(events), [], [], False
 
-    async def create_call(self, offer, instructions, history=()):
-        self.offer = offer
+    async def create_call(self, offer, instructions, memory=""):
+        self.offer, self.memory, self.openings = offer, memory, []
         return "v=0 answer"
+
+    async def opening(self, text):
+        self.openings.append(text)
 
     async def connect_sideband(self):
         pass
@@ -219,4 +228,3 @@ def test_the_only_backend_is_gpt_live_direct_behind_the_interface():
     assert isinstance(voice_backend.create("gpt-live-direct"), d.DirectGptLive)
     with pytest.raises(KeyError):
         voice_backend.create("talk")
-    assert d.Unsupported is voice_backend.Unsupported
