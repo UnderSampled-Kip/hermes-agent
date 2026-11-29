@@ -485,15 +485,19 @@ class NativeHost:
         return _consume_user_interrupt(self._agent, active)
 
     def record_usage(self, usage: Optional[dict[str, Any]], messages: list[dict], *,
-                     context_window: Optional[int] = None) -> dict[str, Any]:
+                     context_window: Optional[int] = None, last_prompt_tokens: Optional[int] = None) -> dict[str, Any]:
         """Count one native call's canonical token buckets (``input_tokens``, ``output_tokens``,
         ``cache_read_tokens``, ``cache_write_tokens``, optional ``reasoning_tokens``/``total_tokens``/``raw``; None
         when the runtime reported none). With ``billing == "unknown"`` it is WITHOUT a cost: the runtime bills under
         its own login, which Hermes cannot see; provider and base URL stay labels of the route Hermes resolved, and a
         usage-less call after a native compaction arms the cooldown. With ``"estimated"`` the call is priced at the
-        resolved route's rates (``_record_estimated_usage``) and ``context_window`` updates the compressor."""
+        resolved route's rates (``_record_estimated_usage``) and ``context_window`` updates the compressor.
+        ``last_prompt_tokens``: when ``usage`` sums a whole native tool loop (several model requests), the prompt size
+        of its LAST request. The context figure (compressor, usage anchor, the returned ``last_prompt_tokens``) is that
+        request's, while the session counters keep the sum: a turn's lifetime tokens are not its current context."""
         if self._runtime.billing == "estimated":
-            return _record_estimated_usage(self._agent, self._runtime.name, usage, messages, context_window)
+            return _record_estimated_usage(self._agent, self._runtime.name, usage, messages, context_window,
+                                           last_prompt_tokens=last_prompt_tokens)
         from agent.runtime_host_helpers import _coerce_usage_int, _queue_token_counts
         from agent.usage_anchor import capture_usage_anchor, set_usage_anchor
         agent = self._agent
@@ -506,10 +510,12 @@ class NativeHost:
                   "completion_tokens": buckets["output_tokens"], "total_tokens": prompt_tokens + buckets["output_tokens"]}
         for key, value in fields.items():
             setattr(agent, f"session_{key}", getattr(agent, f"session_{key}", 0) + value)
+        context = _context_fields(fields, last_prompt_tokens)
+        prompt_tokens = context["prompt_tokens"]
         compressor = getattr(agent, "context_compressor", None)
         if compressor is not None and usage:
             with contextlib.suppress(Exception):
-                compressor.update_from_response(fields)
+                compressor.update_from_response(context)
             agent._native_compaction_awaiting_usage = False
         elif (compressor is not None and getattr(agent, "_native_compaction_awaiting_usage", False)
               and getattr(compressor, "awaiting_real_usage_after_compression", False)):
@@ -628,8 +634,17 @@ def _usage_less_after_compaction(agent: Any, compressor: Any) -> None:
         logger.debug("native-compaction usage cooldown could not be recorded", exc_info=True)
 
 
+def _context_fields(fields: dict[str, Any], last_prompt_tokens: Any) -> dict[str, Any]:
+    """The usage fields the context figure reads: ``fields`` itself, or with a runtime-reported ``last_prompt_tokens``
+    (its last request's prompt size, when ``fields`` sum several requests) as the prompt."""
+    last = _positive_int(last_prompt_tokens)
+    if last is None:
+        return fields
+    return {**fields, "prompt_tokens": last, "total_tokens": last + fields.get("completion_tokens", 0)}
+
+
 def _record_estimated_usage(agent: Any, label: str, usage: Optional[dict[str, Any]], messages: Any,
-                            context_window: Optional[int]) -> dict[str, Any]:
+                            context_window: Optional[int], *, last_prompt_tokens: Optional[int] = None) -> dict[str, Any]:
     """``NativeHost.record_usage`` for a runtime whose usage is priced at the resolved route's rates: canonical buckets
     (``input_tokens`` uncached) priced with ``estimate_usage_cost`` and counted on the session; a call with no usage
     still counts as one API call. ``messages`` (the transcript mirror) lets real usage anchor the next preflight: the
@@ -662,16 +677,17 @@ def _record_estimated_usage(agent: Any, label: str, usage: Optional[dict[str, An
                     ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens")}
     usage_dict = {"prompt_tokens": prompt_tokens, "completion_tokens": canonical_usage.output_tokens,
                   "total_tokens": total_tokens, **token_counts}
+    context = _context_fields(usage_dict, last_prompt_tokens)
     if compressor is not None:
         try:
-            compressor.update_from_response(usage_dict)
+            compressor.update_from_response(context)
             if isinstance(context_window, int) and context_window > 0:
                 compressor.context_length = context_window
         except Exception:
             logger.debug("%s usage update failed", label, exc_info=True)
     if isinstance(messages, list):
         from agent.usage_anchor import capture_usage_anchor, set_usage_anchor
-        anchor = capture_usage_anchor(prompt_tokens, canonical_usage.output_tokens, messages)
+        anchor = capture_usage_anchor(context["prompt_tokens"], canonical_usage.output_tokens, messages)
         if anchor is not None:
             set_usage_anchor(agent, anchor)
     for key, value in usage_dict.items():
@@ -689,7 +705,7 @@ def _record_estimated_usage(agent: Any, label: str, usage: Optional[dict[str, An
         counts=lambda: billing(**token_counts, **cost_fields,
                                billing_mode="subscription_included" if cost_result.status == "included" else None),
     )
-    return {**usage_dict, "last_prompt_tokens": prompt_tokens, **cost_fields}
+    return {**usage_dict, "last_prompt_tokens": context["prompt_tokens"], **cost_fields}
 
 
 def _record_native_compaction(agent: Any, route: str, *, thread_id: Any, turn_id: Any, has_usage: bool, forced: bool,
