@@ -890,6 +890,7 @@ class AIAgent(
 
     def get_activity_summary(self) -> dict:
         """Diagnostic snapshot: ``last_activity_*`` plus the short aliases gateway and delegate readers use."""
+        from agent.runtime_progress import native_current_tool
         from agent.session_activity import build_activity_snapshot
 
         provenance = getattr(self, "_last_activity_provenance", None)
@@ -898,7 +899,7 @@ class AIAgent(
             last_activity_description=getattr(self, "_last_activity_desc", None) or "",
             last_activity_provenance=provenance if provenance is not None else ActivityProvenance.UNKNOWN,
             extra={
-                "current_tool": self._current_tool, "api_call_count": self._api_call_count,
+                "current_tool": self._current_tool or native_current_tool(self), "api_call_count": self._api_call_count,
                 "max_iterations": self.max_iterations, "budget_used": self.iteration_budget.used,
                 "budget_max": self.iteration_budget.max_total,
             },
