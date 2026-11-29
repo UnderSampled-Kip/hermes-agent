@@ -124,3 +124,13 @@ def test_the_cli_runs_the_hyphenated_plugin_command(home, monkeypatch):
     fake = SimpleNamespace(session_id="s", _clarify_callback=lambda questions: {})
     cli_mod.HermesCLI._run_plugin_slash_command(fake, "/voice-model", "phonic phonic-1.1 sabrina")
     assert printed and "voice sabrina" in printed[0] and _saved(home)["rtc_voice"] == "sabrina"
+
+
+def test_the_voice_is_kip_knows_what_it_can_do_and_responds_to_texts():
+    from plugins.platforms.matrix.rtc.service import MatrixRTCService, RTCConfig
+    text = MatrixRTCService(SimpleNamespace(), RTCConfig(enabled=True))._voice_instructions()
+    assert text.startswith("You are Kip") and "never someone else" in text
+    for able in ("hang up this call", "search the web", "send texts", "mark them read", "look at this machine",
+                 "memory and past work"):
+        assert able in text, able
+    assert "Do not read it out or restate" in text

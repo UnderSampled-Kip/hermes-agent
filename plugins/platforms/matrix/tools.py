@@ -146,7 +146,8 @@ MATRIX_CALL_SCHEMA = {
         "Start, answer, end or check an Element Call voice call with the person in this Matrix DM. 'start' rings "
         "them; they answer in their Matrix client and talk to you live. 'answer' picks up when they are ringing you. "
         "On the call a voice model listens and speaks for you and hands each request to you as a turn; 'memory' and "
-        "'opening' brief it as the call starts. Only for the DM's own authorized person; never call anyone "
+        "'opening' brief it as the call starts. 'hangup' also ends the call you are on when asked to during it. "
+        "Only for the DM's own authorized person; never call anyone "
         "unprompted or at an unreasonable hour."
     ),
     "parameters": {
@@ -182,7 +183,11 @@ def matrix_call(args, **kw) -> str:
         return tool_error("matrix_call only works in a Matrix conversation.")
     room_id = get_session_env("HERMES_SESSION_CHAT_ID", "")
     peer = get_session_env("HERMES_SESSION_USER_ID", "")
-    if not room_id.startswith("!") or not peer.startswith("@"):
+    from plugins.platforms.matrix.rtc.protocol import call_principal
+    own_call = room_id.startswith("!") and peer == call_principal(room_id)  # a group call's own (unattributed) turn
+    if own_call and action not in ("hangup", "status"):
+        return tool_error("From the call's own turn, matrix_call can only hang up or check this call.")
+    if not room_id.startswith("!") or not (peer.startswith("@") or own_call):
         return tool_error("No Matrix DM is bound to this session.")
     from gateway.config import Platform
     from model_tools import _run_async
@@ -211,8 +216,8 @@ def matrix_call(args, **kw) -> str:
             if not on_gateway_loop(brief):
                 return tool_error("No call is ringing for you to answer in this room.")
             result = {**(rtc.status(room_id) or {}), "state": "answering", "brief": "kip"}
-        elif action == "hangup":
-            result = on_gateway_loop(lambda: rtc.hangup(room_id, requested_by=peer))
+        elif action == "hangup":  # the call's own turn ends it as Kip
+            result = on_gateway_loop(lambda: rtc.hangup(room_id, requested_by=rtc.me[0] if own_call else peer))
         else:
             result = rtc.status(room_id) or {"state": "idle"}
     except CallError as exc:

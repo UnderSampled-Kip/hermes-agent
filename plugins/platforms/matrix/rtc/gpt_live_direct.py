@@ -10,14 +10,22 @@ context. Reference: openai/codex ``codex-api`` realtime call + "frameless bidi" 
                 (``codex_cloudflare_headers``), the bearer, ``openai-alpha: quicksilver=v2``, ``x-session-id``.
   sideband      wss://api.openai.com/v1/live/<call id>, same headers.
 
-The interface concepts map onto V3 events (openai/codex main e8fb104cd6):
+The interface concepts map onto V3 events. Evidence: openai/codex at e8fb104cd6 (fetched 2026-11-25).
+V3 has two context channels, ``speakable`` and ``commentary`` (``codex-api/src/endpoint/realtime_websocket/
+protocol.rs:29-35``); an omitted one is speakable (``core/src/realtime_conversation.rs:3324``).
+  - speakable: the model speaks about it. Codex sends its backend's output there by default (``CodexResponseHandoffMode``
+    defaults to ``Thinking``, which writes no channel: ``realtime_conversation.rs:3251``), its final answers with BEM
+    tags (``:3253-3258``) and ``appendSpeech`` (``:3343``). How it is spoken is the model's instructions: Codex's tell it
+    to "Briefly tell the user the key takeaway ... without repeating visible content" (``prompts/templates/realtime/
+    backend_prompt.md:48``). Nothing guarantees a paraphrase; the instructions ask for one.
+  - commentary: quiet. Codex sends its quiet ``[STATUS]`` lines there, setting it explicitly because an omitted channel
+    would be spoken (``realtime_conversation.rs:3319-3327``).
+So:
   open          the call (with the session JSON) then the sideband; Kip's brief (``voice_backend.startup_text``) is
                 one developer-role message in ``initial_items``.
-  commentary    ``delegation.context.append`` on the ``commentary`` channel (voiced in the model's own words).
-  thinking      ``session.context.append`` / ``delegation.context.append`` on the ``commentary`` channel. V3 has two
-                channels (``protocol.rs:29-35``, ``speakable`` and ``commentary``) and an omitted one defaults to
-                speakable; Codex sends its own quiet ``[STATUS]`` lines on ``commentary``
-                (``core/src/realtime_conversation.rs:3319-3327``), so quiet context never goes without a channel.
+  commentary    ``delegation.context.append`` on ``speakable``: Kip's answer, which the voice tells the caller.
+  thinking      ``session.context.append`` / ``delegation.context.append`` on ``commentary``: quiet.
+  notify        ``session.context.append`` on ``speakable``: the voice responds now (a text that arrived).
   voice         optional per session: ``session.audio.output.voice``, the field Codex sent on this same call until
                 e2c31f625a (#63810, 2026-11-25) moved its own voice choice to the ChatGPT account preference. Unset,
                 the account's voice applies; this backend never writes the account setting.
@@ -220,7 +228,7 @@ class DirectGptLive:
     async def commentary(self, delegation_id: str, text: str) -> None:
         for chunk in _chunks(text):
             await self._send({"type": "delegation.context.append", "delegation_item_id": delegation_id,
-                              "channel": "commentary", "content": _content(chunk)})
+                              "channel": "speakable", "content": _content(chunk)})
 
     async def thinking(self, text: str, delegation_id: Optional[str] = None) -> None:
         for chunk in _chunks(text):
@@ -229,6 +237,12 @@ class DirectGptLive:
                                   "channel": "commentary", "content": _content(chunk)})
             else:
                 await self._send({"type": "session.context.append", "channel": "commentary", "content": _content(chunk)})
+
+    async def notify(self, text: str) -> None:
+        """A text that arrived: on ``speakable``, so the voice responds now, as its instructions say (respond to the
+        text, never recite it). The moment is the model's; V3 has no separate response request."""
+        for chunk in _chunks(text):
+            await self._send({"type": "session.context.append", "channel": "speakable", "content": _content(chunk)})
 
     async def send_audio(self, pcm: bytes) -> None:
         raise Unsupported("GPT-Live direct carries audio on the consumer's WebRTC peer")
