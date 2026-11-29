@@ -155,7 +155,7 @@ class TestStringContentSidecarDelivery:
             ctx = _build(agent)
         msg = ctx.messages[ctx.current_turn_user_idx]
         assert msg["content"] == "hello"
-        assert msg["api_content"] == "hello\n\n" + RESET_NOTE
+        assert msg["api_content"] == RESET_NOTE + "\n\nhello"  # context first, the user's words last
         # The composed bytes match what conversation_loop would send.
         assert msg["api_content"] == compose_user_api_content(
             "hello", ctx.ext_prefetch_cache, ctx.plugin_user_context
@@ -172,7 +172,7 @@ class TestStringContentSidecarDelivery:
         ):
             ctx = _build(agent)
         msg = ctx.messages[ctx.current_turn_user_idx]
-        assert msg["api_content"] == "hello\n\nPLUGIN-CTX\n\n" + VC_NOTE
+        assert msg["api_content"] == "PLUGIN-CTX\n\n" + VC_NOTE + "\n\nhello"
 
     def test_no_notes_means_no_stamp(self):
         agent = _FakeAgent()

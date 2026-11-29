@@ -134,7 +134,7 @@ def test_turn_prologue_row_backfills_land_through_the_worker_like_direct(worker)
         append(sid, parts)
         _append_multimodal_context(agent, parts[0], '', 'PLUGIN CONTEXT', preflight_compressed=False)
         durable[sid] = (sidecar, newest_user(sid)[0])
-    assert durable['owned'] == durable['direct'] == (('question', 'question\n\nPLUGIN CONTEXT'),
+    assert durable['owned'] == durable['direct'] == (('question', 'PLUGIN CONTEXT\n\nquestion'),
                                                      'look\n[screenshot]\nPLUGIN CONTEXT')
     foreign = append_message(holder, 'foreign', 'user', 'private')
     assert store.set_user_message_content('owned', foreign, 'overwritten') == 0

@@ -1291,10 +1291,12 @@ def _build_gateway_agent_history(
             if (inject_timestamps and role == "user" and isinstance(content, str) and not is_compaction_scaffolding(msg)
                     and not _stamped_steer):
                 rendered = _render_msg_ts(content, replay_timestamp, tz=_msg_tz)
-                # Keep a sidecar sent under this stamp; re-stamp one holding the only copy of a vision note.
+                # Keep a sidecar sent under this stamp, with the turn's context before the message (or, in rows
+                # written before that order, after it); re-stamp one holding the only copy of a vision note.
                 sidecar, stamp = entry.get("api_content"), rendered.removesuffix(content)
-                if rendered != content and sidecar and not (sidecar == rendered or sidecar.startswith(
-                        rendered + "\n\n") or (stamp != rendered and stamp in sidecar)):
+                if rendered != content and sidecar and not (sidecar == rendered or sidecar.endswith(
+                        "\n\n" + rendered) or sidecar.startswith(rendered + "\n\n") or (
+                        stamp != rendered and stamp in sidecar)):
                     entry.pop("api_content", None)
                     if "[The user sent an image" in sidecar:  # run_inbound._enrich_message_with_vision
                         entry["api_content"] = _render_msg_ts(_strip_msg_ts(sidecar, tz=_msg_tz)[0], replay_timestamp, tz=_msg_tz)
