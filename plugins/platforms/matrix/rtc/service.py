@@ -330,7 +330,13 @@ class MatrixRTCService:
         """Tee text Hermes sends to a room with a live call so the voice consumer can speak it."""
         call = self.calls.get(room_id)
         if call and call.state in {"calling", "active"} and call.consumer and call.delegations and text:
-            self._spawn(call, call.consumer.send({"type": "reply", "text": text[:8000]}))
+            self._spawn(call, call.consumer.send({"type": "reply", "text": text[:8000], "final": False}))
+
+    def note_turn_complete(self, room_id: str, ok: bool) -> None:
+        """A voice request's Hermes turn finished: its last reply is the answer the voice should speak."""
+        call = self.calls.get(room_id)
+        if call and call.state in {"calling", "active"} and call.consumer:
+            self._spawn(call, call.consumer.send({"type": "turn_done", "ok": bool(ok)}))
 
     async def _consume(self, call: Call) -> None:
         assert call.consumer is not None
