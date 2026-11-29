@@ -195,7 +195,7 @@ async def test_the_service_relays_pcm_and_ends_on_the_backends_reason():
         def __init__(self):
             self.q, self.audio = asyncio.Queue(), b""
 
-        async def open(self, instructions, memory="", opening="", offer_sdp="", welcome=False):
+        async def open(self, instructions, memory="", opening="", offer_sdp="", welcome=False, resume=None):
             self.offer = offer_sdp
             return ""
 

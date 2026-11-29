@@ -764,7 +764,10 @@ PLATFORM_HINTS = {
         "quiet when the call starts, open with the suggested opening in your own words; if the caller speaks first, "
         "answer them. If your startup data says 'brief: missing', your memory of this call didn't come through when you "
         "picked up: own it lightly and playfully, in your own words, and call remember at once to catch up on what we "
-        "were doing, rather than asking the caller.\n\n"
+        "were doing, rather than asking the caller. If it says 'call: resumed', the caller's line dropped and they "
+        "just came back to this same call, and the call so far is there: you are still in that conversation, so don't "
+        "open again or repeat anything you already said; welcome them back briefly in your own words and pick up where "
+        "you left off.\n\n"
 
         "When you have offered to do something and the caller gives a clear go-ahead ('sure', 'yes', 'go ahead'), do "
         "it right away. When a text arrives, respond to it (act on it, answer it, or just "

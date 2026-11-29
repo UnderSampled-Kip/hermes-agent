@@ -7,7 +7,7 @@ as transcripts. The consumer process carries the call's media only.
   MEDIA                                       "webrtc": the consumer's WebRTC peer talks to the model directly and the
                                               backend answers its SDP offer; "pcm": the backend holds the model's audio
                                               socket and the consumer relays the call's PCM through the gateway.
-  open(instructions, memory, opening, offer, welcome)
+  open(instructions, memory, opening, offer, welcome, resume)
                                               start the session. ``instructions``: the voice model's session
                                               instructions: Hermes's session-start assembly for the ``voice``
                                               platform (``agent.system_prompt.build_spoken_system_prompt``:
@@ -15,8 +15,12 @@ as transcripts. The consumer process carries the call's media only.
                                               ``opening``: Kip's call-start brief, as startup data (``startup_text``).
                                               ``welcome``: the call starts without Kip's brief (it failed or timed
                                               out), so the voice greets on its own (Phonic: its model-written
-                                              welcome; GPT-Live opens by its instructions). Returns the SDP answer
-                                              ("" for a pcm backend).
+                                              welcome; GPT-Live opens by its instructions). ``resume``: not None
+                                              when the caller dropped and came back to the same call, so this is
+                                              the call's next voice session: the call so far (``resume_transcript``)
+                                              replaces the opening, and the voice greets them back in its own words
+                                              (Phonic: its model-written welcome). Returns the SDP answer ("" for a
+                                              pcm backend).
   events()                                    {"type": "transcript", "role", "text", "id"}, {"type": "delegation",
                                               "id", "text"}, {"type": "audio", "pcm"} (pcm backends), {"type": "error",
                                               "message"}, {"type": "closed", "reason"?}.
@@ -107,7 +111,7 @@ def extra_session(name: str, configured: Any = None) -> dict:
 class VoiceBackend(Protocol):
     MEDIA: str
     async def open(self, instructions: str, memory: str = "", opening: str = "", offer_sdp: str = "",
-                   welcome: bool = False) -> str: ...
+                   welcome: bool = False, resume: Optional[str] = None) -> str: ...
     def events(self) -> AsyncIterator[dict]: ...
     async def commentary(self, delegation_id: str, text: str) -> None: ...
     async def thinking(self, text: str, delegation_id: Optional[str] = None) -> None: ...
@@ -116,13 +120,46 @@ class VoiceBackend(Protocol):
     async def close(self) -> None: ...
 
 
-def startup_text(memory: str, opening: str, missing: bool = False) -> str:
+RESUMED = "call: resumed (the caller's line dropped and they just came back to this same call)"
+RESUME_LINES = 30  # the call so far, as the next voice session gets it: its most recent lines,
+RESUME_CHARS = 4000  # at most this much in all,
+RESUME_LINE_CHARS = 500  # each line cut to this
+
+
+def resume_transcript(said: list) -> str:
+    """The call so far for a resumed voice session: the most recent (role, text) lines, bounded, oldest first."""
+    from tools.tts_text_normalize import strip_emoji
+    lines, total = [], 0
+    for role, text in reversed(list(said)[-RESUME_LINES:]):
+        text = " ".join(strip_emoji(str(text)).split())
+        if len(text) > RESUME_LINE_CHARS:
+            text = text[:RESUME_LINE_CHARS - 1] + "\u2026"
+        if not text:
+            continue
+        line = f"{'you' if role == 'assistant' else 'caller'}: {text}"
+        if total + len(line) > RESUME_CHARS:
+            break
+        lines.append(line)
+        total += len(line) + 1
+    return "\n".join(reversed(lines))
+
+
+def startup_text(memory: str, opening: str, missing: bool = False, resume: Optional[str] = None) -> str:
     """Kip's brief as the voice's startup data: his memory as he wrote it, then the opening as a labelled field, and
     ``brief: missing`` when the brief did not come (it failed or timed out), which the voice hint acts on. Shaped
-    here only, for every backend."""
+    here only, for every backend. A resumed call (``resume`` not None: the call so far) keeps the memory, never the
+    opening (it was already said), and says it resumed: ``call: resumed``, then ``the call so far:``; the transcript
+    stands in for a missing brief."""
     from tools.tts_text_normalize import strip_emoji  # nothing the voice reads should model emoji for it
     memory, opening = strip_emoji(memory), strip_emoji(opening)
     parts = [memory.strip()] if memory and memory.strip() else []
+    if resume is not None:
+        parts.append(RESUMED)
+        if resume.strip():
+            parts.append(f"the call so far:\n{resume.strip()}")
+        elif missing:
+            parts.append("brief: missing")
+        return "\n\n".join(parts)
     if opening and opening.strip():
         parts.append(f"suggested opening: {opening.strip()}")
     if missing:
