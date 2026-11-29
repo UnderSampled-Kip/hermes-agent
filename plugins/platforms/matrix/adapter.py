@@ -2105,7 +2105,9 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         if not body:
             return
         if self._rtc is not None and _CALL_COMMAND.match(body.strip()):
-            await self._handle_call_command(room_id, sender, body.strip())
+            task = asyncio.create_task(self._handle_call_command(room_id, sender, body.strip()))  # off the sync path
+            self._reaction_redaction_tasks.add(task)
+            task.add_done_callback(self._reaction_redaction_tasks.discard)
             return
         # Dict lookup first: the mention regexes only run when a voice is parked or being gated
         # (both only happen under require_mention).
@@ -2252,15 +2254,19 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         if self._rtc is None:
             self._rtc = MatrixRTCService(self, self._rtc_config)
         rtc = self._rtc
-        client.add_event_handler(EventType.find(rtc_protocol.MEMBER_EVENT, EventType.Class.STATE),
-                                 rtc.on_member_event, wait_sync=True)
-        client.add_event_handler(EventType.find(rtc_protocol.RTC_MEMBER_EVENT, EventType.Class.MESSAGE),
-                                 rtc.on_rtc_member_event, wait_sync=True)
-        client.add_event_handler(EventType.find(rtc_protocol.NOTIFICATION_EVENT, EventType.Class.MESSAGE),
-                                 rtc.on_notification, wait_sync=True)
-        client.add_event_handler(EventType.find(rtc_protocol.DECLINE_EVENT, EventType.Class.MESSAGE),
-                                 rtc.on_decline, wait_sync=True)
-        client.add_event_handler(EventType.find(rtc_protocol.KEYS_EVENT, EventType.Class.TO_DEVICE), rtc.on_keys)
+
+        def queued(handler):
+            async def enqueue(evt: Any) -> None:  # the sync loop never waits on call network or consumer I/O
+                rtc.enqueue(handler, evt)
+            return enqueue
+
+        for event_type, cls, handler in (
+                (rtc_protocol.MEMBER_EVENT, EventType.Class.STATE, rtc.on_member_event),
+                (rtc_protocol.RTC_MEMBER_EVENT, EventType.Class.MESSAGE, rtc.on_rtc_member_event),
+                (rtc_protocol.NOTIFICATION_EVENT, EventType.Class.MESSAGE, rtc.on_notification),
+                (rtc_protocol.DECLINE_EVENT, EventType.Class.MESSAGE, rtc.on_decline),
+                (rtc_protocol.KEYS_EVENT, EventType.Class.TO_DEVICE, rtc.on_keys)):
+            client.add_event_handler(EventType.find(event_type, cls), queued(handler))
         logger.info("Matrix RTC: call control enabled")
 
     async def _handle_call_command(self, room_id: str, sender: str, body: str) -> None:
@@ -2282,6 +2288,11 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         except CallError as exc:
             await self.send(room_id, f"📞 {exc}")
 
+    async def _rtc_room_members(self, room_id: str) -> set[str]:
+        """Currently joined members of ``room_id`` (fresh from the homeserver, not the DM classification cache)."""
+        members = await self._client.get_joined_members(RoomID(room_id))
+        return {str(user_id) for user_id in members}
+
     def _is_ignored_sender(self, sender: str) -> bool:
         return any(pattern.search(sender) for pattern in self._ignored_user_patterns)
 
@@ -2299,9 +2310,12 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             chat_id=room_id, chat_name=identity.display_name, chat_type="dm", user_id=user_id,
             user_name=display_name, thread_id=None, chat_topic=identity.room_topic,
             guild_id=identity.server_name, parent_chat_id=None, message_id=message_id)
+        # Speech is never gateway control: no slash command and no plain "yes"/"always" approval from a call.
+        # Approvals stay on the typed command or the reaction card.
         await self.handle_message(MessageEvent(
             text=text, source=source, message_type=MessageType.TEXT, message_id=message_id, user_id=user_id,
-            user_name=display_name, metadata={"matrix_rtc_voice": {"context": context[:6000]}}))
+            user_name=display_name, allow_gateway_control=False,
+            metadata={"matrix_rtc_voice": {"context": context[:6000]}}))
 
     async def _on_invite(self, event: Any) -> None:
         """Auto-join rooms when invited, recording DM rooms in m.direct."""

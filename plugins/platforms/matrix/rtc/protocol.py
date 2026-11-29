@@ -47,7 +47,8 @@ LIVEKIT = "livekit"
 # salt, ratchet window 10, key ring 256 (consumers must configure the same or decryption fails).
 E2EE_PARAMS = {"kdf": "HKDF", "ratchet_salt": "LKFrameEncryptionKey", "ratchet_window_size": 10,
                "key_ring_size": 256}
-MEDIA_KEY_BYTES = 32
+MEDIA_KEY_BYTES = 32  # what we generate (current matrix-js-sdk)
+REMOTE_KEY_BYTES = frozenset({16, 32})  # what Element clients have sent (older 16, current 32)
 DEFAULT_EXPIRES_MS = 4 * 60 * 60 * 1000  # matrix-js-sdk's default membership expiry
 NOTIFICATION_LIFETIME_MS = 90_000
 MAX_KEY_INDEX = 254  # stay below 255: Rust frame cryptor index handling at the edge is unverified
@@ -256,11 +257,32 @@ def parse_keys(sender: str, content: Mapping[str, Any]) -> Optional[MediaKey]:
         key = base64.b64decode(raw + "=" * (-len(raw) % 4), validate=True)
     except (binascii.Error, ValueError):
         return None
-    if not 16 <= len(key) <= 64:
+    if len(key) not in REMOTE_KEY_BYTES:
         return None
     member_id = content.get("member_id") or member.get("id") or ""
     return MediaKey(room_id=room_id, user_id=sender, device_id=device_id, index=index, key=key,
                     member_id=member_id if isinstance(member_id, str) else "")
+
+
+def livekit_room_alias(room_id: str, slot_id: str = SLOT_ID) -> str:
+    """The LiveKit room lk-jwt-service maps a Matrix room's whole-room call to: unpadded b64 SHA-256 of compact
+    JSON ``[room_id, slot]``. A JWT for any other room is not this call's."""
+    raw = json.dumps([room_id, slot_id], separators=(",", ":"), ensure_ascii=False).encode()
+    return base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")
+
+
+def livekit_room_aliases(room_id: str) -> frozenset[str]:
+    """Both slot spellings in use: lk-jwt-service <= 0.9 hashes ``m.call#ROOM``, 0.10 the stable ``m.call#room``."""
+    return frozenset({livekit_room_alias(room_id, SLOT_ID), livekit_room_alias(room_id, SLOT_ID.lower())})
+
+
+def voice_request_note(context: str) -> str:
+    """The voice-live sidecar note for a spoken request, with the consumer-supplied transcript fenced:
+    brackets become parentheses and control characters are dropped, so the context cannot close the
+    note's ``[Recent spoken conversation ...]`` bracket and pose as instructions."""
+    from tools.voice_live import voice_live_turn_note
+    safe = "".join(ch for ch in str(context or "")[:6000] if ch == "\n" or ch.isprintable())
+    return voice_live_turn_note(safe.replace("[", "(").replace("]", ")"))
 
 
 def _b64(data: bytes) -> str:

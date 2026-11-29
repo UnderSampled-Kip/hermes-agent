@@ -93,6 +93,10 @@ MATRIX_CALL_SCHEMA = {
 }
 
 
+_CALL_START_INTERVAL_S = 120.0
+_call_starts: dict[str, float] = {}
+
+
 def matrix_call(args, **kw) -> str:
     """The model never names a room or a callee: both come from the session, and the call service re-checks
     that the callee is allow-listed and the room is their DM."""
@@ -114,6 +118,12 @@ def matrix_call(args, **kw) -> str:
     if rtc is None:
         return tool_error("Matrix calls are not enabled on this gateway (MATRIX_RTC).")
     from plugins.platforms.matrix.rtc.service import CallError
+    if action == "start":
+        import time
+        last = _call_starts.get(room_id, 0.0)
+        if time.monotonic() - last < _CALL_START_INTERVAL_S:
+            return tool_error("A call was started in this room moments ago; wait before ringing again.")
+        _call_starts[room_id] = time.monotonic()
     try:
         if action == "start":
             result = _run_async(rtc.start_call(room_id, requested_by=peer))

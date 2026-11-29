@@ -855,8 +855,8 @@ class GatewayTurnPrepareMixin:
         # rides this user message only, never the persisted row. Only the Matrix adapter sets it.
         _rtc_voice = (getattr(event, "metadata", None) or {}).get("matrix_rtc_voice")
         if isinstance(_rtc_voice, dict) and isinstance(_rtc_voice.get("context"), str):
-            from tools.voice_live import voice_live_turn_note
-            turn_sidecar_notes.append(voice_live_turn_note(_rtc_voice["context"]))
+            from plugins.platforms.matrix.rtc.protocol import voice_request_note
+            turn_sidecar_notes.append(voice_request_note(_rtc_voice["context"]))
 
         # Auto-analyze user images so the model gets a description plus the local path.
         message_text = await self._prepare_profile_scoped_inbound_message_text(
