@@ -125,6 +125,10 @@ MATRIX_ALLOW_ROOM_MENTIONS=false
 `MATRIX_REACTIONS=false` turns off the processing-lifecycle emoji reactions (👀/✅/❌) the bot posts on inbound messages. Useful for rooms where reaction events are noisy or aren't supported by all participating clients.
 :::
 
+:::tip Edited messages
+When a user edits a message they sent (`m.replace`), the agent receives one new message: a diff of the previous version against the new one (`[-removed-]{+added+}` word marks with unchanged stretches shortened to `…`, or the two versions whole when the text was rewritten). The message's origin metadata names the edited message (`edits_message_id`, and `previous_edit_id` for an edit of an edit). Edits by anyone other than the author, the bot's own edits, media caption edits and whitespace-only edits produce nothing.
+:::
+
 :::tip Room-wide mentions
 Hermes sends structured Matrix user mentions for explicit Matrix IDs such as `@alice:example.org`. Room-wide `@room` notifications are disabled by default; set `MATRIX_ALLOW_ROOM_MENTIONS=true` only in rooms where the bot is allowed to notify everyone.
 :::

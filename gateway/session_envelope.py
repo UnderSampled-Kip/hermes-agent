@@ -28,7 +28,7 @@ _EVENT_FIELDS = (
 _CONTEXT_FIELDS = ('auto_skill', 'channel_prompt', 'channel_context', 'reply_expected', 'reply_anchor_override',
                    'edit_revision')
 # Closed metadata contract: only the fields explicitly projected below by the WhatsApp and
-# Matrix producers cross native admission; any other key refuses.
+# Matrix (reaction, edit) producers cross native admission; any other key refuses.
 _WHATSAPP_METADATA = frozenset({'whatsapp_native_type', 'whatsapp_native', 'whatsapp_from_owner'})
 # Top-level ``nativeMetadata`` keys the bridge emits (scripts/whatsapp-bridge/bridge_helpers.js).
 _WHATSAPP_NATIVE_KEYS = frozenset({'video', 'audio', 'sticker', 'location', 'contact', 'contacts',
@@ -36,6 +36,9 @@ _WHATSAPP_NATIVE_KEYS = frozenset({'video', 'audio', 'sticker', 'location', 'con
 _WHATSAPP_NATIVE_MAX_BYTES = 16 * 1024
 _MATRIX_REACTION_MAX_BYTES = 4 * 1024
 _MATRIX_REACTION_FIELDS = frozenset({'action', 'emoji', 'target_event_id', 'reaction_event_id'})
+# A Matrix edit's turn (plugins/platforms/matrix/edits.py): the edited message, the version it diffs against when that
+# is an earlier edit, and the diff's display format. Replay keeps them: the turn's origin block names the edited message.
+_MATRIX_EDIT_FIELDS = frozenset({'edits_message_id', 'previous_edit_id', 'edit_diff_format'})
 _MEDIA_FIELDS = ('media_urls', 'media_types', 'media_text_inlined', 'media_filenames')
 
 
@@ -48,6 +51,8 @@ def _native_metadata(event):
     if not isinstance(metadata, dict):
         return None
     if event.source.platform.value == 'matrix':
+        if 'matrix_reaction' not in metadata:
+            return _matrix_edit_metadata(metadata)
         if set(metadata) != {'matrix_reaction'}:
             return None
         reaction = metadata['matrix_reaction']
@@ -85,6 +90,17 @@ def _native_metadata(event):
         if len(encoded.encode()) <= _WHATSAPP_NATIVE_MAX_BYTES:
             projected['whatsapp_native'] = json.loads(encoded)
     return projected
+
+
+def _matrix_edit_metadata(metadata):
+    """An edit's metadata, exactly its known fields (``edits_message_id`` required); ``None`` refuses."""
+    if not set(metadata) <= _MATRIX_EDIT_FIELDS or 'edits_message_id' not in metadata:
+        return None
+    for key, limit in (('edits_message_id', 512), ('previous_edit_id', 512), ('edit_diff_format', 256)):
+        value = metadata.get(key)
+        if (key in metadata or key == 'edits_message_id') and not (isinstance(value, str) and 0 < len(value) <= limit):
+            return None
+    return dict(metadata)
 
 
 def _adapter_event(event, **changes):

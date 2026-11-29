@@ -1814,7 +1814,11 @@ class GatewayInboundMixin(
             return None
         # After expansion: the quoted reply is someone else's text and stays literal — an
         # ``@file:`` inside it must never read a local file on the replier's behalf.
-        return self._prepend_inbound_reply_context(event, source, message_text)
+        message_text = self._prepend_inbound_reply_context(event, source, message_text)
+        if (getattr(event, "metadata", None) or {}).get("edits_message_id"):
+            # An edit names the message it changes in the origin block, as it would mid-turn.
+            message_text = self._message_origin_header(event) + message_text
+        return message_text
 
     async def _prepare_profile_scoped_inbound_message_text(
         self, *, event: MessageEvent, source: SessionSource, history: list[dict[str, Any]],
