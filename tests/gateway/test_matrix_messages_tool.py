@@ -86,7 +86,7 @@ def test_send_refuses_outside_matrix_empty_text_and_unknown_actions(adapter):
 
 def test_the_schema_offers_no_destination():
     from plugins.platforms.matrix.tools import MATRIX_MESSAGES_SCHEMA
-    assert set(MATRIX_MESSAGES_SCHEMA["parameters"]["properties"]) == {"action", "text"}
+    assert set(MATRIX_MESSAGES_SCHEMA["parameters"]["properties"]) == {"action", "text", "ids"}
 
 
 def test_it_registers_as_its_own_plugin_toolset_beside_reactions_and_calls():

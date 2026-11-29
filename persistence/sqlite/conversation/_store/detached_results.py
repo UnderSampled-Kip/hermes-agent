@@ -37,15 +37,27 @@ def append_completion_note(holder: StoreHolder, session_id: str, admission_id: s
         "json_extract(m.display_metadata, '$.completion_admission') = ?", (admission_id,))
 
 
-def _append_detached_result(holder: StoreHolder, session_id: str, content: str, display_kind: str, metadata: dict[str, Any],
-                            match_sql: str, params: tuple) -> int:
+def append_observed_message(holder: StoreHolder, session_id: str, observation_id: str, role: str, content: str,
+                            metadata: dict[str, Any]) -> int:
+    """Record a message of the conversation that happened outside any turn (e.g. what was said on a call), as an
+    ordinary ``role`` row, once per ``observation_id``. Same guarantees as a completion note: idempotent across
+    rotation, and refused while a turn holds the session's lease (the caller retries after it)."""
+    if role not in ("user", "assistant"):
+        raise ValueError("an observed message is a user or assistant message")
+    return _append_detached_result(holder,
+        session_id, content, None, {**metadata, "observation_id": observation_id},
+        "json_extract(m.display_metadata, '$.observation_id') = ?", (observation_id,), role=role)
+
+
+def _append_detached_result(holder: StoreHolder, session_id: str, content: str, display_kind: str | None,
+                            metadata: dict[str, Any], match_sql: str, params: tuple, *, role: str = "user") -> int:
     """Record a result that arrived between turns as a user row once, including replay after rotation: a row
     ``match_sql`` (a condition on ``m``) finds in the compression lineage is returned instead. Check and insert
     share the writer transaction, so independent gateway processes cannot duplicate it; a live turn refuses it."""
     from persistence.sqlite.conversation._store.messages_sql import _INSERT_MESSAGE_SQL
     msg = {"content": content, "display_kind": display_kind, "display_metadata": metadata}
     stamp_message_uid(msg)  # a fresh occurrence: mint its durable id
-    row = _message_row_params(holder, session_id, "user", msg, None, time.time(), keep_reasoning=True)
+    row = _message_row_params(holder, session_id, role, msg, None, time.time(), keep_reasoning=True)
 
     def _do(conn):
         existing = conn.execute(_LINEAGE_MATCH_SQL + match_sql + " LIMIT 1", (session_id, *params)).fetchone()

@@ -81,18 +81,21 @@ def matrix_react(args, **kw) -> str:
 MATRIX_MESSAGES_SCHEMA = {
     "name": "matrix_messages",
     "description": (
-        "Post a text message in this conversation's own Matrix room (its thread, if it has one). Use it when "
-        "something should be in writing: a link, an address, a list, or anything the person asks you to text "
-        "them, including while you are talking with them on a call, where your answers are spoken and never "
-        "posted. Never posts anywhere else."
+        "Messages in this conversation's own Matrix room (its thread, if it has one). 'send' posts a text: use it "
+        "when something should be in writing (a link, an address, a list, anything the person asks you to text "
+        "them), including during a call, where your answers are spoken and never posted. During a call, texts "
+        "typed in the room wait unread: 'list' shows their previews, 'read' returns their full text (all unread "
+        "ones when no ids are given) and marks them read. Never reaches another room."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["send"], "description": "Default: send."},
-            "text": {"type": "string", "description": "The message to post."},
+            "action": {"type": "string", "enum": ["send", "list", "read"], "description": "Default: send."},
+            "text": {"type": "string", "description": "For 'send': the message to post."},
+            "ids": {"type": "array", "items": {"type": "string"},
+                    "description": "For 'read': the event ids from 'list'; omit for every unread text."},
         },
-        "required": ["text"],
+        "required": [],
     },
 }
 _MAX_SEND_CHARS = 20_000
@@ -103,15 +106,15 @@ def matrix_messages(args, **kw) -> str:
     ordinary send (no reply relation, so a spoken request's answer path is never involved)."""
     import json
     action = (args.get("action") or "send").strip().lower()
-    if action != "send":
-        return tool_error("action must be 'send'")
+    if action not in ("send", "list", "read"):
+        return tool_error("action must be 'send', 'list' or 'read'")
     if get_session_env("HERMES_SESSION_PLATFORM", "") != "matrix":
         return tool_error("matrix_messages only works in a Matrix conversation.")
     room_id = get_session_env("HERMES_SESSION_CHAT_ID", "")
     if not room_id.startswith("!"):
         return tool_error("No Matrix room is bound to this session.")
     text = str(args.get("text") or "").strip()
-    if not text:
+    if action == "send" and not text:
         return tool_error("'send' needs the text to post.")
     if len(text) > _MAX_SEND_CHARS:
         return tool_error(f"The text is longer than {_MAX_SEND_CHARS} characters.")
@@ -121,6 +124,13 @@ def matrix_messages(args, **kw) -> str:
     runner, adapter = _live_adapter(Platform.MATRIX)
     if adapter is None:
         return tool_error("Posting needs the live gateway Matrix adapter (not available from cron/standalone).")
+    if action == "list":
+        return json.dumps({"messages": adapter.rtc_held_messages(room_id)})
+    if action == "read":
+        ids = [str(i) for i in args.get("ids") or () if isinstance(i, str) and i.strip()] or None
+        found = _run_async(_dispatch_on_gateway_loop(
+            runner, lambda: adapter.rtc_read_held_messages(room_id, ids), "matrix_messages: could not schedule on the gateway loop"))
+        return json.dumps({"messages": found})
     thread_id = get_session_env("HERMES_SESSION_THREAD_ID", "") or None
     metadata = {"thread_id": thread_id} if thread_id else None
     result = _run_async(_dispatch_on_gateway_loop(

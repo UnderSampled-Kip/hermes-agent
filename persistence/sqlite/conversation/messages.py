@@ -31,7 +31,7 @@ from ._store.compression import (
     clear_compression_failure_cooldown, get_compression_failure_cooldown_row, record_compression_failure_cooldown,
     restore_compression_failure_cooldown_row,
 )
-from ._store.detached_results import append_completion_note, append_delegation_delivery
+from ._store.detached_results import append_completion_note, append_delegation_delivery, append_observed_message
 from ._store.identity import _restore_row_identity
 from ._store.messages import (
     _append_messages_in_transaction, _ensure_display_order, _execute_transcript_write,
@@ -336,6 +336,12 @@ class SQLiteMessageRepository:
         with _refusals(holder, session_id):
             return MessageId(append_completion_note(holder, session_id, admission_id, content, display_kind,
                                                        dict(metadata)))
+
+    def append_observed_message(self, session_id: SessionId, observation_id: str, role: str, content: str,
+                                metadata: Mapping[str, JsonValue]) -> MessageId:
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            return MessageId(append_observed_message(holder, session_id, observation_id, role, content, dict(metadata)))
 
     def replace_transcript(self, session_id: SessionId, messages: Sequence[NewMessage], mode: ReplaceMode, *,
                            reject_active_turn_lease: bool = False) -> ReplaceResult:

@@ -1984,7 +1984,7 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
     async def _resolve_message_context(
         self, room_id: str, sender: str, event_id: str, body: str, source_content: dict,
         relates_to: dict, mention_claimed: bool = False,
-        voice_gate: Optional[VoiceGate] = None) -> Optional[tuple]:
+        voice_gate: Optional[VoiceGate] = None, defer_receipt: bool = False) -> Optional[tuple]:
         """Shared mention/thread/DM gating. Returns (body, is_dm, chat_type, thread_id,
         display_name, source) or None when the message should be dropped. ``mention_claimed``
         marks a parked voice claimed by the sender's follow-up bare @mention; ``voice_gate`` is
@@ -2052,7 +2052,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             is_bot=is_bot)
         if thread_id:
             await self._threads.mark_async(thread_id)  # covers real roots and synthetic ones alike
-        self._background_read_receipt(room_id, event_id)
+        if not defer_receipt:  # a text held during a call is receipted only when it is read
+            self._background_read_receipt(room_id, event_id)
         return body, is_dm, chat_type, thread_id, display_name, source
 
     async def _extract_reply_context(
@@ -2081,13 +2082,14 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
 
     async def _build_inbound_event(
         self, room_id: str, sender: str, event_id: str, body: str, source_content: dict, relates_to: dict,
-        ctx: Optional[tuple] = None, **extra) -> Optional[MessageEvent]:
+        ctx: Optional[tuple] = None, defer_receipt: bool = False, **extra) -> Optional[MessageEvent]:
         """Gate + normalise an inbound event into a MessageEvent (None => drop). Text body may
         still change (reply-fallback strip); ``extra`` carries media fields / message_type.
         ``ctx`` is a pre-resolved ``_resolve_message_context`` result (media path gates before
         downloading); resolving it twice would double the read receipt / thread mark."""
         if ctx is None:
-            ctx = await self._resolve_message_context(room_id, sender, event_id, body, source_content, relates_to)
+            ctx = await self._resolve_message_context(room_id, sender, event_id, body, source_content, relates_to,
+                                                      defer_receipt=defer_receipt)
         if ctx is None:
             return None
         body, _is_dm, _chat_type, _thread_id, display_name, source = ctx
@@ -2136,11 +2138,18 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
                     mention_claimed=True)
                 self._background_read_receipt(room_id, event_id)  # the claim receipted the voice
                 return
+        holding = self._rtc is not None and self._rtc.holding(room_id)  # a connected call is live in this room
         msg_event = await self._build_inbound_event(
-            room_id, sender, event_id, _normalize_matrix_bang_command(body), source_content, relates_to)
+            room_id, sender, event_id, _normalize_matrix_bang_command(body), source_content, relates_to,
+            defer_receipt=holding)
         if msg_event is None:
             return
         self._note_edit_base(room_id, event_id, sender, source_content, msg_event.source.thread_id)
+        if holding:
+            if msg_event.message_type == MessageType.TEXT:  # held: no turn, no receipt; the voice gets a preview
+                self._rtc.note_held_message(room_id, self._rtc_rooms.hold(room_id, msg_event))
+                return
+            self._background_read_receipt(room_id, event_id)  # a command is never held
         if msg_event.message_type == MessageType.TEXT and self._text_batch_delay_seconds > 0:
             self._enqueue_text_event(msg_event)
         else:
@@ -2325,6 +2334,59 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         return bool(rtc is not None and room and getattr(source, "user_id", None) == call_principal(room)
                     and rtc.dispatch_authorized(room))
 
+    @property
+    def _rtc_rooms(self) -> Any:
+        """Call mode by room (``rtc.call_room``): what was said on the call, and the texts held during it."""
+        rooms = self.__dict__.get("_rtc_rooms_")
+        if rooms is None:
+            from plugins.platforms.matrix.rtc.call_room import CallRooms
+            rooms = self.__dict__["_rtc_rooms_"] = CallRooms(self)
+        return rooms
+
+    async def _rtc_room_source(self, room_id: str, user_id: str = "", user_name: str = "") -> Any:
+        """The room's own session source (its session key is the room's), as its call's controller by default."""
+        call = self._rtc.calls.get(room_id) if self._rtc is not None else None
+        user_id = user_id or (call.controller if call is not None else "")
+        identity = await self._resolve_room_identity(room_id)
+        return self.build_source(
+            chat_id=room_id, chat_name=identity.display_name, chat_type="dm" if identity.chat_type == "dm" else "group",
+            user_id=user_id or None, user_name=user_name or (await self._get_display_name(room_id, user_id) if user_id else None),
+            thread_id=None, chat_topic=identity.room_topic, guild_id=identity.server_name, parent_chat_id=None)
+
+    async def _rtc_record_utterance(self, room_id: str, call_id: str, role: str, text: str, utterance_id: str) -> None:
+        await self._rtc_rooms.record(room_id, call_id, role, text, utterance_id)
+
+    def rtc_held_messages(self, room_id: str) -> list[dict[str, Any]]:
+        return self._rtc_rooms.listing(room_id)
+
+    async def rtc_read_held_messages(self, room_id: str, ids: Optional[list[str]] = None) -> list[dict[str, Any]]:
+        """The full held texts (all unread when ``ids`` is omitted), now read: each gets its Matrix read receipt."""
+        out = []
+        for held in self._rtc_rooms.read(room_id, ids):
+            event = held.event
+            receipted = await self.send_read_receipt(room_id, str(event.message_id))
+            out.append({"id": event.message_id, "sender": event.user_id, "name": event.user_name, "text": event.text,
+                        "receipt_sent": receipted})
+        return out
+
+    async def _rtc_call_ended(self, room_id: str, call_id: str, reason: str) -> None:
+        """The room leaves call mode: one turn of its session for the call's end and the texts still unread."""
+        from plugins.platforms.matrix.rtc.call_room import CALL_ENDED_TEXT
+        await self._rtc_rooms.flush(room_id, everything=True)
+        unread = self._rtc_rooms.release(room_id)
+        source = await self._rtc_room_source(room_id)
+        group = source.chat_type != "dm"
+        parts = [CALL_ENDED_TEXT] + [f"[{e.user_name or e.user_id}] {e.text}" if group else str(e.text) for e in unread]
+        last = unread[-1] if unread else None
+        if last is not None:
+            source.message_id = last.message_id
+        for event in unread:
+            self._background_read_receipt(room_id, str(event.message_id))  # they are this turn's input now
+        await self.handle_message(MessageEvent(
+            text="\n\n".join(parts), source=source, message_type=MessageType.TEXT,
+            message_id=last.message_id if last is not None else None, user_id=source.user_id,
+            user_name=source.user_name, allow_gateway_control=False))
+
     async def _rtc_deliver_voice_request(self, room_id: str, user_id: str, text: str, *,
                                          request_id: str = "", attributed: bool = True) -> None:
         """Delegated voice work becomes a turn of the call's backing room's normal text session: the caller's
@@ -2341,6 +2403,7 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         identity = await self._resolve_room_identity(room_id)
         chat_type = "dm" if identity.chat_type == "dm" else "group"
         message_id = request_id or f"{_RTC_REQUEST_PREFIX}{uuid.uuid4().hex}"
+        text = self._rtc_rooms.take_request(room_id) or text  # the caller's latest words are this turn's message
         if attributed:
             sender, display_name = user_id, await self._get_display_name(room_id, user_id)
         else:
@@ -2552,6 +2615,7 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         if self._is_spoken_request(event):
             if self._rtc is not None and msg_id:
                 self._rtc.note_turn_complete(msg_id, outcome == ProcessingOutcome.SUCCESS)
+            await self._rtc_rooms.flush(room_id)  # what was said while the turn held the session
             return
         if (not self._reactions_enabled or not msg_id or not room_id or outcome == ProcessingOutcome.CANCELLED
                 or event.metadata.get("matrix_reaction")):

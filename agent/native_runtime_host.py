@@ -445,6 +445,14 @@ class NativeHost:
         db = self._db()
         return transcript_head(db, self.session_id) if db is not None else None
 
+    def observed_since(self, checkpoint: Any) -> list[dict[str, Any]]:
+        """What was said outside any turn since the bound native session's ``checkpoint`` (a call's spoken lines: the
+        caller's as ``user``, the voice's as ``assistant``), oldest first. The runtime delivers them through its own
+        native channels before the turn it is starting; they never wake the session on their own."""
+        from agent.runtime_history_seed import observed_after
+        db = self._db()
+        return observed_after(db, self.session_id, checkpoint) if db is not None else []
+
     def binding_is_stale(self, checkpoint: Any, refused: Any = None) -> bool:
         """The transcript moved past ``checkpoint`` without the bound native session (rows through ``refused``, a
         turn the native session refused without side effects, do not count)."""

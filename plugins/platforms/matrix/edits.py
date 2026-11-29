@@ -147,11 +147,14 @@ class MatrixEditMixin:
             logger.debug("Matrix: edit %s leaves the text of %s unchanged", event_id, target_id)
             return
         self._edit_bases.put((room_id, target_id), base._replace(text=new_text, version_id=event_id))
+        if self._rtc is not None and self._rtc.holding(room_id):
+            return  # a live call holds texts; the next edit still diffs against this version
         thread_relation = {"rel_type": "m.thread", "event_id": base.thread_id} if base.thread_id else {}
         # Gated as the edited message (its id, thread and, once delivered, its mention): an edit never opens a
         # new synthetic thread, and an edit of a delivered message needs no fresh @mention.
         ctx = await self._resolve_message_context(
-            room_id, sender, target_id, new_text, new_content, thread_relation, mention_claimed=delivered)
+            room_id, sender, target_id, new_text, new_content, thread_relation, mention_claimed=delivered,
+            defer_receipt=True)
         if ctx is None:
             return
         _body, _is_dm, _chat_type, thread_id, display_name, source = ctx

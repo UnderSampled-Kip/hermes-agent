@@ -1,0 +1,272 @@
+"""A room while a connected call is live in it: one session, both sides of the call recorded in it as real messages,
+texts held until read (and then receipted), one turn at hang-up. No note anywhere: every piece is a message of its
+real role, a tool result, or the call-end event itself."""
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from agent.runtime_history_seed import binding_is_stale, transcript_head
+from gateway.config import Platform
+from gateway.platforms.base import MessageType
+from gateway.platforms.event import MessageEvent
+from gateway.session import SessionSource
+from hermes_state import AsyncSessionDB, SessionDB
+from plugins.platforms.matrix.rtc.call_room import CALL_ENDED_TEXT, CallRooms, preview
+from tests.gateway.test_matrix_rtc import ME, PEER
+
+ROOM = "!call-room:example.org"
+
+
+@pytest.fixture
+def db(tmp_path):
+    store = SessionDB(db_path=tmp_path / "state.db")
+    store.create_session("s", source="matrix")
+    yield store
+    store.close()
+
+
+# ── the minimal API: a real-role message recorded outside any turn ─────────────────────────────────────────────
+def test_an_observed_message_is_an_ordinary_row_of_its_role_recorded_once(db):
+    first = db.append_observed_message("s", "rtc:c1:u1", "user", "hi Kip", {"origin": "spoken", "call_id": "c1"})
+    again = db.append_observed_message("s", "rtc:c1:u1", "user", "hi Kip", {"origin": "spoken", "call_id": "c1"})
+    db.append_observed_message("s", "rtc:c1:u2", "assistant", "Hi Alex!", {"origin": "spoken", "call_id": "c1"})
+    rows = db.get_messages("s")
+    assert first == again and [(r["role"], r["content"]) for r in rows] == [("user", "hi Kip"), ("assistant", "Hi Alex!")]
+    assert all(r.get("display_kind") is None and r["display_metadata"]["origin"] == "spoken" for r in rows)
+    with pytest.raises(ValueError):
+        db.append_observed_message("s", "rtc:c1:u3", "tool", "x", {})
+
+
+def test_an_observed_message_waits_while_a_turn_holds_the_session(db):
+    assert db.try_acquire_session_turn_lease("s", "turn-a", ttl_seconds=60)
+    with pytest.raises(Exception):
+        db.append_observed_message("s", "rtc:c1:u1", "user", "hi", {"origin": "spoken"})
+    assert db.get_messages("s") == []
+
+
+def test_observed_messages_never_make_a_native_binding_stale(db):
+    db.append_message("s", "user", "one")
+    db.append_message("s", "assistant", "reply one")
+    head = transcript_head(db, "s")
+    db.append_observed_message("s", "rtc:c1:u1", "user", "spoken words", {"origin": "spoken"})
+    db.append_observed_message("s", "rtc:c1:u2", "assistant", "spoken reply", {"origin": "spoken"})
+    db.append_message("s", "user", "the turn being submitted")
+    assert not binding_is_stale(db, "s", head)
+    db.append_message("s", "assistant", "another runtime answered")
+    db.append_message("s", "user", "next")
+    assert binding_is_stale(db, "s", head)  # ordinary unseen rows still count
+
+
+def test_a_native_runtime_gets_exactly_what_was_said_since_its_checkpoint_in_order(db):
+    from agent.runtime_history_seed import observed_after
+    db.append_message("s", "user", "earlier turn")
+    db.append_message("s", "assistant", "earlier answer")
+    head = transcript_head(db, "s")
+    assert observed_after(db, "s", None) == []  # no bound session: nothing to catch up
+    db.append_observed_message("s", "rtc:c1:u1", "user", "hi Kip", {"origin": "spoken"})
+    db.append_observed_message("s", "rtc:c1:u2", "assistant", "Hi! What's up?", {"origin": "spoken"})
+    db.append_observed_message("s", "rtc:c1:u3", "user", "remind me about the dentist", {"origin": "spoken"})
+    db.append_message("s", "user", "how much disk is free")  # the delegated turn's own message
+    got = observed_after(db, "s", head)
+    assert [(m["role"], m["text"]) for m in got] == [
+        ("user", "hi Kip"), ("assistant", "Hi! What's up?"), ("user", "remind me about the dentist")]
+    assert observed_after(db, "s", got[-1]["id"]) == []
+
+
+# ── the exchange: recorded in order, the delegated words become the turn's own message ─────────────────────────
+class _Adapter:
+    def __init__(self, db):
+        self.gateway_runner = SimpleNamespace(
+            _session_db=AsyncSessionDB(db),
+            session_store=SimpleNamespace(get_or_create_session=lambda source, touch_activity=False: SimpleNamespace(session_id="s")))
+
+    async def _rtc_room_source(self, room_id):
+        return SessionSource(platform=Platform.MATRIX, chat_id=room_id, chat_type="dm", user_id=PEER)
+
+
+def test_both_sides_are_recorded_in_order_and_a_delegation_takes_the_callers_latest_words(db):
+    rooms = CallRooms(_Adapter(db))
+
+    async def run():
+        await rooms.record(ROOM, "c1", "user", "hi Kip", "u1")
+        await rooms.record(ROOM, "c1", "assistant", "Hi! What's up?", "u2")
+        await rooms.record(ROOM, "c1", "user", "how much disk is free", "u3")  # closes the first exchange
+        await rooms.record(ROOM, "c1", "assistant", "Let me check.", "u4")
+        words = rooms.take_request(ROOM)  # Maple delegates: the room's session takes its turn on these words
+        db.append_message("s", "user", words)  # (the turn's own user row)
+        db.append_message("s", "assistant", "/dev/sda1 has 15.2 GB free of 512 GB.")
+        await rooms.record(ROOM, "c1", "assistant", "About fifteen gigs free.", "u5")  # the voiced paraphrase
+        await rooms.flush(ROOM, everything=True)
+        return words
+
+    words = asyncio.run(run())
+    assert words == "how much disk is free"
+    assert [(r["role"], r["content"]) for r in db.get_messages("s")] == [
+        ("user", "hi Kip"), ("assistant", "Hi! What's up?"),
+        ("user", "how much disk is free"), ("assistant", "/dev/sda1 has 15.2 GB free of 512 GB."),
+        ("assistant", "Let me check."), ("assistant", "About fifteen gigs free.")]
+
+
+def test_what_was_said_during_a_running_turn_is_recorded_after_it(db):
+    rooms = CallRooms(_Adapter(db))
+    assert db.try_acquire_session_turn_lease("s", "turn-a", ttl_seconds=60)
+
+    async def run():
+        await rooms.record(ROOM, "c1", "user", "and the other disk?", "u1")
+        await rooms.record(ROOM, "c1", "assistant", "One moment.", "u2")
+        await rooms.record(ROOM, "c1", "user", "thanks", "u3")  # closes the exchange; the lease refuses the write
+        assert db.get_messages("s") == [] and rooms.pending_utterances(ROOM) == 3
+        db.release_session_turn_lease("s", "turn-a")
+        await rooms.flush(ROOM, everything=True)
+
+    asyncio.run(run())
+    assert [r["content"] for r in db.get_messages("s")] == ["and the other disk?", "One moment.", "thanks"]
+
+
+# ── held texts: preview, read (with receipt), the rest at hang-up in one turn ──────────────────────────────────
+def _text(event_id, text, sender=PEER, name="Alex"):
+    source = SessionSource(platform=Platform.MATRIX, chat_id=ROOM, chat_type="dm", user_id=sender, user_name=name,
+                           message_id=event_id)
+    return MessageEvent(text=text, source=source, message_id=event_id, user_id=sender, user_name=name)
+
+
+def test_a_preview_is_the_first_line_only_and_says_when_it_was_cut():
+    assert preview(_text("$e", "lunch at 1?\nalso bring the charger")) == {
+        "id": "$e", "sender": PEER, "name": "Alex", "text": "lunch at 1?", "truncated": True}
+
+
+class _Rtc:
+    def __init__(self):
+        self.previews, self.calls = [], {ROOM: SimpleNamespace(controller=PEER)}
+
+    def holding(self, room_id):
+        return room_id == ROOM
+
+    def note_held_message(self, room_id, preview):
+        self.previews.append(preview)
+
+
+def _matrix_adapter():
+    from plugins.platforms.matrix.adapter import MatrixAdapter
+    from tests.gateway.test_matrix_rtc import PlatformConfig_
+    adapter = MatrixAdapter(PlatformConfig_(token="t", extra={"homeserver": "https://hs", "user_id": ME}))
+    receipts, turns = [], []
+
+    async def identity(room_id):
+        return SimpleNamespace(display_name="DM", room_topic=None, server_name="example.org", chat_type="dm")
+
+    async def name(room_id, user):
+        return "Alex"
+
+    async def receipt(room_id, event_id):
+        receipts.append(event_id)
+        return True
+
+    async def handle(event):
+        turns.append(event)
+
+    adapter._resolve_room_identity, adapter._get_display_name = identity, name
+    adapter.send_read_receipt, adapter.handle_message = receipt, handle
+    adapter._is_dm_room = lambda room_id: asyncio.sleep(0, result=True)
+    adapter._rtc = _Rtc()
+    return adapter, receipts, turns
+
+
+def test_a_text_during_a_call_is_held_without_a_turn_or_receipt_and_previewed():
+    adapter, receipts, turns = _matrix_adapter()
+
+    async def run():
+        await adapter._handle_text_message(ROOM, PEER, "$e1", 0.0, {"body": "lunch at 1?", "msgtype": "m.text"}, {})
+        await adapter._handle_text_message(ROOM, PEER, "$e2", 0.0, {"body": "/stop", "msgtype": "m.text"}, {})
+        await asyncio.sleep(0.01)
+
+    asyncio.run(run())
+    assert adapter._rtc.previews == [{"id": "$e1", "sender": PEER, "name": "Alex", "text": "lunch at 1?", "truncated": False}]
+    assert [t.text for t in turns] == ["/stop"] and receipts == ["$e2"]  # a command is never held
+
+
+def test_reading_a_held_text_returns_it_and_sends_its_receipt():
+    from plugins.platforms.matrix import tools
+    adapter, receipts, turns = _matrix_adapter()
+
+    async def run():
+        await adapter._handle_text_message(ROOM, PEER, "$e1", 0.0, {"body": "lunch at 1?", "msgtype": "m.text"}, {})
+        await adapter._handle_text_message(ROOM, PEER, "$e2", 0.0, {"body": "also the charger", "msgtype": "m.text"}, {})
+        listing = adapter.rtc_held_messages(ROOM)
+        read = await adapter.rtc_read_held_messages(ROOM, ["$e1"])
+        return listing, read
+
+    listing, read = asyncio.run(run())
+    assert [(m["id"], m["read"]) for m in listing] == [("$e1", False), ("$e2", False)]
+    assert read == [{"id": "$e1", "sender": PEER, "name": "Alex", "text": "lunch at 1?", "receipt_sent": True}]
+    assert receipts == ["$e1"] and [(m["id"], m["read"]) for m in adapter.rtc_held_messages(ROOM)] == [
+        ("$e1", True), ("$e2", False)]
+    assert turns == []
+    assert set(tools.MATRIX_MESSAGES_SCHEMA["parameters"]["properties"]["action"]["enum"]) == {"send", "list", "read"}
+
+
+def test_hang_up_is_one_turn_the_call_end_and_every_unread_text():
+    adapter, receipts, turns = _matrix_adapter()
+
+    async def run():
+        for event_id, body in (("$e1", "lunch at 1?"), ("$e2", "also the charger"), ("$e3", "and milk")):
+            await adapter._handle_text_message(ROOM, PEER, event_id, 0.0, {"body": body, "msgtype": "m.text"}, {})
+        await adapter.rtc_read_held_messages(ROOM, ["$e2"])  # read during the call: Kip already has it
+        receipts.clear()
+        await adapter._rtc_call_ended(ROOM, "c1", "hung up")
+        await asyncio.sleep(0.01)
+
+    asyncio.run(run())
+    (wake,) = turns
+    assert wake.text == "\n\n".join([CALL_ENDED_TEXT, "lunch at 1?", "and milk"])
+    assert wake.message_type == MessageType.TEXT and wake.message_id == "$e3" and wake.source.chat_id == ROOM
+    assert wake.source.user_id == PEER and wake.allow_gateway_control is False and not wake.metadata
+    assert sorted(receipts) == ["$e1", "$e3"] and adapter.rtc_held_messages(ROOM) == []
+
+
+def test_hang_up_with_nothing_unread_is_just_the_call_end():
+    adapter, _receipts, turns = _matrix_adapter()
+    asyncio.run(adapter._rtc_call_ended(ROOM, "c1", "everyone else left"))
+    (wake,) = turns
+    assert wake.text == CALL_ENDED_TEXT and wake.message_id is None
+
+
+# ── the service: transcripts only from an authorized call, the hang-up hook only for a connected call ──────────
+@pytest.mark.asyncio
+async def test_the_service_forwards_transcripts_and_wakes_the_room_only_after_a_connected_call():
+    from plugins.platforms.matrix.rtc.service import Call, MatrixRTCService, RTCConfig
+    recorded, ended = [], []
+
+    class Host:
+        async def _rtc_record_utterance(self, *args):
+            recorded.append(args)
+
+        async def _rtc_call_ended(self, *args):
+            ended.append(args)
+
+    svc = MatrixRTCService(Host(), RTCConfig(enabled=True))
+    svc.dispatch_authorized = lambda room_id: True
+    call = svc.calls[ROOM] = Call(room_id=ROOM, controller=PEER, direction="incoming", state="active")
+
+    class Consumer:
+        def __init__(self, msgs):
+            self.msgs = msgs
+
+        async def messages(self):
+            for m in self.msgs:
+                yield m
+
+    consumer = call.consumer = Consumer([{"type": "transcript", "role": "user", "text": "hi", "id": "u1"},
+                                         {"type": "transcript", "role": "system", "text": "nope"}])
+    assert not svc.holding(ROOM)  # never connected: not call mode
+    call.connected = True
+    assert svc.holding(ROOM)
+    svc._release = lambda call: asyncio.sleep(0)
+    await svc._consume(call, consumer)
+    assert recorded == [(ROOM, call.call_id, "user", "hi", "u1")] and ended == [(ROOM, call.call_id, "consumer exited")]
+    unanswered = Call(room_id="!r2:x", controller=PEER, direction="outgoing", state="calling")
+    await svc._end(unanswered, "no answer")
+    assert len(ended) == 1
