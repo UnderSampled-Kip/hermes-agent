@@ -1,6 +1,8 @@
 name: matrix-platform
 label: Matrix
 kind: platform
+provides_tools:
+  - matrix_react
 version: 1.0.0
 description: >
   Matrix gateway adapter for Hermes Agent.

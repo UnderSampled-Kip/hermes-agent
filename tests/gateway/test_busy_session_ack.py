@@ -12,6 +12,7 @@ import pytest
 # Minimal stubs so we can import gateway code without heavy deps
 # ---------------------------------------------------------------------------
 import sys, types
+from types import SimpleNamespace
 
 _tg = types.ModuleType("telegram")
 _tg.constants = types.ModuleType("telegram.constants")
@@ -108,6 +109,27 @@ class TestBusySessionAck:
         await GatewayRunner._send_busy_ack_reply(runner, event, adapter, "⚡ Interrupting current task")
 
         adapter._send_with_retry.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_redirect_ack_obeys_matrix_busy_steer_ack_setting(self):
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        event = _make_event(text="redirect", platform_val="matrix")
+        state = SimpleNamespace(turn=SimpleNamespace(busy_ack_ts=0))
+        runner._session_state = lambda _key: state
+        runner._busy_steer_ack_enabled = MagicMock(return_value=False)
+        runner._compose_busy_ack_message = MagicMock(return_value="redirected")
+        runner._send_busy_ack_reply = AsyncMock()
+        steer = SimpleNamespace(
+            effective_mode="interrupt", redirected=True, demoted_for_subagents=False,
+            demoted_for_compression=False,
+        )
+
+        await runner._busy_interrupt_and_ack(event, "matrix-session", MagicMock(), state, None, steer)
+
+        runner._busy_steer_ack_enabled.assert_called_once_with(event, "matrix-session")
+        runner._send_busy_ack_reply.assert_not_awaited()
 
 
     @pytest.mark.asyncio

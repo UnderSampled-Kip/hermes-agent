@@ -27,13 +27,15 @@ _EVENT_FIELDS = (
 # ``reply_anchor_override`` = '' is Telegram topic transfer's "do not quote the root DM" (#139136).
 _CONTEXT_FIELDS = ('auto_skill', 'channel_prompt', 'channel_context', 'reply_expected', 'reply_anchor_override',
                    'edit_revision')
-# Closed metadata contract: only the keys the Baileys adapter stamps on ordinary inbound
-# (``WhatsAppAdapter._build_message_event``) cross native admission; any other key refuses.
+# Closed metadata contract: only the fields explicitly projected below by the WhatsApp and
+# Matrix producers cross native admission; any other key refuses.
 _WHATSAPP_METADATA = frozenset({'whatsapp_native_type', 'whatsapp_native', 'whatsapp_from_owner'})
 # Top-level ``nativeMetadata`` keys the bridge emits (scripts/whatsapp-bridge/bridge_helpers.js).
 _WHATSAPP_NATIVE_KEYS = frozenset({'video', 'audio', 'sticker', 'location', 'contact', 'contacts',
                                    'reaction', 'poll', 'pollUpdate'})
 _WHATSAPP_NATIVE_MAX_BYTES = 16 * 1024
+_MATRIX_REACTION_MAX_BYTES = 4 * 1024
+_MATRIX_REACTION_FIELDS = frozenset({'action', 'emoji', 'target_event_id', 'reaction_event_id'})
 _MEDIA_FIELDS = ('media_urls', 'media_types', 'media_text_inlined', 'media_filenames')
 
 
@@ -43,8 +45,31 @@ def _native_metadata(event):
     metadata = event.metadata
     if not metadata:
         return {}
-    if (not isinstance(metadata, dict) or event.source.platform.value != 'whatsapp'
-            or not set(metadata) <= _WHATSAPP_METADATA):
+    if not isinstance(metadata, dict):
+        return None
+    if event.source.platform.value == 'matrix':
+        if set(metadata) != {'matrix_reaction'}:
+            return None
+        reaction = metadata['matrix_reaction']
+        if (not isinstance(reaction, dict) or set(reaction) != _MATRIX_REACTION_FIELDS
+                or reaction.get('action') not in ('added', 'removed')):
+            return None
+        emoji = reaction.get('emoji')
+        if (not isinstance(emoji, str) or not 0 < len(emoji) <= 32
+                or any(not char.isprintable() or char.isspace() for char in emoji)):
+            return None
+        for key in ('target_event_id', 'reaction_event_id'):
+            value = reaction.get(key)
+            if not isinstance(value, str) or not 0 < len(value) <= 512:
+                return None
+        try:
+            encoded = json.dumps(reaction, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError):
+            return None
+        if len(encoded.encode()) > _MATRIX_REACTION_MAX_BYTES:
+            return None
+        return {'matrix_reaction': json.loads(encoded)}
+    if event.source.platform.value != 'whatsapp' or not set(metadata) <= _WHATSAPP_METADATA:
         return None
     kind, native = metadata.get('whatsapp_native_type'), metadata.get('whatsapp_native')
     if (kind is not None and not (isinstance(kind, str) and 0 < len(kind) <= 64)
