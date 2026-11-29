@@ -258,6 +258,10 @@ def _is_descendant_of(child_agent: Any, parent_agent: Any, max_hops: int = 8) ->
 # Model-facing control actions accepted by delegate_task(action=...).
 # "spawn" (or omitted) keeps the historical spawn semantics.
 _CONTROL_ACTIONS = frozenset({"list", "steer", "stop"})
+# Addressed to a worker whatever its state, or to the conversation's workers as a whole (tools/delegate_worker.py).
+_WORKER_ACTIONS = frozenset({"message", "close"})
+# Older names of ``message``: ``steer`` from before workers, ``continue`` from upstream #145331.
+_MESSAGE_ALIASES = frozenset({"steer", "continue"})
 
 def _resolve_session_lineage(session_id: Optional[str], parent_agent: Any) -> str:
     """Tip of a session id's compression lineage via the parent's storage handle (best-effort; input unchanged when
@@ -323,14 +327,16 @@ def _list_payload(parent_agent: Any) -> dict[str, Any]:
             "live_transcript": getattr(r.get("agent"), "_live_transcript_path", None),
         })
     from tools.delegate_tool_auto_resume import waiting_entries
+    from tools.delegate_worker import owned_workers
     live = {e["subagent_id"] for e in entries}
     entries += [w for w in waiting_entries(parent_agent) if w["subagent_id"] not in live]
-    payload: dict[str, Any] = {"action": "list", "count": len(entries), "subagents": entries}
+    payload: dict[str, Any] = {
+        "action": "list", "count": len(entries), "subagents": entries, "workers": owned_workers(parent_agent),
+    }
     if not entries:
         payload["note"] = (
-            "No live subagents right now. Children that already finished "
-            "have delivered (or will deliver) their results as normal "
-            "completion messages — there is nothing to steer or stop."
+            "Nothing is running right now. Finished workers have delivered (or will deliver) their results as normal "
+            "messages, and the ones under 'workers' can be messaged to continue."
         )
     return payload
 
@@ -366,7 +372,7 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
         return tool_error("action='steer' requires a non-empty 'message' describing the course correction.")
     outcome = _CONTROL_OUTCOMES.get(action)
     if outcome is None:
-        return tool_error(f"Unknown action '{action}'. Use spawn, list, steer, stop, or continue.")
+        return tool_error(f"Unknown action '{action}'. Use spawn, list, message, stop, or continue.")
     status, note, failure = outcome
     if action == "stop":
         ok = interrupt_subagent(sid)

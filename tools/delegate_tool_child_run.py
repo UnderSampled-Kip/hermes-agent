@@ -494,6 +494,7 @@ def _defer_close_after_timeout(child: Any, child_future: Any, *, cleanup: Any = 
     context = contextvars.copy_context()
     finish = cleanup or (lambda: _close_child(child, "Failed to close timed-out child after worker exit"))
     child_future.add_done_callback(lambda _done: context.run(finish))
+    child._delegate_unwinding = child_future  # still the session's writer: a worker's next turn waits for it
     # Bounded drain (#94248 native half): the deferred close above only fires once the abandoned worker
     # unwinds, but that worker is typically parked inside an in-flight OpenSSL read (Codex / httpx). Never
     # hard-close that transport from this thread — releasing FDs under a live SSL read is the #29507/#70773
@@ -701,7 +702,8 @@ def _build_result_entry(
             "input": _num(getattr(child, "session_prompt_tokens", 0)),
             "output": _num(getattr(child, "session_completion_tokens", 0)),
         },
-        "tool_trace": _build_tool_trace(result.get("messages") or []),
+        # A worker's next turn hydrates its earlier turns into ``messages``: only this turn's calls are this result's.
+        "tool_trace": _build_tool_trace((result.get("messages") or [])[len(getattr(child, "_delegate_history", None) or []):]),
         # Captured before the finally block calls child.close() so the parent thread can fire subagent_stop with the
         # correct role; stripped before the dict is serialised back to the model (as is _child_cost_usd, folded into
         # the parent's session cost by the aggregator).
@@ -887,6 +889,7 @@ class _ChildRun:
         import uuid as _uuid
         self.child_task_id = self.subagent_id or f"subagent-{self.task_index}-{_uuid.uuid4().hex[:8]}"
         self.parent_task_id = getattr(self.parent_agent, "_current_task_id", None)
+        resumed_cwd = _str_or_none(getattr(self.child, "_delegate_resume_cwd", None))
         # Seed the child's cwd record from the parent's: same starting directory,
         # but the child's later `cd`s stay in its own record. Per-session container
         # isolation keys containers by task_id; the child must share the PARENT's.
@@ -900,13 +903,16 @@ class _ChildRun:
             from tools.terminal_tool import get_session_cwd, record_session_cwd, register_container_alias
             parent_cwd = get_session_cwd(self.parent_task_id)
             with child_profile_scope(self.child):
-                record_session_cwd(self.child_task_id, resumed["cwd"] if resumed else parent_cwd)
+                record_session_cwd(self.child_task_id, resumed_cwd or (resumed["cwd"] if resumed else parent_cwd))
             register_container_alias(self.child_task_id, self.parent_task_id)
+        if resumed_cwd:  # a native session is found by its directory, and a worker carries on where it was
+            self.child.session_cwd = resumed_cwd
 
         if resumed is not None:
             self.worktree_info = resumed.get("worktree")
         else:
-            self.worktree_info = _create_isolated_worktree(self.parent_agent, self.parent_task_id, self.subagent_id)
+            self.worktree_info = self.resumed_worktree() or _create_isolated_worktree(
+                self.parent_agent, self.parent_task_id, self.subagent_id)
         if self.worktree_info is not None and resumed is None:
             with _quiet("worktree cwd seed failed: %s"), child_profile_scope(self.child):
                 from tools.terminal_tool import record_session_cwd as _rsc
@@ -923,6 +929,11 @@ class _ChildRun:
             if self.heartbeat is not None:
                 self.heartbeat.checkpoint = lambda: checkpoint(self)
             self.child.tool_progress_callback = _checkpointing(self.child.tool_progress_callback, lambda: checkpoint(self))
+
+    def resumed_worktree(self) -> Optional[dict[str, str]]:
+        """The worktree a worker's earlier turn left, while it still exists (finalizing prunes a clean one)."""
+        path = _str_or_none(getattr(self.child, "_delegate_resume_worktree", None))
+        return {"path": path} if path and os.path.isdir(path) else None
 
     def finish_failed(
         self, entry: dict[str, Any], late_steer: Optional[str], *, preview: str, summary: str = "", status: Optional[str] = None,
@@ -1005,7 +1016,10 @@ class _ChildRun:
         # action='continue': the child's saved transcript, so ``self.goal`` (the follow-up) is its next turn,
         # sent bare. Building the brief still registers its context prefix: the saved first turn starts with
         # it, so the rebuilt child keeps the cache breakpoint its first run wrote.
-        _history = getattr(child, "_delegate_continue_history", None)
+        # A worker's next turn (``_delegate_history``) or an upstream ``continue`` (``_delegate_continue_history``).
+        _history = getattr(child, "_delegate_history", None)
+        if not isinstance(_history, list):
+            _history = getattr(child, "_delegate_continue_history", None)
         resume = {"conversation_history": _history} if isinstance(_history, list) else {}
         from tools.delegate_tool_progress import child_task_message
         _brief = child_task_message(self.goal, getattr(child, "_delegate_context", None))
@@ -1016,6 +1030,8 @@ class _ChildRun:
             worker_thread_holder["t"] = threading.current_thread()
             from agent.delegation_context import delegated_child_context
             from tools.delegate_tool_routes import child_profile_scope
+            from tools.delegate_worker import mark_turn_started
+            mark_turn_started(child)
             # A profile-routed child converses as that profile (config, secrets, skills, terminal policy).
             with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
                 return child.run_conversation(

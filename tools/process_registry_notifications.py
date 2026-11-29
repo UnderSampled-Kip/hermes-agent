@@ -10,6 +10,7 @@ from contextlib import suppress
 from tools import delegate_tool_config
 
 _DONE = ("completed", "success")
+_REPLY_HINT = "Reply with action='message', subagent_id='{sid}': it resumes its conversation."
 _REASON_STATUS = {"lost": "marked lost because the process backend disappeared"}
 
 
@@ -282,6 +283,7 @@ def _recovery_lines(evt: dict) -> list[str]:
             lines += [f"--- last lines of task {index} transcript ---", tails[index], "--- end ---"]
     if evt.get("git_state_hint"):
         lines.append(f"Owner working tree at recovery: {evt['git_state_hint']}")
+    lines += [f"Worker {sid} keeps its conversation. {_REPLY_HINT.format(sid=sid)}" for sid in evt.get("worker_ids") or []]
     return lines
 
 
@@ -336,6 +338,8 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
         if r.get("live_transcript"):
             lines.append(f"Full live transcript (complete tool/assistant trace): {r['live_transcript']}")
         lines += _process_accounting_lines(r)
+        if r.get("subagent_id"):
+            lines.append(_REPLY_HINT.format(sid=r["subagent_id"]))
     return "\n".join(lines)
 
 

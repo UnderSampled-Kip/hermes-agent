@@ -1,0 +1,439 @@
+"""A worker is a resumable conversation with a model route. These tests drive the real ``delegate_task``, the durable
+ledger and a real SessionDB; only the model is scripted (``ScriptedAgent`` stands where ``AIAgent`` is built)."""
+import json
+import threading
+import time
+import types
+import uuid
+from unittest.mock import patch
+
+import pytest
+
+import tools.async_delegation as ledger
+import tools.delegate_tool_registry as registry
+from tools.delegate_tool import delegate_task
+from tools.process_registry import process_registry
+from tools.process_registry_notifications import format_process_notification
+
+
+class ScriptedAgent:
+    """One child build. ``script`` is the world's list of turn functions, shared across rebuilds, so a test reads like
+    a transcript whichever process-lifetime the child object had. The native id lives in the child's session row, as
+    both runtime plugins keep it, so a rebuilt child can only find it there. What each real runtime does with that
+    binding is proven in test_delegate_worker_runtimes.py and the plugins' own suites."""
+    world = None
+
+    def __init__(self, **kw):
+        world = self.world
+        self.kw, self.db, self.world = kw, kw["session_db"], world
+        self.session_id = kw.get("session_id") or f"child-{uuid.uuid4().hex[:8]}"
+        self.model, self.provider, self.base_url = kw.get("model"), kw.get("provider"), kw.get("base_url")
+        self.api_mode, self.max_iterations = "scripted", kw.get("max_iterations")
+        self.enabled_toolsets, self.ephemeral_system_prompt = kw.get("enabled_toolsets"), kw.get("ephemeral_system_prompt")
+        self.valid_tool_names, self.tools = set(), []
+        self.tool_progress_callback = kw.get("tool_progress_callback")
+        self._parent_session_id, self._interrupt_requested, self._pending_steer = kw.get("parent_session_id"), False, None
+        self.api_calls, self.closed, self.steers, self.last_activity = 0, False, [], time.time()
+        self.db.create_session(self.session_id, "subagent", model=self.model, parent_session_id=self._parent_session_id)
+        world.built.append(self)
+
+    def get_activity_summary(self):
+        return {"api_call_count": self.api_calls, "current_tool": None, "last_activity_ts": self.last_activity, "max_iterations": 9}
+
+    def _touch_activity(self, _desc=""):
+        self.last_activity = time.time()
+        self.world.on_wait()
+
+    def steer(self, text):
+        self._pending_steer = text
+        return True
+
+    def redirect(self, text):
+        self.world.redirected.append(text)
+        return True
+
+    def _drain_pending_steer(self):
+        text, self._pending_steer = self._pending_steer, None
+        return text
+
+    def interrupt(self, *_):
+        self._interrupt_requested = True
+        return True
+
+    def close(self):
+        self.closed = True
+
+    def run_conversation(self, user_message, task_id=None, stream_callback=None, conversation_history=None):
+        world = self.world
+        world.turns.append(types.SimpleNamespace(child=self, message=user_message, history=conversation_history,
+                                                 task_id=task_id, cwd=getattr(self, "session_cwd", None)))
+        self.db.append_message(self.session_id, "user", user_message)
+        self.api_calls += 1
+        native = self.db.get_session_model_config_value(self.session_id, "native_id")
+        if not native:
+            native = f"native-{self.session_id}"
+            self.db.patch_session_model_config(self.session_id, {"native_id": native})
+        world.native_ids.append(native)
+        turn = world.script.pop(0)
+        answer = turn(self, user_message) if callable(turn) else turn
+        if isinstance(answer, dict):
+            return answer
+        self.db.append_message(self.session_id, "assistant", answer)
+        turn_rows = [{"role": "user", "content": user_message}, {"role": "assistant", "content": answer}]
+        return {"final_response": answer, "completed": True, "api_calls": 1, "messages": (conversation_history or []) + turn_rows}
+
+
+class Parent:
+    """What ``delegate_task`` reads off a conversation's agent."""
+    _delegate_depth = 0
+    model, provider, base_url, api_key, api_mode = "parent-model", "anthropic", "https://parent", "k", "chat_completions"
+    enabled_toolsets, disabled_toolsets, valid_tool_names = ["terminal", "file", "delegation"], [], {"terminal"}
+    _interrupt_requested = False
+
+    def __init__(self, db, session_id="parent-1"):
+        db.create_session(session_id, "cli")
+        self._session_db, self.session_id, self._active_children = db, session_id, []
+        self._active_children_lock = threading.Lock()
+        self.prefill_messages, self.request_overrides = None, {}
+
+
+class World:
+    def __init__(self, db):
+        self.db, self.parent = db, Parent(db)
+        self.built, self.turns, self.native_ids, self.script = [], [], [], []
+        self.on_wait, self.redirected = (lambda: None), []
+
+    def spawn(self, *script, **task):
+        self.script.extend(script)
+        return json.loads(delegate_task(tasks=[{"goal": "write the report", **task}], background=True, parent_agent=self.parent))
+
+    def act(self, action, sid=None, message=None, **kw):
+        return json.loads(delegate_task(action=action, subagent_id=sid, message=message, background=True,
+                                        parent_agent=self.parent, **kw))
+
+    def message(self, sid, text, *script):
+        self.script.extend(script)
+        return self.act("message", sid, text)
+
+    def events(self, *, block=True):
+        """Drain the wake queue the gateway reads; ``block`` waits for the next one."""
+        out, deadline = [], time.time() + (10 if block else 0)
+        while time.time() < deadline or not process_registry.completion_queue.empty():
+            if not process_registry.completion_queue.empty():
+                out.append(process_registry.completion_queue.get_nowait())
+                block = False
+                deadline = time.time() + 0.05
+            elif not block:
+                break
+            else:
+                time.sleep(0.01)
+        return out
+
+    def result(self):
+        """The next turn-ending wake's single entry."""
+        return next(e for e in self.events() if "results" in e)["results"][0]
+
+    def worker(self, sid):
+        return next(w for w in self.act("list")["workers"] if w["subagent_id"] == sid)
+
+    def restart(self):
+        """A process exit: everything in memory goes, state.db stays, and the conversation gets a new agent object."""
+        ledger._reset_for_tests()
+        with registry._active_subagents_lock:
+            registry._active_subagents.clear()
+            registry._recent_subagents.clear()
+        self.parent = Parent(self.db, self.parent.session_id)
+
+
+@pytest.fixture(scope="module")
+def shared_db(tmp_path_factory):
+    """One database per module: creating a SessionDB is the slowest thing these tests would do."""
+    from hermes_state import SessionDB
+    home = tmp_path_factory.mktemp("workers")
+    db = SessionDB(home / "state.db")
+    yield db
+    db.close()
+
+
+@pytest.fixture
+def one(shared_db, monkeypatch):
+    home = shared_db.db_path.parent
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(ledger, "_db_path", lambda: shared_db.db_path)
+    with ledger._DB_LOCK, ledger._transaction() as conn:
+        conn.execute("DELETE FROM delegation_workers")
+        conn.execute("DELETE FROM async_delegations")
+    w = World(shared_db)
+    ScriptedAgent.world = w
+    w.creds = {"provider": "anthropic", "base_url": "https://api.example/v1", "api_key": "secret-key", "api_mode": "x",
+               "model": "route-model"}
+    with patch("run_agent.AIAgent", ScriptedAgent), \
+            patch("tools.delegate_tool._load_config", return_value={"max_iterations": 9}), \
+            patch("tools.delegate_tool._resolve_delegation_credentials",
+                  side_effect=lambda cfg, parent: {**w.creds, **({"model": cfg["model"]} if cfg.get("model") else {})}), \
+            patch("tools.delegate_tool._resolve_child_runtime", side_effect=lambda *a, **k: {
+                "model": k.get("model") or "route-model", "provider": k.get("override_provider"),
+                "base_url": k.get("override_base_url"), "api_key": "secret-key", "api_mode": k.get("override_api_mode")}), \
+            patch("tools.delegate_tool_dispatch._resolve_async_wake_sid", return_value=""), \
+            patch("tools.delegate_tool_dispatch._resolve_async_session_key", return_value=("agent:main:x", "")):
+        yield w
+    w.restart()
+    while not process_registry.completion_queue.empty():
+        process_registry.completion_queue.get_nowait()
+
+
+# -- one concept ---------------------------------------------------------------------------------------------------
+
+def test_a_one_shot_is_just_a_worker_nobody_continues(one):
+    sid = one.spawn("done")["subagent_ids"][0]
+    entry = one.result()
+    assert entry["status"] == "completed" and entry["summary"] == "done"
+    assert entry["subagent_id"] == sid and one.worker(sid)["state"] == "idle"
+    assert one.built[0].closed, "an idle worker holds no process"
+    assert ledger.active_count() == 0
+
+
+def test_a_reply_resumes_the_same_conversation_with_only_the_new_message(one):
+    sid = one.spawn("first")["subagent_ids"][0]
+    one.result()
+    answer = one.message(sid, "and the appendix?", "second")
+    assert answer["fate"] == "queued" and answer["turn"] == 2 and answer["subagent_id"] == sid
+    entry = one.result()
+    assert entry["summary"] == "second" and entry["subagent_id"] == sid
+    follow_up = one.turns[-1]
+    assert follow_up.child is not one.built[0], "a rebuild: nothing was kept alive between turns"
+    assert follow_up.child.session_id == one.built[0].session_id and one.native_ids[0] == one.native_ids[1]
+    assert follow_up.message == "and the appendix?"
+    assert [m["content"] for m in follow_up.history][:2] == ["write the report", "first"]
+    assert one.worker(sid)["mail"][-1]["fate"] == "delivered"
+
+
+def test_a_reply_counts_as_delivered_once_its_turn_holds_it_and_missed_if_it_never_did(one):
+    sid = one.spawn("first")["subagent_ids"][0]
+    one.result()
+    seen = []
+    one.message(sid, "second", lambda child, _: seen.append(one.worker(sid)["mail"][-1]["fate"]) or "done")
+    one.result()
+    assert seen == ["delivered"]
+    with patch("tools.delegate_tool._run_single_child", side_effect=RuntimeError("no turn")):
+        one.message(sid, "third")
+        one.events()
+    assert one.worker(sid)["mail"][-1]["fate"] == "missed" and one.worker(sid)["outcome"] == "failed"
+
+
+def test_a_worker_survives_a_restart_and_resumes_the_same_native_session(one):
+    sid = one.spawn("first")["subagent_ids"][0]
+    one.result()
+    one.restart()
+    assert one.worker(sid)["state"] == "idle"
+    one.message(sid, "go on", "second")
+    assert one.result()["summary"] == "second"
+    assert one.native_ids[0] == one.native_ids[1]
+
+
+def test_a_turn_a_dead_process_was_running_is_lost_not_completed_and_can_be_resumed(one):
+    sid = one.spawn("first")["subagent_ids"][0]
+    one.result()
+    with ledger._DB_LOCK, ledger._transaction() as conn:  # as the row stands when its process dies inside a turn
+        conn.execute("UPDATE delegation_workers SET state='running', owner_pid=999999, owner_started_at=NULL WHERE worker_id=?", (sid,))
+    ledger.recover_abandoned_delegations()
+    worker = one.worker(sid)
+    assert (worker["state"], worker["outcome"]) == ("idle", "lost")
+    one.message(sid, "where were we?", "resumed")
+    one.result()
+    assert "lost when its process ended" in one.turns[-1].message and "where were we?" in one.turns[-1].message
+
+
+def test_the_unit_a_dead_process_was_running_tells_the_parent_its_workers_can_go_on(one):
+    sid, release = _running(one)
+    with ledger._DB_LOCK, ledger._transaction() as conn:
+        conn.execute("UPDATE async_delegations SET owner_pid=999999, owner_started_at=NULL")
+    ledger.recover_abandoned_delegations()
+    with ledger._DB_LOCK, ledger._transaction() as conn:
+        event = json.loads(conn.execute("SELECT event_json FROM async_delegations WHERE state='unknown'").fetchone()[0])
+    text = format_process_notification(event)
+    assert sid in text and "action='message'" in text
+    release.set()
+
+
+def test_a_late_settle_of_a_lost_turn_never_overwrites_the_turn_after_it(one):
+    from tools.delegate_worker import settle_worker
+    sid = one.spawn("first")["subagent_ids"][0]
+    one.result()
+    one.message(sid, "go on", "second")
+    one.result()
+    stale = one.built[0]  # the first turn's child, still at turn 1
+    settle_worker(stale, {"status": "failed", "error": "late"})
+    assert one.worker(sid)["outcome"] == "final"
+
+
+def test_a_turn_a_live_process_owns_is_left_alone(one):
+    sid, release = _running(one)
+    ledger.recover_abandoned_delegations()
+    assert one.worker(sid)["state"] == "running"
+    release.set()
+
+
+def test_only_one_of_two_replies_starts_the_next_turn(one):
+    sid = one.spawn("first")["subagent_ids"][0]
+    one.result()
+    gate = threading.Event()
+    one.script.append(lambda child, _: gate.wait(10) and "second")
+    answers = []
+    threads = [threading.Thread(target=lambda: answers.append(one.act("message", sid, "hi"))) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    gate.set()
+    assert sorted(a.get("turn") or 0 for a in answers)[-1] == 2
+    assert sum(a.get("started_turn", False) for a in answers) == 1
+    one.result()
+    assert len(one.turns) == 2
+
+
+def test_a_worker_of_another_conversation_is_not_yours(one):
+    sid = one.spawn("first")["subagent_ids"][0]
+    one.result()
+    one.parent = Parent(one.db, "someone-else")
+    assert "error" in one.act("message", sid, "hi")
+    assert one.act("list")["workers"] == []
+
+
+# -- message fate --------------------------------------------------------------------------------------------------
+
+def _running(one, *turns):
+    """A worker inside its turn: returns ``(sid, release)``."""
+    entered, release = threading.Event(), threading.Event()
+
+    def turn(child, _):
+        entered.set()
+        release.wait(10)
+        return turns[0](child) if turns else "finished"
+    sid = one.spawn(turn)["subagent_ids"][0]
+    assert entered.wait(10)
+    return sid, release
+
+
+def test_a_message_to_a_running_worker_is_steered_and_its_fate_is_true(one):
+    sid, release = _running(one, lambda child: "finished without reading it")
+    answer = one.act("message", sid, "use postgres")
+    assert answer["fate"] == "queued" and "started_turn" not in answer
+    assert one.worker(sid)["mail"][-1]["fate"] == "queued"
+    release.set()
+    entry = one.result()
+    assert entry["missed_steer"] == "use postgres"
+    assert one.worker(sid)["mail"][-1]["fate"] == "missed"
+
+
+def test_a_steer_the_turn_took_settles_delivered(one):
+    sid, release = _running(one, lambda child: child._drain_pending_steer() and "took it")
+    one.act("message", sid, "use postgres")
+    release.set()
+    one.result()
+    assert one.worker(sid)["mail"][-1]["fate"] == "delivered"
+
+
+def test_a_redirect_cuts_the_model_request_rather_than_waiting_for_a_boundary(one):
+    sid, release = _running(one)
+    answer = one.act("message", sid, "stop, wrong repo", redirect=True)
+    assert answer["fate"] == "delivered" and one.redirected == ["stop, wrong repo"]
+    release.set()
+
+
+def test_a_message_to_a_finishing_worker_is_reported_missed_not_lost(one):
+    sid, release = _running(one)
+    with registry._active_subagents_lock:
+        registry._active_subagents[sid]["accepting_steer"] = False
+    answer = one.act("message", sid, "too late")
+    assert answer["fate"] == "missed" and "resend" in answer["note"]
+    release.set()
+
+
+def test_stop_ends_the_turn_but_keeps_the_worker_and_close_retires_it(one):
+    sid = one.spawn({"final_response": "partial", "interrupted": True, "completed": False, "api_calls": 1, "messages": []})["subagent_ids"][0]
+    assert one.result()["status"] == "interrupted"
+    assert one.worker(sid)["outcome"] == "interrupted"
+    one.message(sid, "carry on", "done")
+    one.result()
+    assert "was interrupted" in one.turns[-1].message
+    assert one.act("close", sid)["state"] == "closed"
+    assert "closed" in one.act("message", sid, "hi")["error"]
+    assert sid not in [w["subagent_id"] for w in one.act("list")["workers"]]
+
+
+def test_a_moved_route_refuses_the_turn_and_keeps_the_worker(one):
+    sid = one.spawn("first")["subagent_ids"][0]
+    one.result()
+    one.creds = {**one.creds, "base_url": "https://elsewhere/v1"}
+    assert "different endpoint" in one.act("message", sid, "hi")["error"]
+    worker = one.worker(sid)
+    assert (worker["state"], worker["turn"], worker["mail"][-1]["fate"]) == ("idle", 1, "missed")
+
+
+def test_no_credential_is_stored_with_a_worker(one):
+    one.spawn("first")
+    one.result()
+    with ledger._DB_LOCK, ledger._transaction() as conn:
+        assert "secret-key" not in json.dumps(conn.execute("SELECT * FROM delegation_workers").fetchall())
+
+
+def test_a_continued_turn_reports_only_its_own_tool_calls(one):
+    def used_a_tool(child, message):
+        calls = [{"id": "1", "function": {"name": "terminal", "arguments": "{}"}}]
+        return {"final_response": "ran it", "completed": True, "api_calls": 1, "messages": [
+            {"role": "user", "content": message}, {"role": "assistant", "content": "", "tool_calls": calls},
+            {"role": "tool", "tool_call_id": "1", "content": "ok"}, {"role": "assistant", "content": "ran it"}]}
+    sid = one.spawn(used_a_tool)["subagent_ids"][0]
+    assert len(one.result()["tool_trace"]) == 1
+    one.db.append_message(one.built[0].session_id, "assistant", "ran it")
+    earlier = {"role": "assistant", "content": "", "tool_calls": [{"id": "9", "function": {"name": "terminal", "arguments": "{}"}}]}
+    one.message(sid, "anything else?", lambda child, m: {
+        "final_response": "no", "completed": True, "api_calls": 1,
+        "messages": [earlier] * len(one.turns[-1].history) + [{"role": "user", "content": m}, {"role": "assistant", "content": "no"}]})
+    assert one.result()["tool_trace"] == []
+
+
+# -- on demand, bounded --------------------------------------------------------------------------------------------
+
+def test_continue_is_the_message_verb_under_upstreams_name(one):
+    sid = one.spawn("done")["subagent_ids"][0]
+    one.result()
+    one.script.append("again")
+    assert one.act("continue", sid, "go on")["started_turn"] is True
+    assert one.result()["summary"] == "again"
+
+
+def test_a_compressed_worker_continues_from_its_tip_and_never_an_older_segment(one):
+    """The real rotation shape: the continuation inherits the delegated marker, which the stock chain walk skips."""
+    sid = one.spawn("first")["subagent_ids"][0]
+    one.result()
+    first = next(t.child.session_id for t in one.turns)
+    tip = f"{first}-tip"
+    marker = {"_delegate_from": one.parent.session_id}
+    one.db.patch_session_model_config(first, marker)
+    one.db.end_session(first, "compression")
+    one.db.create_session(tip, "subagent", model="route-model", parent_session_id=first)
+    one.db.patch_session_model_config(tip, marker)
+    one.db.append_message(tip, "user", "summary of the first segment")
+    one.message(sid, "go on", "from the tip")
+    assert one.result()["summary"] == "from the tip"
+    assert one.turns[-1].child.session_id == tip
+    assert [m["content"] for m in one.turns[-1].history] == ["summary of the first segment"]
+
+
+def test_a_compressed_worker_whose_tip_is_missing_refuses_rather_than_lose_work(one):
+    sid = one.spawn("first")["subagent_ids"][0]
+    one.result()
+    one.db.end_session(one.turns[0].child.session_id, "compression")
+    assert "no saved transcript" in one.act("message", sid, "go on")["error"]
+    assert one.worker(sid)["state"] == "idle"
+
+
+def test_the_durable_table_exists_on_a_fresh_database(tmp_path):
+    from hermes_state import SessionDB
+    db = SessionDB(tmp_path / "state.db")
+    import sqlite3
+    tables = {r[0] for r in sqlite3.connect(tmp_path / "state.db").execute("select name from sqlite_master where type='table'")}
+    db.close()
+    assert "delegation_workers" in tables

@@ -43,7 +43,7 @@ from tools.delegate_tool_progress import (
     _safe_progress, format_batch_tag, format_subagent_failure_line,
 )
 from tools.delegate_tool_registry import (
-    _CONTROL_ACTIONS, _active_subagents, _active_subagents_lock, _capture_gateway_steer_authority,
+    _CONTROL_ACTIONS, _MESSAGE_ALIASES, _WORKER_ACTIONS, _active_subagents, _active_subagents_lock, _capture_gateway_steer_authority,
     _handle_control_action, _is_descendant_of, _owns_subagent_record, _register_subagent, _unregister_subagent,
     get_subagent_attribution, interrupt_subagent, is_spawn_paused, list_active_subagents, set_spawn_paused,
     steer_subagent,
@@ -236,10 +236,11 @@ def _build_child_agent(
     override_reasoning_effort: Any = None,
     profile_home: Optional[Path] = None,
     override_service_tier: Optional[str] = None,  # a route's checked speed tier (tools/delegate_tool_tuning.py)
-    # action='continue' rebuilds a finished child under its own id and session (tools/delegate_tool_continue.py).
+    # A worker's next turn, or action='continue', rebuilds a child under its own id and session
+    # (tools/delegate_worker.py, tools/delegate_tool_continue.py).
     subagent_id: Optional[str] = None,
     session_id: Optional[str] = None,
-    expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one refuses
+    expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one refuses the turn
 ):
     """Build (don't run) a child AIAgent on the main thread. override_* (from delegation config) replace parent
     inheritance so children can run on a different provider:model pair. ``profile_home`` builds (and later runs,
@@ -289,13 +290,13 @@ def _build_child_agent(
             override_acp_args=override_acp_args,
             routing_cfg=routing_cfg, override_reasoning_effort=override_reasoning_effort,
         )
-        # An inherited route re-resolves from the parent, which may have switched provider since: its transcript
-        # must not continue on another backend (or send another provider's key to its endpoint).
-        if expect_endpoint is not None and endpoint_identity(rt["provider"], rt["base_url"]) != tuple(expect_endpoint):
+        # A conversation cannot move: its transcript must not continue on another backend, nor another provider's key
+        # reach its endpoint. A worker row written before the digest carries the raw (provider, base_url).
+        if expect_endpoint is not None and tuple(expect_endpoint) not in (
+                endpoint_identity(rt["provider"], rt["base_url"]), (rt["provider"], rt["base_url"])):
             raise ValueError(
-                f"Subagent '{subagent_id}' ran on provider '{expect_endpoint[0]}', and its route now resolves to "
-                f"provider '{rt['provider']}' or a different endpoint (the parent switched since), so its "
-                "conversation cannot continue on the same backend. Spawn a new task instead."
+                f"Worker '{subagent_id}' ran on provider '{expect_endpoint[0]}', and its route now resolves to provider "
+                f"'{rt['provider']}' or a different endpoint, so its conversation cannot continue. Spawn a new worker."
             )
         if override_service_tier:
             rt["service_tier"] = override_service_tier
@@ -382,9 +383,11 @@ def _build_child_agent(
         child._session_init_model_config["_delegate_from"] = parent_sid
         child._session_init_model_config[SUBAGENT_ID_KEY] = subagent_id
     child._delegate_profile_home = profile_home  # _ChildRun.await_child runs the conversation in this scope
-    child._delegate_resume = {  # for action='continue'
-        "goal": goal, "context": context, "toolsets": list(child_toolsets),
-        "endpoint": endpoint_identity(rt["provider"], rt["base_url"]),  # a digest: the URL may carry a key
+    child._delegate_owner_home = _parent_live_home(parent_agent)  # where this worker's wakes go, whatever scope it runs in
+    child._delegate_resume = {  # what a worker's next turn / action='continue' rebuilds from: never a credential
+        "goal": goal, "context": context, "toolsets": list(child_toolsets), "role": effective_role,
+        "model": getattr(child, "model", None) or model,
+        "endpoint": list(endpoint_identity(rt["provider"], rt["base_url"])),  # a digest: the URL may carry a key
     }
     if child_pool is not None:
         child._credential_pool = child_pool
@@ -511,8 +514,9 @@ def _build_children(
     rebuild: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[list[tuple], Optional[str]]:
     """Build every child on the main thread (construction is not thread-safe), each on its task's route;
-    ``(children, None)`` or ``([], error)`` on an explicit-pin preflight failure. ``rebuild`` (action='continue')
-    gives per-task builder kwargs (toolsets, model, subagent_id, session_id) that replace the spawn defaults."""
+    ``(children, None)`` or ``([], error)`` on an explicit-pin preflight failure. ``rebuild`` (a worker's next turn,
+    action='continue') gives per-task builder kwargs (toolsets, model, subagent_id, session_id) over the spawn defaults."""
+    from agent.delegation_provider import RESERVED_TASK_PARAMETERS
     from tools.delegation_live_log import wrap_progress_callback
     from tools.delegation_output_schema import append_output_contract
     children = []
@@ -529,7 +533,7 @@ def _build_children(
                 task_index=i, goal=t["goal"], context=_child_context, max_iterations=max_iterations,
                 task_count=len(task_list), parent_agent=parent_agent, role=_normalize_role(t.get("role") or top_role),
                 **_route_overrides(route),
-                # A spawn always inherits the parent's toolsets; a continued child keeps its own.
+                # A spawn always inherits the parent's toolsets; a worker's next turn keeps its own.
                 **{"toolsets": None, "model": route.creds["model"], **(rebuild[i] if rebuild else {})},
             )
         except ValueError as exc:
@@ -541,6 +545,7 @@ def _build_children(
         pin_child_service_tier(child, route.creds)
         if isinstance(getattr(child, "_delegate_resume", None), dict):
             child._delegate_resume["route"] = route
+            child._delegate_resume["route_params"] = {k: v for k, v in t.items() if k not in RESERVED_TASK_PARAMETERS}
         if _task_schema is not None:
             with _quiet("Could not attach output schema to child %d", i):
                 child._delegate_output_schema = _task_schema
@@ -616,12 +621,12 @@ def delegate_task(
     max_iterations: Optional[int] = None, role: Optional[str] = None, background: Optional[bool] = None,
     output_schema: Optional[dict[str, Any]] = None, images: Optional[list[str]] = None, action: Optional[str] = None,
     subagent_id: Optional[str] = None, message: Optional[str] = None, parent_agent=None,
-    credentials_cfg: Optional[dict[str, Any]] = None,
+    credentials_cfg: Optional[dict[str, Any]] = None, redirect: Optional[bool] = None,
 ) -> str:
-    """Spawn child agents (single ``goal`` or ``tasks=[...]`` batch) or control running ones. ``action``
-    list/steer/stop run synchronously and bypass the pause gate, depth limit and async dispatch. ``role`` is legacy
-    (per-task beats top-level; capability is depth-derived). Returns JSON with one results entry per task, or a
-    dispatch handle when running in the background."""
+    """Spawn workers (single ``goal`` or ``tasks=[...]`` batch) or address existing ones by ``action``: those run
+    synchronously and bypass the depth limit and async dispatch; only a ``message`` that starts a worker's next turn
+    dispatches like a spawn. ``role`` is legacy (per-task beats top-level; capability is depth-derived). Returns JSON
+    with one results entry per task, or a dispatch handle when running in the background."""
     if parent_agent is None:
         return tool_error("delegate_task requires a parent agent context.")
     from tools.hosted_tool_policy import host_feature_refusal
@@ -629,13 +634,17 @@ def delegate_task(
         return tool_error(refusal)
 
     normalized_action = (action or "").strip().lower()
-    if normalized_action == "continue":
-        from tools.delegate_tool_continue import continue_subagent
-        return continue_subagent(subagent_id, message, parent_agent, background=is_truthy_value(background, default=False))
+    if normalized_action in _MESSAGE_ALIASES or normalized_action in _WORKER_ACTIONS:
+        from tools.delegate_worker import worker_action
+        return worker_action(
+            "message" if normalized_action in _MESSAGE_ALIASES else normalized_action, subagent_id, message, parent_agent,
+            redirect=is_truthy_value(redirect, default=False),
+            background=is_truthy_value(background, default=False) if background is not None else False,
+        )
     if normalized_action in _CONTROL_ACTIONS:
         return _handle_control_action(normalized_action, subagent_id, message, parent_agent)
     if normalized_action and normalized_action != "spawn":
-        return tool_error(f"Unknown action '{action}'. Use spawn (default), list, steer, stop, or continue.")
+        return tool_error(f"Unknown action '{action}'. Use spawn (default), list, message, stop or close.")
 
     # Operator kill switch (TUI / delegation.pause RPC): blocks NEW spawns only.
     if is_spawn_paused():
@@ -727,6 +736,9 @@ def delegate_task(
     )
     if err:
         return tool_error(err)
+    if credentials_cfg is None:  # an internal caller's explicit route (/review) cannot be resolved again
+        from tools.delegate_worker import open_workers
+        open_workers(children, parent_agent)
     batch = _Batch(
         task_list, children, parent_agent, creds, context, top_role, max_children,
         live_deleg_id, live_writers, live_paths, *origin, overall_start,
@@ -776,18 +788,21 @@ _DESCRIPTION_DELIVERY = (
     "Otherwise runs in the background: dispatch returns live transcript paths and results re-enter "
     "as a new message when subagents finish{delivery}. Background results are delivered only "
     "BETWEEN your turns: finish whatever does not depend on them, then give a one-line status and END YOUR TURN. Never "
-    "wait or poll on transcripts, artifact files, or CI for a child.\n\n"
+    "wait or poll on transcripts, artifact files, or CI for a child. "
+    "A question from a worker is simply its final: reply with action='message'. See `action` for what you can do to one.\n\n"
 )
 _ONESHOT_DESCRIPTION_DELIVERY = "Parallel children are joined and their results return in this tool call.\n\n"
 _DESCRIPTION_HEAD = (
-    "Spawn isolated subagents. Each gets its own conversation, terminal session, and toolset, and only its final "
-    "summary returns to you.\n\n"
+    "Spawn workers: subagents in isolated contexts, each with its own conversation, terminal session, and toolset. "
+    "Only a worker's summary returns to you, but it stays resumable: action='message' with its subagent_id continues the "
+    "same conversation at any time, even after a restart; a worker you never message simply stays idle at no cost. Pass "
+    "every task in `tasks` — one entry spawns one worker, several run in parallel (limit in the tasks description).\n\n"
     + _DESCRIPTION_DELIVERY +
     "USE FOR: reasoning-heavy subtasks, work that would flood your context, or independent parallel workstreams.\n"
     "DO NOT USE FOR (use these instead):\n"
     "- Mechanical multi-step work with no reasoning needed -> execute_code\n"
     "- A single tool call -> call the tool directly\n"
-    "- Tasks needing user interaction -> subagents cannot ask questions\n"
+    "- Tasks needing user interaction -> a worker's question comes to YOU, never the user\n"
     "- Durable work that must survive this session -> cronjob or terminal(background=True, notify=True, "
     "persist_on_release=True); /stop, /new, or process exit halts running subagents (whole tree); each returns an "
     "'interrupted' completion with partial output.\n\n"
@@ -912,20 +927,21 @@ DELEGATE_TASK_SCHEMA = {
             # delegations always run in the background. Unadvertised; do not re-add.
             "action": _p(
                 "string",
-                "Default 'spawn'. Live control of running children: "
-                "'list' = ids/goals/status/transcripts; 'steer' = queue "
-                "course-correction text into one child without stopping it; 'stop' = end one child "
-                "early (partial result still returns); 'continue' = give a FINISHED child a follow-up: "
-                "it resumes its own conversation and returns like a spawn. "
-                "Control actions return immediately; tasks are ignored unless spawning.",
-                enum=["spawn", "list", "steer", "stop", "continue"],
+                "Default 'spawn'. 'list' = your workers (running and idle), each message's fate, pending approvals; "
+                "'message' = reply to a worker (subagent_id + message): steers a running one, starts the next turn of an "
+                "idle one, and reports the fate: delivered, queued or missed; "
+                "'stop' = end its current turn (it stays resumable); 'close' = retire it for good. "
+                "These return immediately; goal/tasks are ignored unless spawning.",
+                enum=["spawn", "list", "message", "stop", "close"],
             ),
-            "subagent_id": _p("string", "Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list')."),
+            "subagent_id": _p("string", "The worker to address (ids from the spawn response or action='list')."),
             "message": _p(
                 "string",
-                "Required for action='steer': the course correction, delivered to the child as a user "
-                "message after its current tool calls. Be directive and specific. "
-                "For 'continue': the child's next instruction.",
+                "For action='message': your reply or course correction. Be directive and specific.",
+            ),
+            "redirect": _p(
+                "boolean", "For action='message' to a running worker: cut the model request it is waiting on, instead of "
+                "waiting for its next boundary. A running tool is never cut.",
             ),
         },
         "required": [],
@@ -1007,7 +1023,7 @@ registry.register(
         max_iterations=args.get("max_iterations"), role=args.get("role"),
         background=_model_background_value(args, kw.get("parent_agent")), output_schema=args.get("output_schema"),
         images=args.get("images"), action=args.get("action"), subagent_id=args.get("subagent_id"), message=args.get("message"),
-        parent_agent=kw.get("parent_agent"),
+        redirect=args.get("redirect"), parent_agent=kw.get("parent_agent"),
     ),
     check_fn=check_delegate_requirements,
     emoji="🔀",
