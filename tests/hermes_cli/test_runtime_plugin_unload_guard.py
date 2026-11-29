@@ -1,7 +1,7 @@
 """Plugin unload/force-reload while a runtime owns active native work, through the real PluginManager and a real AIAgent
 dispatch. The fixture runtime is a generation-tagged plugin; its "native session" is an in-process fake (no Codex/Claude
 process or provider), ``teardown.log`` is the plugin's ``on_unload`` resource cleanup, and every entry into the runtime
-(turn, compaction, async admission) logs whether that plugin-owned resource was still open."""
+(turn, compaction, send) logs whether that plugin-owned resource was still open."""
 from __future__ import annotations
 
 import threading
@@ -23,7 +23,7 @@ def _write_plugin(home: Path, stamp: str) -> None:
         "import threading\n"
         "from types import SimpleNamespace\n"
         "from agent.native_runtime_host import NativeHost, NativeRuntime\n"
-        "from agent.runtime_async_events import AsyncAdmission, AsyncOutcome\n"
+        "from agent.agent_runtime import Fate\n"
         "from agent.runtime_turn_result import turn_result\n"
         f"STAMP = {stamp!r}\n"
         f"LOG = {str(home / 'teardown.log')!r}\n"
@@ -34,9 +34,9 @@ def _write_plugin(home: Path, stamp: str) -> None:
         "    is_closed = property(lambda self: self.closed)\n"
         "    def pending_work(self): return tuple(sorted(self.jobs))\n"
         "    def request_interrupt(self): self.interrupts.append(STAMP)\n"
-        "    def admit_async(self, event):\n"
-        "        entered('admit')\n"
-        "        return AsyncAdmission(AsyncOutcome.WOKEN)\n"
+        "    def send(self, text, *, external=False):\n"
+        "        entered('send')\n"
+        "        return Fate.DELIVERED\n"
         "    def close(self):\n"
         "        assert self.generation == STAMP, (self.generation, STAMP)\n"
         "        self.closed = True; self.jobs.clear()\n"
@@ -422,40 +422,24 @@ def test_on_unload_may_wait_for_a_thread_that_starts_runtime_work(probe):
     assert seen == [False, ("worker_alive", False)], seen
 
 
-def _offer(agent, monkeypatch, task_id="task-1"):
-    """The real gateway offer path; only the live-agent cache lookup is substituted with this agent."""
-    import asyncio
-    from types import SimpleNamespace
-
-    from gateway.config import Platform
-    from gateway.run_native_async import offer_native_async_event
-
-    runner = SimpleNamespace(_session_key_for_source=lambda source: "key",
-                             _completion_delivery_identity=lambda event: ("completion", event["session_id"]))
-    monkeypatch.setattr("gateway.run_native_async.live_session_agent", lambda _runner, _key: agent)
-    source = SimpleNamespace(platform=Platform.LOCAL, profile="profile")
-    return asyncio.run(offer_native_async_event(runner, {"type": "completion", "session_id": task_id}, "done", source))
-
-
-def test_async_event_enters_only_the_live_owner_and_never_a_retired_or_replacement_generation(probe, monkeypatch):
-    from agent.agent_runtime import get_runtime
+def test_send_enters_only_the_live_owner_and_never_a_retired_or_replacement_generation(probe):
+    from agent.agent_runtime import Fate, SessionRef, get_runtime, send
 
     home, manager, v1, make_agent = probe
     old = make_agent()
     assert old.run_conversation("one")["final_response"] == "ran v1"
-    assert _offer(old, monkeypatch).outcome.value == "woken"
+    assert send(SessionRef(old), "done", external=True) is Fate.DELIVERED
     _write_plugin(home, "v2-reloaded")
     manager.discover_and_load(force=True)  # idle: reload proceeds and v1's on_unload closes its resource
     assert get_runtime("runtime_probe") is not v1 and _teardown(home) == ["teardown v1"]
 
-    refused = _offer(old, monkeypatch)
-    assert refused.outcome.value == "refused" and "unloaded or replaced" in refused.reason
+    assert send(SessionRef(old), "done", external=True) is Fate.MISSED
     fresh = make_agent()
     assert fresh.run_conversation("one")["final_response"] == "ran v2-reloaded"
-    assert _offer(fresh, monkeypatch).outcome.value == "woken"
-    # v1 was entered only while open; the old session's event reached neither v1-after-teardown nor v2
-    assert _turns(home) == ["run_turn v1 resource_open=True", "admit v1 resource_open=True",
-                            "run_turn v2-reloaded resource_open=True", "admit v2-reloaded resource_open=True"]
+    assert send(SessionRef(fresh), "done", external=True) is Fate.DELIVERED
+    # v1 was entered only while open; the old session's message reached neither v1-after-teardown nor v2
+    assert _turns(home) == ["run_turn v1 resource_open=True", "send v1 resource_open=True",
+                            "run_turn v2-reloaded resource_open=True", "send v2-reloaded resource_open=True"]
 
 
 def test_interrupt_after_unload_still_reaches_the_owner_session(probe):

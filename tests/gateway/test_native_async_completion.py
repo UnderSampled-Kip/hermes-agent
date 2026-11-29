@@ -1,11 +1,9 @@
 """A finished background task reaches a live native session as automated input, through the existing completion route.
 
 The consumer is ``_inject_watch_notification`` (the async-delegation / process completion path every push adapter
-shares). Real pieces: that method, ``offer_native_async_event``, the runtime ABC dispatch, a real
-``CodexAppServerSession`` (scripted app-server; the Claude Code plugin's suite runs its ``ClaudeCodeSession`` half), TurnRunner's callback wiring and a real session authority's
-event stream. What changes is only WHO takes the event: a runtime that accepts it short-circuits the session-FIFO
-text wake; everything it does not accept (ordinary Hermes, a messaging chat's idle session, a pinned-elsewhere event,
-a closed session, the stateless API route) stays exactly the old path. Accepted is not consumed, not delivered.
+shares). Real pieces: that method, ``offer_native_completion`` and the runtime dispatch; each plugin's suite runs its
+own session half. What changes is only WHO takes the event: a running native turn short-circuits the session-FIFO text
+wake; everything else (ordinary Hermes, an idle session, a pinned-elsewhere event) stays exactly the old path.
 """
 import asyncio
 import threading
@@ -14,9 +12,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from agent.runtime_async_events import AsyncOutcome, event_text
+from agent.agent_runtime import Fate
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
+from gateway.run_busy import GatewayBusySessionMixin
 from gateway.run_notifications import GatewayNotificationsMixin
 from gateway.session import SessionSource
 
@@ -38,7 +37,7 @@ class Host:
     def __init__(self, agent=None, platform=Platform.LOCAL, push=True):
         self.src = source(platform)
         self.agent = agent
-        self.woken = []
+        self.woken, self.events = [], []
         adapter = types.SimpleNamespace(handle_message=self._handle)
         if not push:
             adapter.supports_async_delivery = False
@@ -56,6 +55,7 @@ class Host:
 
     async def _handle(self, event):
         self.woken.append(event.text)
+        self.events.append(event)
         event._gateway_accepted = True
 
 
@@ -64,3 +64,105 @@ async def test_ordinary_hermes_agent_keeps_the_existing_text_wake():
     host = Host(types.SimpleNamespace(api_mode="chat_completions", session_id="sess-1"))
     assert await host.inject("[IMPORTANT: finished]", evt()) is True
     assert len(host.woken) == 1 and host.woken[0].startswith("[IMPORTANT")
+
+
+class NativeSession:
+    def __init__(self, fate):
+        self.fate, self.sent = fate, []
+
+    def send(self, text, *, external=False):
+        self.sent.append((text, external))
+        return self.fate
+
+
+@pytest.fixture
+def native_agent(monkeypatch):
+    import agent.agent_runtime as nr
+
+    class Native(nr.AgentRuntime):
+        name = api_mode = "native_probe"
+        session_attr = "_probe_session"
+
+        def eligible(self, provider, requested_provider=""):
+            return True
+
+        def send(self, agent, text, *, external=False):
+            return agent._probe_session.send(text, external=external)
+
+    monkeypatch.setitem(nr._REGISTRY, "native_probe", Native())
+    return lambda fate, session_id="sess-1": types.SimpleNamespace(
+        api_mode="native_probe", session_id=session_id, _probe_session=NativeSession(fate))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fate", [Fate.DELIVERED, Fate.QUEUED])
+async def test_a_running_native_turn_takes_the_completion_as_non_user_input_and_no_wake_follows(native_agent, fate):
+    agent = native_agent(fate)
+    host = Host(agent)
+    assert await host.inject("[IMPORTANT: finished]", evt()) is True
+    assert agent._probe_session.sent == [("[IMPORTANT: finished]", True)] and host.woken == []
+
+
+@pytest.mark.asyncio
+async def test_a_native_session_with_no_turn_to_join_keeps_the_text_wake(native_agent):
+    agent = native_agent(Fate.MISSED)
+    host = Host(agent)
+    assert await host.inject("[IMPORTANT: finished]", evt()) is True
+    assert len(agent._probe_session.sent) == 1 and len(host.woken) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_completion_pinned_to_another_conversation_never_enters_the_live_one(native_agent):
+    agent = native_agent(Fate.QUEUED, session_id="sess-2")
+    host = Host(agent)
+    assert await host.inject("[IMPORTANT: finished]", evt()) is True
+    assert agent._probe_session.sent == [] and len(host.woken) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_running_ordinary_hermes_turn_keeps_the_text_wake_too():
+    held = []
+    agent = types.SimpleNamespace(api_mode="chat_completions", session_id="sess-1", _turn_running=True,
+                                  queue_external=held.append)
+    host = Host(agent)
+    assert await host.inject("[IMPORTANT: finished]", evt()) is True
+    assert held == [] and len(host.woken) == 1
+
+
+@pytest.mark.asyncio
+async def test_external_text_a_turn_hands_back_wakes_the_session_as_an_internal_notice(native_agent):
+    agent = native_agent(Fate.QUEUED)
+    host = Host(agent)
+    host._inject_watch_notification = host.inject
+    wake = types.MethodType(GatewayBusySessionMixin._wake_for_leftover_external, host)
+    await wake({"pending_external": "job finished", "pending_steer": "use postgres"}, KEY)
+    assert agent._probe_session.sent == [], "the turn it missed is over; this is the host's wake"
+    assert len(host.woken) == 1 and "job finished" in host.woken[0] and "use postgres" not in host.woken[0]
+    assert host.events[0].internal is True
+
+
+def test_each_handed_back_text_is_its_own_producer_to_the_session_authority():
+    identity = GatewayNotificationsMixin._completion_delivery_identity
+    first, second = ({"type": "pending_external", "external_id": key} for key in "ab")
+    assert identity(first) is not None and identity(first) != identity(second)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_with_nothing_handed_back_wakes_nothing():
+    host = Host()
+    wake = types.MethodType(GatewayBusySessionMixin._wake_for_leftover_external, host)
+    await wake({"final_response": "ok"}, KEY)
+    await wake(None, KEY)
+    assert host.woken == []
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_completion_reaches_the_turn_once_and_stays_acknowledged(native_agent):
+    """The route is at-least-once and ``send`` carries no event id: the session remembers what it already took."""
+    agent = native_agent(Fate.QUEUED)
+    session, host = agent._probe_session, Host(agent)
+    assert await host.inject("[IMPORTANT: finished]", evt()) is True
+    assert await host.inject("[IMPORTANT: finished]", evt()) is True
+    assert len(session.sent) == 1 and host.woken == []
+    assert await host.inject("[IMPORTANT: finished]", evt(delegation_id="deleg-2")) is True
+    assert len(session.sent) == 2

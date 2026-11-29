@@ -8,6 +8,7 @@ for GatewayRunner (mixin bound via the MRO).
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import TYPE_CHECKING
 import asyncio
 import contextlib
@@ -214,6 +215,21 @@ class GatewayBusySessionMixin:
             pending_event = self._carry_over_event(session_key, source, leftover_steer)
         adapter._pending_messages[session_key] = pending_event
         logger.info("Deferring queued follow-up for session %s until after its compression-exhausted reset", session_key)
+
+    async def _wake_for_leftover_external(self, result: Any, session_key: Optional[str]) -> None:
+        """External text a turn handed back wakes the session as an internal notice: unlike a leftover /steer it is not
+        from the user, so it never becomes the next user turn."""
+        text = (result or {}).get("pending_external")
+        if not text:
+            return
+        try:
+            taken = await self._inject_watch_notification(
+                text, {"type": "pending_external", "external_id": uuid.uuid4().hex, "session_key": session_key})
+        except Exception:  # health: allow BLE001 -- the turn's own reply is still to be sent; the loss is logged
+            logger.warning("External text for session %s could not be admitted", session_key, exc_info=True)
+            return
+        if not taken:
+            logger.warning("External text for session %s found no route and was dropped", session_key)
 
     def _merge_leftover_steer(
         self, result: Any, adapter: Any, source: SessionSource, session_key: Optional[str],

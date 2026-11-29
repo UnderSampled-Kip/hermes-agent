@@ -805,3 +805,14 @@ def test_missing_api_adapter_is_not_work(monkeypatch):
     r = _work_count_runner(monkeypatch)
     r.adapters = {}
     assert r._scale_to_zero_is_idle() is True
+
+
+def test_a_released_runtime_blocks_idle_and_counts_in_the_drain(monkeypatch):
+    """A released runtime is live work: a suspend would freeze it and a stop must drain it like a deferred worker."""
+    import agent.agent_runtime as nr
+    r = GatewayRunner.__new__(GatewayRunner)
+    r._background_tasks = set()
+    r._running_agents = {}
+    monkeypatch.setattr(nr, "released_runtime_count", lambda: 1)
+    assert r._scale_to_zero_has_live_background_work() is True
+    assert r._drain_work_counts()[3] == 1

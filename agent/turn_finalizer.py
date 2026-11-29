@@ -646,6 +646,15 @@ def _mirror_turn_to_memory(
             )
 
 
+def _leftover_inputs(agent) -> dict[str, str]:
+    """A /steer landing after the final assistant turn has no tool batch to drain into; hand it back so it becomes the
+    next user turn instead of being lost. A gateway transfer (ticketed) stays buffered: the claim's settlement returns
+    it to its own queue place. External text comes back under its own key: it must never become a user turn."""
+    steer = (getattr(agent, "_drain_leftover_steer", None) or agent._drain_pending_steer)()
+    external = "\n\n".join((getattr(agent, "_drain_pending_external", None) or list)())
+    return {**({"pending_steer": steer} if steer else {}), **({"pending_external": external} if external else {})}
+
+
 def finalize_turn(
     agent, *, final_response, api_call_count, interrupted, failed, messages, conversation_history,
     effective_task_id, turn_id, user_message, original_user_message, _should_review_memory,
@@ -876,12 +885,7 @@ def finalize_turn(
     # Cleanup failures are surfaced, but the response is returned either way (#8049).
     if _cleanup_errors:
         result["cleanup_errors"] = _cleanup_errors
-    # A /steer landing after the final assistant turn has no tool batch to drain into;
-    # hand it back so it becomes the next user turn instead of being lost. A gateway transfer
-    # (ticketed) stays buffered: the claim's settlement returns it to its own queue place.
-    _leftover_steer = (getattr(agent, "_drain_leftover_steer", None) or agent._drain_pending_steer)()
-    if _leftover_steer:
-        result["pending_steer"] = _leftover_steer
+    result.update(_leftover_inputs(agent))
     agent._response_was_previewed = False
     agent._reused_response_text = None
     if interrupted and agent._interrupt_message:

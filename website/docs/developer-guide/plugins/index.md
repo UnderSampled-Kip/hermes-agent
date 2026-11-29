@@ -2784,7 +2784,7 @@ API version literal.
 The registrar refuses (``ValueError``; the plugin's load fails and its earlier registrations are disposed) any
 runtime that is not a ``NativeRuntime`` or that overrides an agent-taking ``AgentRuntime`` hook (``run_turn``,
 ``session``, ``close_session``, ``pending_work``, ``release_after_turn``, ``compact``, ``native_auto_compaction``,
-``request_interrupt``, ``admit_async_event``), on the class, a mixin or the instance: those hooks are the host's,
+``request_interrupt``, ``send``), on the class, a mixin or the instance: those hooks are the host's,
 and the raw-agent form is for the in-tree runtime (Hermes) only. Both shipped native runtimes are plugins:
 ``codex-runtime`` (``codex_app_server``) and ``claude-code-runtime`` (``claude_code``). This is a contract, not a sandbox; plugin
 code is trusted in-process Python. A plugin's hooks (``run_native_turn(host, ...)``, optionally
@@ -2810,8 +2810,14 @@ compaction, and returns an outcome with ``error``, ``interrupted``, ``compacted`
 warns (naming ``compaction_display``), arms the cooldown per ``compaction_cooldown`` (``"automatic"``: automatic
 attempts only; ``"failures"``: failed outcomes even when forced, never an abort), records telemetry (classes prefixed by
 ``compaction_label``, the auto-mode skip named by ``compaction_auto_skip``) and commits. The session object answers ``close()``, ``is_closed``, ``pending_work()``,
-``request_interrupt()`` and ``admit_async(event)``; the host's release, close, unload guard, interrupt and
-async-admission paths use only those. Agent-free status hooks on ``AgentRuntime`` (``display_name``,
+``request_interrupt()``, ``send(text, *, external=False)``, ``release(on_closed)`` and ``idle_seconds()``; the host's
+release, close, unload guard, interrupt and send paths use only those. ``release`` is asked once a final went out and
+must not block: the session stays up until ``pending_work()`` is empty, closes itself and calls ``on_closed``, also when
+it was closed some other way; a new ``run_turn`` calls it off. There is no deadline: a session whose ``idle_seconds()``
+reach 30 minutes is reported, and only an interrupt, a forced close or shutdown ends its work. ``send`` answers ``agent.agent_runtime.Fate``: ``delivered`` (the session took it),
+``queued`` (held for a boundary of the running turn; a turn ending first returns it as ``pending_steer`` or
+``pending_external``) or ``missed`` (no turn to take it). ``external=True`` means the message is not from the
+controller and must reach the model without user authority. Agent-free status hooks on ``AgentRuntime`` (``display_name``,
 ``compaction_policy_error``, ``native_compaction_limit``, ``compaction_limit_is_window``) keep vendor rules out
 of the host's compaction policy and status line.
 

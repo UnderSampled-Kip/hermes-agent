@@ -22,9 +22,9 @@ import logging
 import threading
 import weakref
 from abc import ABC, abstractmethod
-from typing import Any, Optional
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
 
-from agent.runtime_async_events import AsyncAdmission, AsyncEvent, AsyncOutcome
 from agent.runtime_turn_result import TurnResult
 from agent.provider_registry import ProviderRegistry, lower_key
 from registration_lifecycle import UnloadGuard
@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_RUNTIME = "default"
 POST_FINAL_WORK = ("none", "host", "runtime")
 PROGRESS = ("none", "turn", "host")
+INACTIVITY_REPORT_S = 1800.0  # how long a released runtime stays silent before it is reported
 
 
 class Release(enum.Enum):
@@ -43,6 +44,21 @@ class Release(enum.Enum):
     RELEASED = "released"  # the adapter session was closed (a durable native binding is kept)
     PENDING = "pending"    # kept: the runtime still owns pending work
     RETAINED = "retained"  # kept: no pending work, but the runtime's session lives for the whole conversation
+
+
+class Fate(str, enum.Enum):
+    """What ``send`` did with a message: where it is now, never what the model made of it."""
+    DELIVERED = "delivered"  # the session or host took it; the model reads it at its next step, which can be a later turn
+    QUEUED = "queued"        # held for a boundary of the running turn; a turn ending first hands it back in its result
+    MISSED = "missed"        # nothing took it: the caller still owns the text
+
+
+@dataclass(frozen=True)
+class SessionRef:
+    """Where a message goes: the live ``agent`` (None: none is loaded) and how to start a turn for it. ``start_turn(text,
+    external)`` says whether the host took the turn; without it a MISSED message stays with the caller."""
+    agent: Any = None
+    start_turn: Optional[Callable[[str, bool], bool]] = None
 
 
 class AgentRuntime(ABC):
@@ -102,7 +118,8 @@ class AgentRuntime(ABC):
         """Ids of work THIS RUNTIME still owns and can SEE after the foreground turn settled (empty when none or when
         ``post_final_work`` is not "runtime"). Called between turns; the host reads it, never mutates it. It reflects
         the runtime's own observations (a terminal event clears an item), so unobservable work is absent, and an item
-        whose terminal event never arrives stays listed until retirement; hosts therefore bound any deferral."""
+        whose terminal event never arrives stays listed until retirement; hosts therefore bound any deferral, except
+        ``release``, which reports the silence instead."""
         return ()
 
     def release_after_turn(self, agent: Any, *, finite: bool = False) -> Release:
@@ -117,6 +134,19 @@ class AgentRuntime(ABC):
             return Release.PENDING
         self.close_session(agent)
         return Release.RELEASED
+
+    def release(self, agent: Any, on_closed: Callable[[], None]) -> None:
+        """The final went out and nothing more is asked of this session: keep it while ``pending_work`` is non-empty, then
+        close it, and call ``on_closed`` once it is closed, however that happened. Never blocks and has no deadline, so
+        unlike ``close_session`` it ends no work; unlike ``release_after_turn`` no later turn is expected, though one may
+        still come and takes the session back. Callers go through the module-level ``release``."""
+        self.close_session(agent)
+        on_closed()
+
+    def idle_seconds(self, agent: Any) -> float:
+        """Seconds since this session last showed any sign of its pending work (0.0 when it cannot tell): ``pending_work``
+        lists what has not ended, which a lost terminal event can leave listed forever."""
+        return 0.0
 
     def compact(self, agent: Any, **kw: Any) -> Optional[tuple]:
         """Native manual compaction, or None when the runtime exposes none (the host then refuses)."""
@@ -155,11 +185,12 @@ class AgentRuntime(ABC):
         if callable(request):
             request()
 
-    def admit_async_event(self, agent: Any, event: AsyncEvent) -> AsyncAdmission:
-        """Offer a host-asserted task/peer event to the live session as automated input, never as a controller
-        instruction (that is ``steer``). The answer says what the runtime did, not what the model made of it
-        (``agent/runtime_async_events.py``); anything not accepted leaves the host's completion route in charge."""
-        return AsyncAdmission(AsyncOutcome.UNSUPPORTED, f"{self.name} has no non-controller ingress")
+    def send(self, agent: Any, text: str, *, external: bool = False) -> Fate:
+        """Take ``text`` into the turn running on this session, or MISSED. ``external``: it is not from the controller,
+        so the runtime's carrier must not give it user authority. Text a turn could not deliver before it ended comes
+        back in the result, ``pending_steer`` or ``pending_external``; the latter must never run as a user turn.
+        Callers go through the module-level ``send``."""
+        return Fate.MISSED
 
 
 class HermesRuntime(AgentRuntime):
@@ -174,20 +205,21 @@ class HermesRuntime(AgentRuntime):
 
     def run_turn(self, agent: Any, **turn: Any) -> TurnResult:
         from agent.hermes_runtime import run_turn
-        return run_turn(agent, **turn)
+        agent._turn_running = True
+        try:
+            return run_turn(agent, **turn)
+        finally:
+            agent._turn_running = False
 
-    def admit_async_event(self, agent: Any, event: AsyncEvent) -> AsyncAdmission:
-        # The ordinary loop has no non-controller mid-turn ingress: completions ride the completion queue and the
-        # session FIFO, which the host's wake route already serves.
-        return AsyncAdmission(AsyncOutcome.UNSUPPORTED, "host_route")
-
-
-def _admit_on_session(session: Any, event: AsyncEvent) -> AsyncAdmission:
-    """The adapter session owns the native protocol; a runtime with no live session has nothing to admit into."""
-    admit = getattr(session, "admit_async", None)
-    if not callable(admit):
-        return AsyncAdmission(AsyncOutcome.DEFERRED, "no_live_native_session")
-    return admit(event)
+    def send(self, agent: Any, text: str, *, external: bool = False) -> Fate:
+        """Held for the ordinary loop to drain before its next model request. An idle agent would only hold it until
+        some later turn, so it is MISSED."""
+        if not getattr(agent, "_turn_running", False):
+            return Fate.MISSED
+        if external:
+            agent.queue_external(text)
+            return Fate.QUEUED
+        return Fate.QUEUED if agent.steer(text) else Fate.MISSED
 
 
 _runtime_registry: ProviderRegistry[AgentRuntime] = ProviderRegistry(
@@ -350,6 +382,93 @@ def release_after_turn(agent: Any, *, finite: bool = False) -> dict[str, Release
     return outcomes
 
 
+@dataclass(eq=False)
+class _Released:
+    """A session between its ``release`` and its close. Holds the agent: nothing else may, once its final went out."""
+    agent: Any
+    runtime: AgentRuntime
+    report_to: Optional[SessionRef]
+    on_closed: Optional[Callable[[], None]]
+    closed: threading.Event
+    watcher: Optional[threading.Thread] = None
+
+
+_released: dict[int, _Released] = {}  # agent id -> its release; under ``_lifecycle_lock``
+
+
+def _report_inactive(held: _Released, idle: float) -> bool:
+    """Say the session went quiet; True once someone took that. Nothing is stopped: only its owner knows if it should be."""
+    runtime, agent = held.runtime, held.agent
+    text = (f"Released {runtime.display_name or runtime.name} session {getattr(agent, 'session_id', None) or id(agent)} "
+            f"has been silent for {int(idle // 60)} minutes with work still pending: "
+            f"{', '.join(runtime.pending_work(agent))}. It keeps running until stopped.")
+    logger.warning(text)
+    return held.report_to is not None and send(held.report_to, text, external=True) is not Fate.MISSED
+
+
+def _watch_released(held: _Released) -> None:
+    """One thread per released session: reports each silence once, and finishes the release when the session closes."""
+    reported, wait = False, INACTIVITY_REPORT_S
+    while not held.closed.wait(wait):
+        idle = held.runtime.idle_seconds(held.agent)
+        wait = max(INACTIVITY_REPORT_S - idle, 0.0) or INACTIVITY_REPORT_S
+        if idle < INACTIVITY_REPORT_S:
+            reported = False
+        elif not reported:
+            reported = _report_inactive(held, idle)
+    with _lifecycle_lock:
+        if _released.get(id(held.agent)) is not held:
+            return  # a new turn took the session back
+        del _released[id(held.agent)]
+    held.runtime.close_session(held.agent)
+    _drop_owner(held.agent, held.runtime)
+    if held.on_closed is not None:
+        held.on_closed()
+
+
+def release(agent: Any, *, report_to: Optional[SessionRef] = None, on_closed: Optional[Callable[[], None]] = None) -> None:
+    """The final went out: the session outlives it only as long as its work does, then closes. Never blocks; with nothing
+    pending it closes now and ``on_closed`` has run by the time this returns. A silent session is reported to
+    ``report_to`` and otherwise left alone: its work ends by itself, or by an interrupt, a forced close or shutdown."""
+    from agent.memory_provider import spawn_context_thread
+    runtime = next((r for r in runtimes_for_agent(agent) if r.session(agent) is not None), None)
+    if runtime is None or not runtime.pending_work(agent):
+        close_runtime_sessions(agent)
+        if on_closed is not None:
+            on_closed()
+        return
+    held = _Released(agent, runtime, report_to, on_closed, threading.Event())
+    held.watcher = spawn_context_thread(_watch_released, name="runtime-release", args=(held,))
+    with _lifecycle_lock:
+        _released[id(agent)] = held
+    held.watcher.start()
+    runtime.release(agent, held.closed.set)
+
+
+def _cancel_release(agent: Any) -> None:
+    """Under ``_lifecycle_lock``: a new turn owns this session again; its session dropped the release on its own."""
+    held = _released.pop(id(agent), None)
+    if held is not None:
+        held.closed.set()
+
+
+def released_runtime_count() -> int:
+    """Sessions released and not yet closed: live work nothing else counts, since no turn runs on them."""
+    with _lifecycle_lock:
+        return len(_released)
+
+
+def close_released_runtimes() -> None:
+    """Shutdown: end what every released session still runs (each reports it stopped), and finish those releases."""
+    with _lifecycle_lock:
+        held_now = list(_released.values())
+    for held in held_now:
+        held.runtime.close_session(held.agent)
+        held.closed.set()
+    for held in held_now:
+        held.watcher.join(5.0)
+
+
 def close_runtime_sessions(agent: Any) -> None:
     """Close every live adapter session the agent holds (agent.close()); durable native bindings are kept."""
     for runtime in runtimes_for_agent(agent):
@@ -360,8 +479,8 @@ def close_runtime_sessions(agent: Any) -> None:
 
 
 # -- Admission and plugin unload ------------------------------------------------------------------------------------
-# Host-initiated work entering an external runtime (a turn, a native compaction, an async-event admission) is admitted
-# by ``begin_runtime_turn`` and counted until ``end_runtime_turn``. Admitted agents are the host's only index from a
+# Host-initiated work entering an external runtime (a turn, a native compaction, a send) is admitted by
+# ``begin_runtime_turn`` and counted until ``end_runtime_turn``. Admitted agents are the host's only index from a
 # runtime to the agents it serves: a weak map, consulted by the plugin unload guard under the same lock, so a check
 # cannot be invalidated by an admission racing the teardown it authorises. The lock is never held while plugin
 # ``on_unload`` callbacks run (the ledger retires first, then disposes).
@@ -385,6 +504,7 @@ def begin_runtime_turn(agent: Any, runtime: AgentRuntime, kind: str = "foregroun
     with _lifecycle_lock:
         if not _admit(agent, runtime, kind):
             return False
+        _cancel_release(agent)
         agent._agent_runtime_ref = runtime
         key = id(agent)
         if key not in _owner_bound:
@@ -431,21 +551,37 @@ def active_runtime_work(runtime: AgentRuntime) -> tuple[str, ...]:
     return tuple(work)
 
 
-def admit_async_event(agent: Any, event: AsyncEvent) -> AsyncAdmission:
-    """Offer an automated event to the generation that owns this agent's session (never its replacement), else the
-    live runtime for its api_mode. A retired generation is refused by the host without being entered; an admission
-    into a live one is admitted work, so it cannot race that runtime's unload."""
+def _send_to_session(agent: Any, text: str, external: bool) -> Fate:
+    """Into the generation that owns this agent's session (never its replacement), else the live runtime for its
+    api_mode. A retired generation is not entered; a send into a live one is admitted work, so it cannot race that
+    runtime's unload. A runtime that fails has not taken the message."""
     runtime = get_runtime_for_agent(agent) or get_runtime(DEFAULT_RUNTIME)
-    if not runtime.api_mode:
-        return runtime.admit_async_event(agent, event)
-    with _lifecycle_lock:  # admitted without taking ownership: the session's owner is whoever created it
-        admitted = _admit(agent, runtime, "async_admission")
-    if not admitted:
-        return AsyncAdmission(AsyncOutcome.REFUSED, f"runtime {runtime.name!r} was unloaded or replaced (plugin reload)")
+    if runtime.api_mode:
+        with _lifecycle_lock:  # admitted without taking ownership: the session's owner is whoever created it
+            if not _admit(agent, runtime, "send"):
+                return Fate.MISSED
     try:
-        return runtime.admit_async_event(agent, event)
+        return runtime.send(agent, text, external=external)
+    except Exception:
+        logger.warning("runtime %s send failed", runtime.name, exc_info=True)
+        return Fate.MISSED
     finally:
-        end_runtime_turn(agent)
+        if runtime.api_mode:
+            end_runtime_turn(agent)
+
+
+def send(ref: SessionRef, text: str, *, external: bool = False) -> Fate:
+    """Send ``text`` into a session: into its running turn if it has one, else into a turn the host starts for it (the
+    host taking that turn is DELIVERED). ``external`` is True only when the message is not from the controller."""
+    if not text or not text.strip():
+        return Fate.MISSED
+    if external:
+        from agent.prompt_builder import quote_authority_frames
+        text = quote_authority_frames(text)
+    fate = _send_to_session(ref.agent, text, external) if ref.agent is not None else Fate.MISSED
+    if fate is Fate.MISSED and ref.start_turn is not None and ref.start_turn(text, external):
+        return Fate.DELIVERED
+    return fate
 
 
 def unload_guard(runtime: AgentRuntime) -> UnloadGuard:

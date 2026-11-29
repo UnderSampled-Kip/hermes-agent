@@ -52,6 +52,7 @@ from hermes_cli.cli_backtrack import CLIBacktrackMixin
 from hermes_cli.cli_shutdown import (
     _CLEANUP_STEPS,
     _arm_exit_watchdog,
+    _close_released_runtimes,
     _emit_interrupted_session_end,
     _exit_watchdog_timeout,
     _finalize_single_query,

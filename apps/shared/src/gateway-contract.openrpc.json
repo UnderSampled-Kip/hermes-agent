@@ -43731,18 +43731,6 @@
             ],
             "default": null,
             "title": "Description"
-          },
-          "async_event_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Async Event Id"
           }
         },
         "required": [
