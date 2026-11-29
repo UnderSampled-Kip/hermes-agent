@@ -6801,29 +6801,32 @@ class TestNormalizeCodexDictArguments:
 
 
 class TestOAuthFlagAfterCredentialRefresh:
-    """_is_anthropic_oauth must update when token type changes during refresh."""
+    """Credential refresh is OAuth -> newer OAuth only: it never changes the credential's type."""
 
-    def test_oauth_flag_updates_api_key_to_oauth(self, agent):
-        """Refreshing from API key to OAuth token must set flag to True."""
+    def test_api_key_is_never_replaced_by_a_discovered_oauth_token(self, agent):
+        """An API key (pool-leased or explicit) must not be swapped for an OAuth login the resolver finds: that
+        silently moves billing from the key to a subscription. Refresh is a no-op and nothing is resolved."""
         agent.api_mode = "anthropic_messages"
         agent.provider = "anthropic"
         agent._anthropic_api_key = "sk-ant-api-old"
-        agent._anthropic_client = MagicMock()
+        agent._anthropic_client = client = MagicMock()
         agent._is_anthropic_oauth = False
 
         with (
             patch("agent.anthropic_credentials.resolve_anthropic_token",
-                  return_value="sk-ant-setup-oauth-token"),
+                  return_value="sk-ant-setup-oauth-token") as resolve,
             patch("agent.anthropic_adapter.build_anthropic_client",
                   return_value=MagicMock()),
         ):
             result = agent._try_refresh_anthropic_client_credentials()
 
-        assert result is True
-        assert agent._is_anthropic_oauth is True
+        assert result is False
+        resolve.assert_not_called()
+        assert agent._anthropic_api_key == "sk-ant-api-old"
+        assert agent._is_anthropic_oauth is False and agent._anthropic_client is client
 
-    def test_oauth_flag_updates_oauth_to_api_key(self, agent):
-        """Refreshing from OAuth to API key must set flag to False."""
+    def test_oauth_login_is_not_replaced_by_an_api_key(self, agent):
+        """The resolver may offer ANTHROPIC_API_KEY in place of an OAuth login; refresh refuses the type change."""
         agent.api_mode = "anthropic_messages"
         agent.provider = "anthropic"
         agent._anthropic_api_key = "sk-ant-setup-old"
@@ -6838,8 +6841,9 @@ class TestOAuthFlagAfterCredentialRefresh:
         ):
             result = agent._try_refresh_anthropic_client_credentials()
 
-        assert result is True
-        assert agent._is_anthropic_oauth is False
+        assert result is False
+        assert agent._anthropic_api_key == "sk-ant-setup-old"
+        assert agent._is_anthropic_oauth is True
 
 
 class TestFallbackSetsOAuthFlag:

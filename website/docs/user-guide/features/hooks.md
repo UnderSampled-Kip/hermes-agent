@@ -791,6 +791,8 @@ def register(ctx):
 
 `label` is the pool label (`hermes auth list`), which for OAuth logins can be an account email. `credential` is `None` when Hermes cannot attribute the call to a pool entry (no pool for the provider, an explicit key no entry holds, a runtime that bills under its own login); treat that as unknown, not as any particular credential. Auxiliary clients are matched to the persisted pool read-only (never selected, rotated or refreshed) and the answer is cached briefly per process.
 
+For main-loop calls the identity is that of the key the request actually carries, checked against the pool lease. If they differ in a way that changes who pays (requests carry another pool entry, or a leased static key was replaced by something outside the pool), the identity is the dispatched credential's, with `"mismatch": true` and `"leased": {...}` naming the lease, and Hermes logs a `Credential mismatch` WARNING once per change. A leased OAuth login whose token was refreshed outside the pool is the same grant and keeps its identity.
+
 ---
 
 ### `post_llm_call`

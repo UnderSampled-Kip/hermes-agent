@@ -52,6 +52,12 @@ _ROUTE_DEFAULT_HEADERS = (
 )
 
 
+def _check_dispatched_credential(agent: Any) -> None:
+    from agent.credential_identity import check_dispatched_credential
+
+    check_dispatched_credential(agent)
+
+
 def _reset_slot(cache: dict, *, in_use: bool = False) -> None:
     cache["client"] = None
     cache["key"] = None
@@ -455,6 +461,7 @@ class ClientLifecycleMixin:
         primary_client = self._ensure_primary_openai_client(reason=reason)
         if self.provider == "moa" or isinstance(primary_client, Mock):
             return primary_client
+        _check_dispatched_credential(self)  # WARNING when requests stop carrying the leased credential
         with self._openai_client_lock():
             request_kwargs = dict(self._client_kwargs)
         # No SDK retry loop: the outer loop owns retries/rotation/fallback, and SDK retries stretch a hung
@@ -532,6 +539,7 @@ class ClientLifecycleMixin:
         """
         if self.api_mode == "anthropic_messages":
             self._try_refresh_anthropic_client_credentials()
+        _check_dispatched_credential(self)  # WARNING when requests stop carrying the leased credential
         key = self._request_anthropic_client_key()
         cached, stale = self._checkout_request_slot(_ANTHROPIC_SLOT, key)
         if cached is not None:
@@ -869,6 +877,11 @@ class ClientLifecycleMixin:
         current_key = str(self._anthropic_api_key or "")
         if not official_host and not (current_key.startswith("sk-ant-") or getattr(self, "_is_anthropic_oauth", False)):
             return False
+        # Refresh is OAuth -> newer OAuth only. A static credential (an API key, leased from the pool or explicit)
+        # never rotates, and replacing it with a discovered OAuth login silently moves billing from the key to
+        # a subscription; a 401 on such a key is the pool's rotation/recovery to handle, loudly.
+        if not (getattr(self, "_is_anthropic_oauth", False) or self._anthropic_oauth_flag(current_key)):
+            return False
         try:
             from agent.anthropic_credentials import resolve_anthropic_token
             new_token = resolve_anthropic_token(model=self.model)
@@ -877,6 +890,11 @@ class ClientLifecycleMixin:
             return False
         new_token = new_token.strip() if isinstance(new_token, str) else ""
         if not new_token or new_token == self._anthropic_api_key:
+            return False
+        if not self._anthropic_oauth_flag(new_token):
+            logger.warning("Anthropic credential refresh refused: the resolver offered a non-OAuth credential in place "
+                           "of this session's OAuth login (session %s); keeping the current credential.",
+                           getattr(self, "session_id", None) or "none")
             return False
         with suppress(Exception):
             self._anthropic_client.close()
