@@ -214,3 +214,35 @@ def test_a_runtime_that_raises_still_ends_its_publisher(register):
         agent.run_conversation("boom")
     assert rt.handles[0].closed is True
     agent.close()
+
+
+_SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+
+
+@pytest.mark.parametrize("name", ["exec_command", "Bash"])
+def test_native_shell_command_reaches_previews_and_cards_redacted(name, monkeypatch):
+    """A secret in a native shell command (Codex ``exec_command``, Claude Code ``Bash``) never reaches the progress
+    preview or either tool card, even with ``security.redact_secrets`` off; the caller's args stay raw."""
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", False, raising=False)
+    agent, seen = _agent()
+    progress = RuntimeProgress(agent, "ext_rt")
+    args = {"command": f"curl -H 'Authorization: token {_SECRET}' https://api.github.com", "cwd": "/w"}
+    progress.tool_started("c1", name, args, preview=args["command"][:120])
+    progress.tool_completed("c1", name, args, result="ok")
+    (started, _), _completed = seen.progress
+    assert _SECRET not in repr(started) and "curl" in started[2] and "curl" in started[3]["command"]
+    assert _SECRET not in repr(seen.starts) + repr(seen.completes)
+    assert seen.starts[0][2]["cwd"] == "/w"
+    assert _SECRET in args["command"]  # execution is unaffected
+
+
+def test_hermes_tool_args_through_a_native_runtime_get_the_shared_display_redactor():
+    """Hermes tools reached through the hermes-tools MCP server carry the bare Hermes name: browser_type's typed text is
+    masked on every display callback, like the ordinary tool-progress path."""
+    agent, seen = _agent()
+    progress = RuntimeProgress(agent, "ext_rt")
+    args = {"ref": "@e3", "text": _SECRET}
+    progress.tool_started("c1", "browser_type", args)
+    progress.tool_completed("c1", "browser_type", args, result="typed")
+    assert _SECRET not in repr(seen.progress) + repr(seen.starts) + repr(seen.completes)
+    assert seen.starts[0][2]["ref"] == "@e3" and args["text"] == _SECRET
