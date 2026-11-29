@@ -42,15 +42,24 @@ def append_observed_message(holder: StoreHolder, session_id: str, observation_id
     """Record a message of the conversation that happened outside any turn (e.g. what was said on a call), as an
     ordinary ``role`` row, once per ``observation_id``. Same guarantees as a completion note: idempotent across
     rotation, and refused while a turn holds the session's lease (the caller retries after it)."""
+    return record_observed_message(holder, session_id, observation_id, role, content, metadata)[0]
+
+
+def record_observed_message(holder: StoreHolder, session_id: str, observation_id: str, role: str, content: str,
+                            metadata: dict[str, Any]) -> tuple[int, int | None]:
+    """``append_observed_message``, also reporting the session's ``message_count`` just before this insert, read in
+    the same writer transaction (None when the row already existed): a process that keeps a snapshot of the count
+    (the gateway's agent cache) can tell its own write from another process's."""
     if role not in ("user", "assistant"):
         raise ValueError("an observed message is a user or assistant message")
     return _append_detached_result(holder,
         session_id, content, None, {**metadata, "observation_id": observation_id},
-        "json_extract(m.display_metadata, '$.observation_id') = ?", (observation_id,), role=role)
+        "json_extract(m.display_metadata, '$.observation_id') = ?", (observation_id,), role=role, counted=True)
 
 
 def _append_detached_result(holder: StoreHolder, session_id: str, content: str, display_kind: str | None,
-                            metadata: dict[str, Any], match_sql: str, params: tuple, *, role: str = "user") -> int:
+                            metadata: dict[str, Any], match_sql: str, params: tuple, *, role: str = "user",
+                            counted: bool = False) -> Any:
     """Record a result that arrived between turns as a user row once, including replay after rotation: a row
     ``match_sql`` (a condition on ``m``) finds in the compression lineage is returned instead. Check and insert
     share the writer transaction, so independent gateway processes cannot duplicate it; a live turn refuses it."""
@@ -62,10 +71,11 @@ def _append_detached_result(holder: StoreHolder, session_id: str, content: str, 
     def _do(conn):
         existing = conn.execute(_LINEAGE_MATCH_SQL + match_sql + " LIMIT 1", (session_id, *params)).fetchone()
         if existing is not None:
-            return existing[0]
+            return (existing[0], None) if counted else existing[0]
         _check_transcript_write_guards(holder, conn, session_id, None, reject_active_turn_lease=True)
+        before = conn.execute("SELECT message_count FROM sessions WHERE id = ?", (session_id,)).fetchone()
         msg_id = conn.execute(_INSERT_MESSAGE_SQL, row).lastrowid
         _bump_session_counters(conn, session_id, 1, 0, unit=True)
-        return msg_id
+        return (msg_id, before[0] if before else None) if counted else msg_id
 
     return holder._execute_write(_do, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)

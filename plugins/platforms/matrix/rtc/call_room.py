@@ -1,6 +1,6 @@
 """A Matrix room while a call is connected in it: what was said joins the room's session, texts wait for Kip.
 
-One session per room. Both sides of the call are recorded in it as they happen (``SessionDB.append_observed_message``):
+One session per room. Both sides of the call are recorded in it as they happen (``GatewayRunner.append_observed_message``):
 the caller's words as user messages, the voice's spoken words (its paraphrases of Kip's answers included) as assistant
 messages, each with ``origin: spoken`` in its per-message metadata. A delegation is the room's session taking its turn
 on the caller's latest words: those words are that turn's own user message, never recorded twice.
@@ -145,8 +145,10 @@ class CallRooms:
         while room.unrecorded:
             u = room.unrecorded[0]
             try:
-                await db.append_observed_message(entry.session_id, f"rtc:{u.call_id}:{u.utterance_id}", u.role, u.text,
-                                                 {"origin": u.origin, "call_id": u.call_id})
+                # Through the gateway, which keeps this process's cached agent valid for its own observed rows.
+                await runner.append_observed_message(entry.session_key, entry.session_id,
+                                                     f"rtc:{u.call_id}:{u.utterance_id}", u.role, u.text,
+                                                     {"origin": u.origin, "call_id": u.call_id})
             except Exception as exc:  # most often a turn holds the lease: retried at the next flush
                 logger.debug("Matrix RTC: call utterance deferred (%s)", exc)
                 return
