@@ -38,6 +38,16 @@ _UPDATE_NOTIFY_MAX_ADAPTER_WAIT_SECONDS = 3600.0
 _UPDATE_WATCH_TIMEOUT_SECONDS = 1800.0
 
 
+def _not_delivered(result: Any) -> Optional[str]:
+    """The adapter's reason when ``send`` reported ``success=False`` (its failure contract: nothing was sent),
+    else None.
+
+    Only that explicit failure counts: a result without ``success`` keeps the old behaviour."""
+    if getattr(result, "success", True) is False:
+        return str(getattr(result, "error", None) or "send failed")
+    return None
+
+
 def _update_output_tail(output: str, limit: int) -> str:
     """Last ``limit`` chars of an update log, prefixed with an ellipsis when cut."""
     return output if len(output) <= limit else "…" + output[-limit:]
@@ -296,12 +306,20 @@ class GatewayUpdateNotificationsMixin:
             if paths.exit_code.exists():
                 _read_new_output()
                 await _flush_buffer()
+                undelivered = None
                 with _log_suppressed(logging.WARNING, "Update final notification failed: %s"):
                     exit_code = self._update_exit_code(paths)
-                    await target.send(
+                    undelivered = _not_delivered(await target.send(
                         t("gateway.update.finished") if exit_code == 0 else _update_failed_notice()
-                    )
-                    logger.info("Update finished (exit=%s), notified %s", exit_code, session_key)
+                    ))
+                    if undelivered is None:
+                        logger.info("Update finished (exit=%s), notified %s", exit_code, session_key)
+                if undelivered is not None:
+                    # Typically the update's own restart tearing this adapter down: the markers stay and
+                    # the next gateway delivers the result at startup (_send_update_notification).
+                    logger.warning("Update finished (exit=%s), notice to %s not delivered (%s); kept for the next "
+                                   "gateway start", exit_code, session_key, undelivered)
+                    return
                 self._clear_update_markers(paths, session_key)
                 return
             _read_new_output()
@@ -403,7 +421,13 @@ class GatewayUpdateNotificationsMixin:
                     msg = _update_failed_notice()
                     if output:
                         msg = t("gateway.update.last_lines", msg=msg, tail=_update_output_tail(output, 800))
-                await adapter.send(chat_id, msg, metadata=_non_conversational_metadata(metadata, platform=platform))
+                undelivered = _not_delivered(await adapter.send(
+                    chat_id, msg, metadata=_non_conversational_metadata(metadata, platform=platform)))
+                if undelivered is not None:
+                    # Settled for this process (no resend loop); the markers stay for the next gateway start.
+                    _defer("Post-update notification to %s:%s not delivered (%s); kept for the next gateway start",
+                           platform_str, chat_id, undelivered)
+                    return True
                 logger.info("Sent post-update notification to %s:%s (exit=%s)", platform_str, chat_id, exit_code)
         except Exception as e:
             logger.warning("Post-update notification failed: %s", e)
