@@ -294,7 +294,7 @@ class _RtcRecorder:
     def note_turn_complete(self, request_id, ok):
         self.done.append((request_id, ok))
 
-    def note_dm_message(self, room_id, *, author, text):
+    def note_room_message(self, room_id, *, author, text):
         self.context = getattr(self, "context", []) + [(room_id, author, text)]
 
 
@@ -410,60 +410,70 @@ async def test_adapter_relay_is_a_plain_notice_in_the_dm_not_a_turn():
     assert "read me Alex's last messages" in content["body"] and "didn't act on it" in content["body"]
 
 
-# ── Ambient DM conversation context (Alex <-> Kip text), separate from mic audio and tool results ──────
-def _dm_lines(msgs):
-    return [(m["role"], m["author"], m["text"]) for m in msgs if m.get("type") == "dm_context"]
+# ── Room-scoped text context: only the call's own backing room, never a separate DM ─────────────────────
+CAROL, CAROL_DEV = "@carol:example.org", "CAROLDEV"
+
+
+def _ctx_lines(msgs):
+    return [(m["role"], m["author"], m["text"]) for m in msgs if m.get("type") == "room_context"]
 
 
 @pytest.mark.asyncio
-async def test_a_owner_only_call_receives_the_dm_conversation_in_both_directions_with_roles():
+async def test_a_group_backed_call_gets_its_own_room_text_but_never_the_separate_dm():
     host = _HandoffHost()
     host_, svc, consumers = _review_service(host=host)
     await _ring(svc)
     await svc.accept(ROOM, requested_by=PEER)
     await _consumer_lines(consumers)
-    svc.note_dm_message(DM, author=PEER, text="can you also book the dentist?")
-    svc.note_dm_message(DM, author=ME, text="Booked for Tuesday 3pm.")
-    svc.note_dm_message("!elsewhere:example.org", author=PEER, text="not this chat")
-    svc.note_dm_message(DM, author=BOB, text="not a DM participant")
+    svc.note_room_message(DM, author=PEER, text="PRIVATE: Alex's separate DM")  # not this call's room
+    svc.note_room_message(DM, author=ME, text="PRIVATE: Kip's DM reply")
+    svc.note_room_message(ROOM, author=PEER, text="agenda: budget, then hiring")
+    svc.note_room_message(ROOM, author=ME, text="Noted the agenda.")
+    await svc.on_room_member(SimpleNamespace(room_id=ROOM, sender=CAROL, state_key=CAROL,
+                                             content={"membership": "join"}, event_id="$j", timestamp=0))
+    svc.note_room_message(ROOM, author=CAROL, text="newcomer text")  # joined after the session started
     await asyncio.sleep(0.05)
-    assert _dm_lines(await _consumer_lines(consumers)) == [
+    assert _ctx_lines(await _consumer_lines(consumers)) == [
+        ("user", PEER, "agenda: budget, then hiring"), ("assistant", ME, "Noted the agenda.")]
+    _end_tasks(svc)
+
+
+@pytest.mark.asyncio
+async def test_a_dm_backed_call_gets_the_dm_conversation_because_it_is_the_call_room():
+    from tests.gateway.test_matrix_rtc import _ReviewHost
+    host_, svc, consumers = _review_service(host=_ReviewHost(members=(ME, PEER)))
+    await _ring(svc)
+    await svc.accept(ROOM, requested_by=PEER)
+    await _consumer_lines(consumers)
+    svc.note_room_message(ROOM, author=PEER, text="can you also book the dentist?")
+    svc.note_room_message(ROOM, author=ME, text="Booked for Tuesday 3pm.")
+    await asyncio.sleep(0.05)
+    assert _ctx_lines(await _consumer_lines(consumers)) == [
         ("user", PEER, "can you also book the dentist?"), ("assistant", ME, "Booked for Tuesday 3pm.")]
     _end_tasks(svc)
 
 
 @pytest.mark.asyncio
-async def test_no_dm_context_reaches_a_shared_call_and_the_consumer_is_told_when_the_call_becomes_shared():
+async def test_a_prior_room_member_joining_keeps_the_session_and_its_context():
     host = _HandoffHost()
     host_, svc, consumers = _review_service(host=host)
     await _ring(svc)
     await svc.accept(ROOM, requested_by=PEER)
-    svc.note_dm_message(DM, author=PEER, text="private before Bob")
-    await svc.on_member_event(_member_evt(BOB, BOB_DEV))
-    svc.note_dm_message(DM, author=PEER, text="PRIVATE while Bob listens")
+    svc.note_room_message(ROOM, author=PEER, text="before Bob")
+    await svc.on_member_event(_member_evt(BOB, BOB_DEV))  # Bob was in the room when the session started
+    svc.note_room_message(ROOM, author=PEER, text="after Bob")
     await asyncio.sleep(0.05)
     msgs = await _consumer_lines(consumers)
-    assert _dm_lines(msgs) == [("user", PEER, "private before Bob")]
-    privacy = [m["shared"] for m in msgs if m.get("type") == "privacy"]
-    assert privacy and privacy[-1] is True
-    assert [i for i, m in enumerate(msgs) if m.get("type") == "privacy" and m["shared"]][0] < \
-        max(i for i, m in enumerate(msgs) if m.get("type") == "members")  # told before Bob is heard
-    leave = p.member_state_key(BOB, BOB_DEV)
-    await svc.on_member_event(SimpleNamespace(room_id=ROOM, sender=BOB, state_key=leave, content={},
-                                              event_id="$l", timestamp=0))
-    svc.note_dm_message(DM, author=PEER, text="Bob is gone")
-    await asyncio.sleep(0.05)
-    msgs = await _consumer_lines(consumers)
-    assert [m["shared"] for m in msgs if m.get("type") == "privacy"][-1] is False
-    assert _dm_lines(msgs) == [("user", PEER, "Bob is gone")]
+    assert len(consumers) == 1 and not any(m.get("type") in {"privacy", "hangup", "reset"} for m in msgs)
+    assert _ctx_lines(msgs) == [("user", PEER, "before Bob"), ("user", PEER, "after Bob")]
     _end_tasks(svc)
 
 
 @pytest.mark.asyncio
-async def test_adapter_forwards_dm_text_but_never_the_voice_answer_as_context():
+async def test_adapter_forwards_room_text_but_never_the_voice_answer_as_context():
     adapter, sent, _ = _send_adapter()
     notes = []
-    adapter._rtc.note_dm_message = lambda room, *, author, text: notes.append((room, author, text))
+    adapter._rtc.note_room_message = lambda room, *, author, text: notes.append((room, author, text))
     adapter._user_id = ME
     await adapter.send(DM, "Booked for Tuesday 3pm.")
     await adapter.send(DM, "About 15 GB free.", reply_to="rtc-abc")  # the request's answer: a tool result
@@ -472,12 +482,12 @@ async def test_adapter_forwards_dm_text_but_never_the_voice_answer_as_context():
 
 
 @pytest.mark.asyncio
-async def test_adapter_forwards_owners_admitted_dm_messages():
+async def test_adapter_forwards_admitted_room_messages():
     from gateway.config import Platform
     from gateway.session import SessionSource
     adapter, _, _ = _send_adapter()
     notes = []
-    adapter._rtc.note_dm_message = lambda room, *, author, text: notes.append((room, author, text))
+    adapter._rtc.note_room_message = lambda room, *, author, text: notes.append((room, author, text))
     source = SessionSource(platform=Platform.MATRIX, chat_id=DM, chat_type="dm", user_id=PEER)
     ctx = ("can you also book the dentist?", True, "dm", None, "Alex", source)
     event = await adapter._build_inbound_event(DM, PEER, "$e1", ctx[0], {"body": ctx[0]}, {}, ctx=ctx)

@@ -1319,8 +1319,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
                     logger.error("Matrix: failed to send to %s after retry: %s", chat_id, retry_exc)
                     return SendResult(success=False, error=str(retry_exc))
         self._note_message(chat_id, last_event_id, (metadata or {}).get("thread_id"), content, self._user_id)
-        if not voice_request and self._rtc is not None:  # Kip's side of the DM conversation (the answer is a tool result)
-            self._rtc.note_dm_message(chat_id, author=self._user_id, text=content)
+        if not voice_request and self._rtc is not None:  # Kip's side of a call room's conversation (the answer is a tool result)
+            self._rtc.note_room_message(chat_id, author=self._user_id, text=content)
         if voice_request and last_event_id:
             answers = self.__dict__.setdefault("_rtc_answer_events", {})
             answers[last_event_id] = voice_request  # a streamed answer is finished by edits of this event
@@ -2103,8 +2103,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             extra["message_type"] = MessageType.COMMAND if body.startswith("/") else MessageType.TEXT
         elif _is_bare_media_filename(media_msgtype, body):
             body = ""  # transport filename, not user text
-        if media_msgtype is None and body and self._rtc is not None:  # the user's side of an admitted DM message
-            self._rtc.note_dm_message(room_id, author=sender, text=body)
+        if media_msgtype is None and body and self._rtc is not None:  # a member's admitted message (call room context)
+            self._rtc.note_room_message(room_id, author=sender, text=body)
         allow_silent = bool((getattr(self.config, "extra", None) or {}).get("allow_silent_replies", False))
         reply_expected = False if allow_silent and extra.get("message_type") != MessageType.COMMAND else None
         return MessageEvent(

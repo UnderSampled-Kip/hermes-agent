@@ -31,6 +31,11 @@ logger = logging.getLogger(__name__)
 RING_TIMEOUT_S = 60.0
 JOINED = frozenset({"joining", "calling", "active"})
 TRUST_LEVELS = {"verified": 300, "cross_signed_trusted": 200, "cross_signed_tofu": 100}
+# A user added to the room after Kip's call session started needs a *verified* device to take part: mautrix
+# resolve_trust() >= CROSS_SIGNED_TRUSTED, i.e. the device is signed by its owner's self-signing key and the
+# owner's master key is signed by Kip's user-signing key (Kip verified that user), or the device itself is
+# locally verified (VERIFIED). Prior room members need the MSC4153 baseline (min_device_trust) only.
+NEWCOMER_TRUST = TRUST_LEVELS["cross_signed_trusted"]
 
 
 class _Aborted(Exception):
@@ -126,8 +131,8 @@ class Call:
     left: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: dict[str, str] = field(default_factory=dict)  # handed-off request id -> the consumer's delegation id
-    dm_room: str = ""  # the controller's 1:1 DM: its text conversation is this call's ambient context (solo only)
-    shared_sent: Optional[bool] = None  # last privacy state told to the consumer
+    prior_members: Optional[set] = None  # the room's joined users when Kip's call session started (None before)
+    verified: set = field(default_factory=set)  # (user, device) of later-added members with a verified device
 
     def summary(self) -> dict[str, Any]:
         return {"call_id": self.call_id, "room_id": self.room_id, "peer": self.controller, "state": self.state,
@@ -171,11 +176,25 @@ class MatrixRTCService:
         return [m for k, m in self.members.get(room_id, {}).items() if k != me and m.active(now)]
 
     def _participants(self, call: "Call") -> list[p.Membership]:
-        """Who Kip hears and speaks to: active MatrixRTC memberships of users currently joined to the call's room.
-        A call-membership state event alone (or an SFU participant) is never enough; leaving the room revokes it.
-        Each member's media key must also arrive Olm-encrypted from that exact device (``on_keys``)."""
+        """Who Kip hears and speaks to: active MatrixRTC memberships of users currently joined to the call's room
+        who were members when Kip's session started, or, if added since, whose device is verified (``_reconcile``
+        checks newcomers). A call-membership event alone (or an SFU participant) is never enough; leaving the room
+        revokes it. Each member's media key must also arrive Olm-encrypted from that exact device (``on_keys``)."""
         joined = self.joined.get(call.room_id, set())
-        return [m for m in self._remote_members(call.room_id) if m.user_id in joined]
+        prior = joined if call.prior_members is None else call.prior_members
+        return [m for m in self._remote_members(call.room_id) if m.user_id in joined
+                and (m.user_id in prior or (m.user_id, m.device_id) in call.verified)]
+
+    async def _admit_newcomers(self, call: Call) -> None:
+        """Members added to the room during the session: admitted only once their device is verified."""
+        if call.prior_members is None:
+            return
+        joined = self.joined.get(call.room_id, set())
+        for m in self._remote_members(call.room_id):
+            key = (m.user_id, m.device_id)
+            if m.user_id in joined and m.user_id not in call.prior_members and key not in call.verified:
+                if await self._device_trusted(m.user_id, m.device_id, minimum=NEWCOMER_TRUST):
+                    call.verified.add(key)
 
     async def _refresh_joined(self, room_id: str) -> set[str]:
         try:
@@ -280,6 +299,9 @@ class MatrixRTCService:
         call = self.calls.get(room_id)
         if call is None or call.state == "ended":
             return
+        if membership != "join" and call.prior_members is not None:
+            call.prior_members.discard(user)  # re-added later, they are a newcomer for this session
+            call.verified = {d for d in call.verified if d[0] != user}
         if membership != "join" and user == call.controller and call.state in {"ringing", "accepting"}:
             await self._end(call, "the caller left the room")
             return
@@ -288,6 +310,7 @@ class MatrixRTCService:
 
     async def _reconcile(self, call: Call) -> None:
         """Bring keys and the consumer's hearing list in line with the current participants."""
+        await self._admit_newcomers(call)
         participants = self._participants(call)
         current = {(m.user_id, m.device_id) for m in participants}
         identities = {m.livekit_identity for m in participants}
@@ -302,7 +325,6 @@ class MatrixRTCService:
                 await self._send_key_to(call, member)
         if participants and call.state == "calling":
             call.state = "active"
-        await self._push_privacy(call)
         await self._push_members(call)
         if removed and participants:
             await self._rotate_own_key(call)  # whoever left cannot decrypt what Kip says next
@@ -382,6 +404,11 @@ class MatrixRTCService:
             return
         if not await self._device_trusted(sender, key.device_id, device):
             logger.warning("Matrix RTC: dropping media key from untrusted device %s/%s", sender, key.device_id)
+            return
+        await self._admit_newcomers(call)
+        if (sender, key.device_id) not in {(m.user_id, m.device_id) for m in self._participants(call)}:
+            logger.warning("Matrix RTC: dropping media key from %s/%s: added to the room during this session without a "
+                           "verified device", sender, key.device_id)
             return
         identity = member.livekit_identity
         call.remote_keys.setdefault(identity, {})[key.index] = key.key
@@ -493,25 +520,21 @@ class MatrixRTCService:
         return (f"I've put that in {call.controller}'s text chat with Kip instead of answering here, because "
                 "other people are on this call.")
 
-    def note_dm_message(self, room_id: str, *, author: str, text: str) -> None:
-        """A Alex<->Kip DM message (either direction): ambient text-conversation context for a live call that only
-        the controller is on, tagged with its role and author. Never mic input, never a tool result, never spoken
-        on its own. A call with anyone else on it gets none of it."""
-        for call in self.calls.values():
-            if (call.dm_room != room_id or call.state not in {"calling", "active"} or not call.consumer or not text
-                    or author not in {call.controller, self.me[0]} or self._mixed(call)):
-                continue
-            self._spawn(call, self._send_consumer(call, {
-                "type": "dm_context", "role": "user" if author == call.controller else "assistant", "author": author,
-                "room": room_id, "text": text[:4000]}))
-
-    async def _push_privacy(self, call: Call) -> None:
-        """Tell the consumer whether others share the call, before it can hear them: a voice session that already
-        holds DM context must not be the one that talks to them."""
-        shared = self._mixed(call)
-        if call.shared_sent is not shared:
-            call.shared_sent = shared
-            await self._send_consumer(call, {"type": "privacy", "shared": shared})
+    def note_room_message(self, room_id: str, *, author: str, text: str) -> None:
+        """An admitted text message in a live call's own backing room (either direction): room-scoped ambient
+        context for the call's voice session, tagged with role and author. Never mic input, never a tool result,
+        never spoken on its own. Only the call room itself counts: in a DM-backed call that is the DM; a separate
+        DM is never injected into a call in another room. Authors added to the room during the session (eligible
+        or not) are not forwarded; prior members and Kip are."""
+        call = self.calls.get(room_id)
+        if call is None or call.state not in {"calling", "active"} or not call.consumer or not text:
+            return
+        prior = call.prior_members or set()
+        if author != self.me[0] and author not in prior:
+            return
+        self._spawn(call, self._send_consumer(call, {
+            "type": "room_context", "role": "assistant" if author == self.me[0] else "user", "author": author,
+            "room": room_id, "text": text[:4000]}))
 
     def note_reply(self, request_id: str, text: str) -> None:
         """The handed-off request's turn sent (or edited) its answer: the voice may speak it, unless someone
@@ -614,8 +637,11 @@ class MatrixRTCService:
     async def _join_steps(self, call: Call) -> None:
         service = await self._discover_service()
         self._check_live(call)
-        if call.controller not in await self._refresh_joined(call.room_id):
+        joined_now = await self._refresh_joined(call.room_id)
+        if call.controller not in joined_now:
             raise CallError("the user who answered is no longer in this room")
+        # The session's prior membership is the room as it is now, not whoever happens to be in the call first.
+        call.prior_members = {u for u in joined_now if u != self.me[0]}
         self._check_live(call)
         user, device = self.me
         call.mode = await self._mode_for(call)
@@ -669,11 +695,6 @@ class MatrixRTCService:
         self._spawn(call, self._refresh_membership(call, content, state_key))
         if call.delay_id:
             self._spawn(call, self._restart_delayed_leave(call))
-        resolve = getattr(self.host, "_rtc_handoff_room", None)
-        if callable(resolve):
-            with contextlib.suppress(Exception):
-                call.dm_room = await resolve(call.controller, call.room_id) or ""
-        self._check_live(call)
         call.state = "calling"
         await self._reconcile(call)
 
@@ -757,8 +778,9 @@ class MatrixRTCService:
                 return
 
     async def _send_key_to(self, call: Call, member: p.Membership) -> None:
-        if member.user_id not in self.joined.get(call.room_id, set()) or member.user_id == self.me[0]:
-            return  # media keys go to members joined to the call's room only
+        if member.user_id == self.me[0] or (member.user_id, member.device_id) not in {
+                (m.user_id, m.device_id) for m in self._participants(call)}:
+            return  # media keys go to the call's eligible participants only
         if call.state == "ended" or len(call.own_key) != p.MEDIA_KEY_BYTES:
             return  # never distribute an empty or wrong-length key
         crypto = getattr(self.client, "crypto", None)
@@ -805,7 +827,7 @@ class MatrixRTCService:
         except ConsumerTimeout:
             await self._end(call, "voice consumer stopped responding")
 
-    async def _device_trusted(self, user_id: str, device_id: str, device: Any = None) -> bool:
+    async def _device_trusted(self, user_id: str, device_id: str, device: Any = None, *, minimum: int = 0) -> bool:
         crypto = getattr(self.client, "crypto", None)
         if crypto is None:
             return False
@@ -816,6 +838,7 @@ class MatrixRTCService:
         required = TRUST_LEVELS.get(self.config.min_device_trust)
         if required is None:  # an unknown setting never weakens the check
             required = TRUST_LEVELS["cross_signed_tofu"]
+        required = max(required, minimum)
         try:
             trust = await crypto.resolve_trust(device)
         except Exception:
