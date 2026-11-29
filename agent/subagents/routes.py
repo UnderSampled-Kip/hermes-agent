@@ -114,8 +114,9 @@ _ROUTES_ABOUT_CHARS = 4_000
 def live_routes(config: Mapping[str, Any], parent_agent: Any) -> tuple[list[dict[str, Any]], str]:
     """``(routes, about)`` of the session's backend, read now: the names a task may take, each with the parameter that
     takes it, and the backend's own words on them (bounded)."""
-    from agent.delegation_backends import session_delegation_config
-    config = session_delegation_config(config, parent_agent)
+    from agent.delegation_backends import pinned_backend
+    if pinned := pinned_backend(parent_agent):
+        config = {**config, "backend": pinned}
     try:
         provider = _active_provider(config)
     except DelegationRouteError as exc:
