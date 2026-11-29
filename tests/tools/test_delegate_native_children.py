@@ -2,15 +2,17 @@
 ending its work go through the runtime's session, never Hermes' own loop."""
 import json
 import threading
+import time
 import types
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 import agent.agent_runtime as nr
-from agent.agent_runtime import Fate
+from agent.agent_runtime import Fate, released_runtime_count
 from agent.native_runtime_host import NativeRuntime
 from agent.interrupt_control import InterruptControlMixin
-from tools.delegate_tool import _register_subagent, _unregister_subagent, steer_subagent
+from tools.delegate_tool import _register_subagent, _unregister_subagent, delegate_task, steer_subagent
 from tools.delegate_tool_child_run import _merge_late_steer, _warn_child_budget
 from tools.delegate_tool_registry import _active_subagents_lock, _handle_control_action
 
@@ -21,6 +23,9 @@ class Runtime(NativeRuntime):
 
     def eligible(self, provider, requested_provider=""):
         return True
+
+    def pending_work(self, agent):
+        return self.session(agent).pending_work()
 
 
 class TurnSession:
@@ -142,3 +147,78 @@ def test_the_gateway_steer_fan_out_reaches_a_native_child():
     parent = types.SimpleNamespace(_active_children=[child], _active_children_lock=threading.Lock())
     assert GatewayBusySessionMixin._steer_active_subagents(parent, "use postgres") == 1
     assert child.native_session.taken == ["use postgres"]
+
+
+class WorkingSession:
+    """Native background work that runs until the child's session closes or ends by itself, as Claude's and Codex's do."""
+
+    def __init__(self, *work):
+        self.work, self.on_closed, self.stopped = work, None, False
+
+    def pending_work(self):
+        return self.work
+
+    def idle_seconds(self):
+        return 0.0
+
+    def release(self, on_closed):
+        self.on_closed = on_closed
+
+    def finish(self):
+        self.work = ()
+        self.on_closed()
+
+    def close(self):
+        self.stopped = bool(self.work)
+        self.work = ()
+
+
+def wait_for(predicate, what, timeout=5):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate():
+            return
+        time.sleep(0.005)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def run_child(session, interrupted=False):
+    parent = MagicMock(_delegate_depth=0, _session_db=None, model="test-model", interactive_mode=False)
+    child = MagicMock(model="test-model", session_prompt_tokens=0, session_completion_tokens=0, api_mode="fake_native",
+                      _agent_runtime_ref=Runtime(), native_session=session)
+    child.close.side_effect = session.close
+    child.run_conversation.return_value = {
+        "final_response": "Two workers are running; their results will follow.", "completed": not interrupted,
+        "interrupted": interrupted, "api_calls": 1, "messages": [],
+    }
+    with patch("run_agent.AIAgent", return_value=child):
+        entry, = json.loads(delegate_task(goal="g", parent_agent=parent))["results"]
+    return entry, child
+
+
+def test_a_final_releases_the_child_its_native_work_runs_on_and_the_child_closes_with_it():
+    session = WorkingSession("task-a", "task-b")
+    entry, child = run_child(session)
+    assert (entry["status"], entry["exit_reason"]) == ("completed", "completed")
+    assert entry["summary"] == "Two workers are running; their results will follow."
+    assert released_runtime_count() == 1 and not session.stopped
+    child.close.assert_not_called()
+    session.finish()
+    wait_for(lambda: child.close.called, "the child to close with its work")
+    assert released_runtime_count() == 0
+
+
+def test_a_child_with_no_native_work_left_closes_as_before():
+    session = WorkingSession()
+    entry, child = run_child(session)
+    assert (entry["status"], entry["exit_reason"]) == ("completed", "completed")
+    child.close.assert_called()
+    assert released_runtime_count() == 0
+
+
+def test_a_stopped_child_is_not_released_the_stop_ends_its_work():
+    session = WorkingSession("task-a")
+    entry, child = run_child(session, interrupted=True)
+    assert entry["status"] == "interrupted"
+    child.close.assert_called()
+    assert released_runtime_count() == 0

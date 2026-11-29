@@ -836,6 +836,7 @@ class _ChildRun:
     child_progress_cb: Any
     heartbeat: Any = None
     child_start: float = field(default_factory=time.monotonic)
+    final_out: bool = False  # the child's final reached the parent: ``close_child`` releases rather than closes
     worktree_info: Optional[dict[str, str]] = None
     child_task_id: str = ""
     parent_task_id: Optional[str] = None
@@ -1173,6 +1174,19 @@ class _ChildRun:
                     {"session_id": s.id, "command": redact_child_text(s.command, force=False)[:200], "exit_code": s.exit_code,
                      "output_tail": redact_child_text(_output_tail(s, len(s.output_buffer)), force=False)[-600:]} for s in unread]
 
+    def close_child(self) -> None:
+        """A final releases the child's runtime: its native work runs on, holding no worker, and the child closes with
+        it. Without a final (stopped, failed) the child closes now, which ends that work and reports it stopped."""
+        from agent.agent_runtime import SessionRef, release
+        child = self.child
+
+        def close() -> None:
+            _close_child(child, "Failed to close child agent after delegation")
+        if self.final_out:
+            release(child, report_to=SessionRef(self.parent_agent), on_closed=close)
+        else:
+            close()
+
     def emit_complete(self, result: dict[str, Any], entry: dict[str, Any], duration: float) -> None:
         """Fire ``subagent.complete`` with the per-branch observability payload (tokens, cost, files touched,
         tool-output tail); every field is optional and degrades gracefully on the client."""
@@ -1252,7 +1266,7 @@ class _ChildRun:
     def close_resources(self) -> None:
         """Close only after the worker exits; continuation stays blocked through the entire tail."""
         child = self.child
-        _close_child(child, "Failed to close child agent after delegation")
+        self.close_child()
         # The child's execute_code kernels live exactly as long as the child (pinned against the LRU
         # cap while it runs); dispose them here so they never squat the cap after the child is gone.
         with _quiet("Failed to dispose child execute_code kernels: %s"):

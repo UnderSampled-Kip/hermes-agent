@@ -467,6 +467,7 @@ def _run_single_child(
         entry = _build_result_entry(child, result, task_index, duration, schema)
         run.append_sibling_write_reminder(entry)
         run.account_background_processes(entry)
+        run.final_out = entry["status"] != "interrupted"
         run.emit_complete(result, entry, duration)
         return run.settle(run.attach_worktree(entry))
     except Exception as exc:
