@@ -10,8 +10,9 @@ import asyncio
 
 import pytest
 
-import hermes_state_runtime as rt
-from hermes_state import SessionDB
+from persistence import AuthorityRefusal
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from tests.gateway.test_matrix_rtc_call_room import ROOM, _matrix_adapter
 
 
@@ -27,21 +28,22 @@ def _rings(n):
 
 
 def _admit(db, epoch, request_id, payload):
-    return rt.admit_session_input(db, epoch=epoch, principal_id="human", session_id="s", request_id=request_id,
-                                  payload=payload)
+    record, _created = db.admissions.admit(epoch=epoch, principal_id="human", session_id="s", request_id=request_id,
+                                           payload=payload)
+    return record
 
 
 @pytest.fixture
 def store(tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("s", source="matrix")
-    return db, rt.begin_runtime_epoch(db, instance_id="test")
+    db = storage_handle(tmp_path)
+    seed_session(db, "s", source="matrix")
+    return db, db.runtime.begin_epoch(instance_id="test")  # closed by the imported close_storage_handles fixture
 
 
 def test_the_old_room_keyed_id_is_refused_for_the_next_ring(store):
     db, epoch = store
     _admit(db, epoch, "rtc-ring-" + ROOM, {"text": "call:ringing", "timestamp": 1})
-    with pytest.raises(rt.RuntimeStoreError, match="admission_conflict"):
+    with pytest.raises(AuthorityRefusal, match="admission_conflict"):
         _admit(db, epoch, "rtc-ring-" + ROOM, {"text": "call:ringing", "timestamp": 2})
 
 
@@ -52,7 +54,7 @@ def test_rings_in_one_room_get_their_own_ids_and_are_all_admitted(store):
     assert len(set(ids)) == 3 and all(i.startswith("rtc-ring-") and ROOM not in i for i in ids)
     assert all(t.text.startswith("[call_ringing] ") and "Alex is calling you now" in t.text for t in turns)
     for n, request_id in enumerate(ids):  # as the session admits them, each with its own payload
-        assert _admit(db, epoch, request_id, {"text": "call:ringing", "timestamp": n})["request_id"] == request_id
+        assert _admit(db, epoch, request_id, {"text": "call:ringing", "timestamp": n}).request_id == request_id
 
 
 @pytest.mark.asyncio

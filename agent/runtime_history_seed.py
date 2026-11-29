@@ -76,7 +76,7 @@ def _rows_after(db: Any, session_id: str, after_id: int | None = None) -> list[d
 
 
 def _observed_outside_turn(row: dict[str, Any]) -> bool:
-    """A message recorded outside any turn (``SessionDB.append_observed_message``, e.g. what was said on a call).
+    """A message recorded outside any turn (``messages.append_observed_message``, e.g. what was said on a call).
     No runtime's session took part in it, so it cannot make a native binding stale: the native session never had it
     to lose. It stays in Hermes' transcript (recall, a fresh session's seed)."""
     metadata = row.get("display_metadata")
@@ -96,7 +96,7 @@ def observed_after(db: Any, session_id: str, checkpoint: Any) -> list[dict[str, 
     if not isinstance(checkpoint, int) or isinstance(checkpoint, bool):
         return []
     out = []
-    for row in db.get_messages(session_id, after_id=checkpoint):
+    for row in _rows_after(db, session_id, checkpoint):
         if row.get("role") in {"user", "assistant"} and _observed_outside_turn(row) and str(row.get("content") or "").strip():
             out.append({"role": row["role"], "text": str(row["content"]), "id": row.get("id")})
     return out
