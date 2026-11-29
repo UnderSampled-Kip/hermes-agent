@@ -34,8 +34,8 @@ from utils import env_var_enabled
 from hermes_cli.commands import registered_command_key
 from hermes_cli.config import load_config_readonly
 from hermes_cli.config_env_routing import note_loaded_plugin_env
-from hermes_cli.middleware import VALID_MIDDLEWARE
-from hermes_cli.plugin_capabilities import plugin_capability_granted
+from hermes_cli.middleware import TURN_OUTPUT_ROUTE_MIDDLEWARE, VALID_MIDDLEWARE
+from hermes_cli.plugin_capabilities import TURN_OUTPUT_ROUTE_CAPABILITY, plugin_capability_granted
 from hermes_cli.relay_plugin_cutover import RELAY_PLUGINS_CONFIG_ENV, legacy_relay_plugin_keys
 # Sibling modules' names are re-exported here (origin) so plugins and tests keep one import path.
 from hermes_cli.plugins_manifest import (

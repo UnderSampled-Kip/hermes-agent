@@ -653,6 +653,7 @@ working but are **deprecated** in favor of the consent flow:
 | `gateway.platform_actions` | `allow_platform_actions` |
 | `llm.side_question` | — |
 | `conversation.cards` | — |
+| `gateway.turn_output_route` | `allow_turn_output_route` |
 
 A gate is open when *either* the capability is granted *or* the legacy key is
 set — existing configs keep working unchanged.

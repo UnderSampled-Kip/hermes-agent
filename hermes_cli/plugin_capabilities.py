@@ -26,6 +26,8 @@ class CapabilitySpec:
     description: str  # one-line risk description shown on the consent screen
 
 
+TURN_OUTPUT_ROUTE_CAPABILITY = "gateway.turn_output_route"
+
 # (id, legacy_path, description) — ONLY capabilities with an existing enforcing surface.
 _CAPABILITY_ROWS = (
     ("tools.override", ("allow_tool_override",),
@@ -55,7 +57,10 @@ _CAPABILITY_ROWS = (
      "was posted, never its text; the card renders in Desktop or as a system line)."),
     ("gateway.platform_actions", ("allow_platform_actions",),
      "Act on connected chat platforms as the gateway bot "
-     "(add reactions, rename threads) via ctx.platform_actions"))
+     "(add reactions, rename threads) via ctx.platform_actions"),
+    (TURN_OUTPUT_ROUTE_CAPABILITY, ("allow_turn_output_route",),
+     "Divert a bound conversation's completed commentary messages to a destination the plugin owns, "
+     "instead of the conversation's own chat (final replies are unaffected)"))
 CAPABILITY_REGISTRY: dict[str, CapabilitySpec] = {
     cid: CapabilitySpec(cid, path, desc) for cid, path, desc in _CAPABILITY_ROWS
 }
