@@ -10,10 +10,10 @@ requestUserInput behavior is NOT tested here.
 A runtime plugin's suite subclasses ``ClarifyBridge`` as ``Test...``, naming its route and bridge."""
 import json
 import threading
-import time
 
 import pytest
 
+from tests.waiting import wait_until
 from tools import clarify_gateway
 
 SK = "native-bridge-run"
@@ -75,10 +75,7 @@ class ClarifyBridge:
         box = {}
         thread = threading.Thread(target=lambda: box.update(self.run(agent, "call-" + self.name)))
         thread.start()
-        end = time.time() + 5
-        while time.time() < end and not any(isinstance(x, tuple) for x in log):
-            time.sleep(0.02)
-        rid = next((x[1] for x in log if isinstance(x, tuple)), None)
+        rid = wait_until(lambda: next((x[1] for x in log if isinstance(x, tuple)), None), what="the clarify ask")
         pending_during = clarify_gateway.get_pending(rid) if rid else None
         if action:
             action(rid)

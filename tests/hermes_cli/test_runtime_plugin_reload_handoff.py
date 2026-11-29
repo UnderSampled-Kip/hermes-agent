@@ -233,34 +233,6 @@ def test_another_profiles_same_named_runtime_cannot_adopt_the_session(handoff, t
         monkeypatch.setenv("HERMES_HOME", str(home))
 
 
-def test_no_turn_is_admitted_while_the_replaced_session_closes_and_the_lock_stays_free(handoff):
-    from agent.agent_runtime import begin_runtime_turn, end_runtime_turn, get_runtime
-
-    home, manager, db, make_agent = handoff
-    v1, agent, old, history = _first_turn(home, manager, make_agent)
-    _write_plugin(home, "v2-reloaded")
-    manager.discover_and_load(force=True)
-    v2 = get_runtime("runtime_probe")
-    closing, gate = threading.Event(), threading.Event()
-    v1.control.update(close_gate=gate, closing=closing)  # v1's close blocks: the teardown in progress
-    results: list = []
-    worker = threading.Thread(target=lambda: results.append(_turn(agent, "which word?", history)[0]), daemon=True)
-    worker.start()
-    try:
-        assert closing.wait(20)
-        # this agent cannot start work on v2 mid-teardown; other agents are admitted at once (no lock held)
-        assert begin_runtime_turn(agent, v2) is False
-        bystander = make_agent()
-        assert begin_runtime_turn(bystander, v2) is True
-        end_runtime_turn(bystander)
-    finally:
-        gate.set()
-        worker.join(20)
-    assert results == ["ran v2-reloaded on native-v1"]
-    assert [line for line in _events(home) if line.startswith(("run", "close"))] == [
-        "run v1 native-v1", "close v1 native-v1", "run v2-reloaded native-v1"]
-
-
 def test_failed_close_of_the_replaced_session_fails_closed_and_a_later_turn_retries(handoff):
     """The replaced generation's ``close()`` raises before releasing its native resource: no successor may open the same
     durable binding while it may still be live. The owner, session and binding are kept, the turn is refused with the

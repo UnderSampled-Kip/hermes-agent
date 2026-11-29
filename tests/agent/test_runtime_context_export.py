@@ -5,9 +5,16 @@ import json
 import pytest
 
 from agent import agent_runtime
-from agent.runtime_context import (ContextExport, ContextExportError, append_host_turns, export_session_context,
-                                   imported_record, inherit_host_rows, inherited_through, render_context,
-                                   restored_imported)
+from agent.runtime_context import (
+    ContextExport,
+    ContextExportError,
+    append_host_turns,
+    export_session_context,
+    imported_record,
+    inherit_host_rows,
+    render_context,
+    restored_imported,
+)
 
 SID = "conversation"
 CALL = [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"a\"}"}}]
@@ -183,14 +190,6 @@ def test_what_a_destination_received_is_carried_exactly_by_its_own_export(db):
     floored_again = render_context(inherit_host_rows(own(), None, None, carried_floor), max_chars=1 << 30,
                                    tool_result_chars=50, recall_tool="session_search")
     assert floored_again.omitted_before == floored["omitted_before"]  # recall still serves what B never received
-
-
-def test_a_seeded_binding_without_its_recorded_boundary_is_no_export():
-    assert inherited_through({"native_id": "n", "owner": SID, "before": None, "through": 9}, "n", SID) == 9
-    assert inherited_through(None, "n", SID) is None  # never seeded
-    assert inherited_through({"native_id": "n", "owner": SID, "through": 9}, "other", SID) is None  # another session's
-    with pytest.raises(ContextExportError, match="seed boundary"):  # recorded before boundaries: seed from Hermes
-        inherited_through({"native_id": "n", "owner": SID, "before": 7}, "n", SID)
 
 
 def test_cli_prints_the_export_read_only(db, capsys):

@@ -95,3 +95,14 @@ def test_yaml_false_means_off_but_empty_selector_does_not_fall_back():
     assert resolve_policy({"auto": False}, "claude_code").mode == "off"
     with pytest.raises(ValueError, match="must be native, hermes or off"):
         resolve_policy({"auto": "", "codex_app_server_auto": "hermes"}, "codex_app_server")
+
+
+def test_a_usage_less_turn_after_a_native_compaction_brakes_the_next_attempts():
+    """The compaction could not be priced, so automatic retries wait out the shared cooldown instead of running every turn."""
+    from agent.native_runtime_host import _usage_less_after_compaction
+    cooldowns = []
+    compressor = SimpleNamespace(update_from_response=lambda usage: None, note_usage_less_response=lambda: None,
+                                 _record_compression_failure_cooldown=lambda seconds, reason: cooldowns.append(seconds))
+    agent = SimpleNamespace(_native_compaction_awaiting_usage=True)
+    _usage_less_after_compaction(agent, compressor)
+    assert agent._native_compaction_awaiting_usage is False and len(cooldowns) == 1 and cooldowns[0] > 0

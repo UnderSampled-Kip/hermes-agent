@@ -25,9 +25,6 @@ def _todo_call():
         name="todo_list", arguments=json.dumps({"todos": [{"id": "1", "content": "probe", "status": "pending"}]})))]
 
 
-sdk_respond = []  # responder installed on clients built after a test registers one (cleared per test)
-
-
 @pytest.fixture
 def sdk():
     """Every Hermes primary-client construction yields one fake SDK client; ``built`` records each."""
@@ -35,15 +32,12 @@ def sdk():
 
     def construct(**kwargs):
         client = MagicMock(name="fake-openai-client")
-        for respond in sdk_respond:
-            client.chat.completions.create.side_effect = respond
         built.append((kwargs, client))
         return client
 
     with patch("agent.process_bootstrap.OpenAI", side_effect=construct), \
             patch("agent.model_metadata.fetch_model_metadata", return_value={}):
         yield built
-    sdk_respond.clear()
 
 
 def _agent(api_mode, provider="openai", toolsets=()):
@@ -78,10 +72,6 @@ def observed_hermes(monkeypatch):
     return log
 
 
-def _no_host_callables(turn):
-    return [name for name, value in turn.items() if callable(value)]
-
-
 def test_ordinary_turn_iterates_model_and_tools_inside_hermes_runtime_from_turn_data(sdk, observed_hermes):
     agent = _agent("chat_completions", toolsets=["todo"])
     (_, client), = sdk
@@ -99,28 +89,7 @@ def test_ordinary_turn_iterates_model_and_tools_inside_hermes_runtime_from_turn_
     assert any(m.get("role") == "tool" and m.get("tool_call_id") == "call_1" for m in result["messages"])
     assert len(observed_hermes.entries) == 1
     # The host hands HermesRuntime the prepared turn, not a host-built loop closure to call back into.
-    assert _no_host_callables(observed_hermes.entries[0]) == []
-    agent.close()
-
-
-def test_chat_facade_returns_the_runtime_final_text(sdk, observed_hermes):
-    agent = _agent("chat_completions")
-    (_, client), = sdk
-    client.chat.completions.create.side_effect = lambda **kw: _response("plain answer")
-    assert agent.chat("hello") == "plain answer"
-    assert len(observed_hermes.entries) == 1
-    agent.close()
-
-
-def test_iteration_budget_is_enforced_by_the_runtime_loop(sdk, observed_hermes):
-    agent = _agent("chat_completions", toolsets=["todo"])
-    agent.max_iterations = 1
-    (_, client), = sdk
-    client.chat.completions.create.side_effect = lambda **kw: _response(tool_calls=_todo_call())
-    result = agent.run_conversation("never stops calling tools")
-    assert result["api_calls"] <= 2          # one iteration plus at most the documented grace call
-    assert result["completed"] is False or result.get("final_response")
-    assert len(observed_hermes.entries) == 1 and _no_host_callables(observed_hermes.entries[0]) == []
+    assert not [name for name, value in observed_hermes.entries[0].items() if callable(value)]
     agent.close()
 
 

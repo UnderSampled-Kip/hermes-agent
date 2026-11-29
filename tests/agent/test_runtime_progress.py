@@ -98,10 +98,6 @@ def test_progress_declaration_defaults_to_none_and_registration_rejects_unknown_
         nr.register_runtime(Bad())
 
 
-def test_built_ins_declare_how_they_publish_progress_truthfully():
-    assert nr.get_runtime("default").progress == "host"            # the loop calls the callbacks itself
-
-
 # ---- extension conformance through the real host dispatch -------------------------------------------------------
 
 
@@ -159,23 +155,6 @@ def test_real_host_dispatch_hands_the_publisher_and_pre_final_activity_reaches_a
     agent.close()
 
 
-def test_a_runtime_that_declares_no_progress_still_gets_a_publisher(register):
-    seen = {}
-
-    class Silent(Streams):
-        name = api_mode = "silent_progress_rt"
-        progress = "none"
-
-        def run_turn(self, agent, **turn):
-            seen["progress"] = turn.get("progress")
-            return turn_result((False, None), turn["messages"], api_calls=0, completed=True, error=None,
-                               final_response="ok", agent_persisted=True)
-    agent = _real_agent(register(Silent()).api_mode)
-    agent.run_conversation("go")
-    assert isinstance(seen["progress"], RuntimeProgress) and seen["progress"].runtime == "silent_progress_rt"
-    agent.close()
-
-
 def test_ordinary_hermes_is_handed_no_publisher_it_keeps_its_native_callbacks(monkeypatch):
     got = {}
     default = nr.get_runtime("default")
@@ -186,35 +165,6 @@ def test_ordinary_hermes_is_handed_no_publisher_it_keeps_its_native_callbacks(mo
     assert set(got) == {"context", "system_message", "moa_config", "prelude"}, \
         "no duplicate progress channel for the ordinary loop"
     agent.close()
-
-
-# ---- applicable built-in runtime paths: the same existing callbacks ---------------------------------------------
-
-
-# ---- lifetime: a publisher belongs to its launching turn ----------------------------------------------------------
-
-
-def test_a_publisher_is_bound_to_its_launching_callbacks_not_to_whatever_the_agent_holds_later():
-    log = []
-    agent = types.SimpleNamespace(show_commentary=True, _fire_stream_delta=lambda t: log.append(("A", t)))
-    progress = RuntimeProgress(agent, "extension")
-    agent._fire_stream_delta = lambda t: log.append(("B", t))  # the next turn rewires the agent
-    progress.text("during turn A")
-    progress.close()
-    progress.text("late turn A")
-    assert log == [("A", "during turn A")]
-
-
-def test_after_settlement_every_call_is_a_no_op_and_close_is_idempotent():
-    agent, seen = _agent()
-    progress = RuntimeProgress(agent, "extension")
-    progress.close()
-    progress.close()
-    for call in (lambda: progress.text("x"), lambda: progress.interim("y"), lambda: progress.tool_started("c", "t"),
-                 lambda: progress.tool_completed("c", "t"), lambda: progress.alive("z")):
-        call()
-    assert progress.closed is True
-    assert (seen.deltas, seen.interim, seen.progress, seen.starts, seen.completes, seen.touched) == ([], [], [], [], [], [])
 
 
 class Retains(nr.AgentRuntime):

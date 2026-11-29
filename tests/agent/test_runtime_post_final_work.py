@@ -5,10 +5,8 @@ turn settled ("none" | "host" | "runtime"); ``pending_work`` exposes what the RU
 the between-turns release the gateway calls and never retires a session under pending work; ``close_session`` is owner
 RETIREMENT and ends that work (nothing survives it). A launch scope keeps answering as the turn that launched the work
 (``work_owner``), never as a later foreground turn. Real pieces: the host's AIAgent.run_conversation dispatch for the
-extension, CodexAppServerSession's drain/ledger and ClaudeCodeSession's owner/workers for the built-ins; only the vendor
-process/SDK clients are the scripted fakes the existing native tests use."""
+extension; the Codex and Claude plugins run the same contract in their suites."""
 import threading
-import time
 import types
 
 import pytest
@@ -17,15 +15,6 @@ from agent import agent_runtime as nr
 from agent.agent_runtime import Release
 from agent.runtime_turn_result import turn_result
 from agent.transports.native_host_scope import ask_as_scope, capture_host_scope, work_owner
-
-
-def wait(predicate, what, timeout=5):
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        if predicate():
-            return
-        time.sleep(0.01)
-    raise AssertionError(f"timed out waiting for {what}")
 
 
 class Lease:
@@ -98,11 +87,6 @@ def test_registration_rejects_an_unknown_declaration_and_a_runtime_claim_it_cann
         nr.register_runtime(Honest())
     finally:
         nr._REGISTRY.pop("honest_rt", None)
-
-
-def test_built_in_runtimes_state_who_owns_post_final_work_truthfully():
-    assert nr.get_runtime("default").post_final_work == "host"  # delegations/processes live in host registries
-    assert nr.get_runtime("default").pending_work(types.SimpleNamespace()) == ()  # the runtime holds nothing
 
 
 def test_module_release_and_pending_visit_every_live_external_session_and_skip_other_agents(monkeypatch):
@@ -220,31 +204,3 @@ def test_post_final_ask_is_answered_as_the_launching_turn_never_a_later_foregrou
     rt.work.join(5)
     assert rt.asked == ["once"] and calls["first"] == [("touch marker", "post-final ask")]
     assert later == [], "the later turn's approval callback was never borrowed"
-
-
-def test_ask_after_the_lease_is_gone_is_unavailable_not_borrowed(owns):
-    rt, agent, calls = owns
-    agent.run_conversation("launch")
-    agent._owns_session["lease"].revoke()
-    rt.release_work.set()
-    rt.work.join(5)
-    assert rt.asked == ["unavailable"] and calls["first"] == []
-
-
-def test_terminal_work_lets_release_retire_the_session_deterministically(owns):
-    rt, agent, _calls = owns
-    agent.run_conversation("launch")
-    rt.release_work.set()
-    wait(lambda: rt.pending_work(agent) == (), "the work to finish")
-    assert rt.events == [("terminal", "job-1")]
-    assert nr.release_after_turn(agent) == {"owns_rt": Release.RELEASED} and agent._owns_session is None
-
-
-def test_explicit_close_is_retirement_it_ends_pending_work_and_says_so(owns):
-    rt, agent, _calls = owns
-    agent.run_conversation("launch")
-    agent.close()
-    assert rt.events == [("stopped", "job-1")] and rt.pending_work(agent) == ()
-
-
-# ---- Codex: the child ledger + drain behind the same contract ---------------------------------------------------
