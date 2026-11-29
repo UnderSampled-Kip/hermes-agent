@@ -162,8 +162,9 @@ _ORCHESTRATOR_BLOCK = (
     "- Single-step mechanical work — do it directly.\n"
     "- Trivial tasks you can execute in one or two tool calls.\n"
     "- Re-delegating your entire assigned goal to one worker (that's just pass-through with no value added).\n\n"
-    "Coordinate your workers' results and synthesize them before reporting back to your parent. You are responsible "
-    "for the final summary, not your workers.\n\n"
+    "Your workers run in the background. What they say and their results reach you as messages, in your turn or by waking "
+    "you once it has ended, so end your turn when nothing else depends on them. Coordinate their results and synthesize "
+    "them for your parent. You are responsible for the final summary, not your workers.\n\n"
 )
 _LEAF_CHILDREN_NOTE = (
     "Your own children MUST be leaves (cannot delegate further) because they will reach the maximum nesting depth. "

@@ -162,7 +162,7 @@ def _persist_dispatch(record: dict[str, Any]) -> None:
         owner_started_at = None
     task_payload = {
         key: record.get(key)
-        for key in ("goal", "goals", "context", "toolsets", "role", "model", "is_batch", "task_indexes", "task_transcripts", "worker_ids", *_ROUTING_KEYS)
+        for key in ("goal", "goals", "context", "toolsets", "role", "model", "is_batch", "task_indexes", "task_transcripts", "worker_ids", "controller_worker", *_ROUTING_KEYS)
         if key in record}
     try:  # where the children's terminals started; lets recovery add a git-state hint
         task_payload["owner_cwd"] = os.getcwd()
@@ -315,7 +315,7 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str, 
             "model": task.get("model"), "is_batch": bool(task.get("is_batch")),
             "status": "unknown", "summary": None, "error": error, **diagnostics,
             **({"results": recovered_results} if recovered_results else {}),
-            **({"worker_ids": task["worker_ids"]} if task.get("worker_ids") else {}),
+            **({k: task[k] for k in ("worker_ids", "controller_worker") if task.get(k)}),
             "dispatched_at": row.dispatched_at, "completed_at": now,
             **{k: task[k] for k in _ROUTING_KEYS if task.get(k)}}
         result = {"status": "unknown", "summary": None, "error": event["error"], **diagnostics,
@@ -813,6 +813,7 @@ def _dispatch_admitted(
     progress_fn: Optional[Callable[[], tuple]], capacity_error: str, slot_key: Optional[str] = None,
     task_indexes: Optional[list[int]] = None,
     task_transcripts: Optional[dict[str, str]] = None, worker_ids: Optional[list[str]] = None,
+    controller_worker: Optional[str] = None,
 ) -> dict[str, Any]:
     """Shared dispatch core for single (``goals is None``) and batch units. Capacity check +
     record insert happen under ONE lock hold so concurrent dispatches can't both pass the check
@@ -837,6 +838,7 @@ def _dispatch_admitted(
         "slot_key": slot_key or delegation_id,
         **({"task_transcripts": dict(task_transcripts)} if task_transcripts else {}),
         **({"worker_ids": list(worker_ids)} if worker_ids else {}),
+        **({"controller_worker": controller_worker} if controller_worker else {}),
         # Which of the call's ``goals`` this unit runs (None = all of them).
         **({"task_indexes": list(task_indexes)} if task_indexes is not None else {}),
         # The one stale-monitor thread serves every profile and starts with an empty Context;
@@ -950,6 +952,7 @@ def dispatch_async_delegation_batch(
     progress_fn: Optional[Callable[[], tuple]] = None, slot_key: Optional[str] = None,
     task_indexes: Optional[list[int]] = None,
     task_transcripts: Optional[dict[str, str]] = None, worker_ids: Optional[list[str]] = None,
+    controller_worker: Optional[str] = None,
 ) -> dict[str, Any]:
     """Dispatch a fan-out unit (a whole batch, or one ``group`` of a delegate_task call) as ONE
     background unit: ``runner`` runs its tasks and returns the combined ``{"results": [...],
@@ -968,6 +971,7 @@ def dispatch_async_delegation_batch(
         origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
         interrupt_fn=interrupt_fn, max_async_children=max_async_children, progress_fn=progress_fn, slot_key=slot_key,
         task_indexes=task_indexes, task_transcripts=task_transcripts, worker_ids=worker_ids,
+        controller_worker=controller_worker,
         capacity_error=(
             f"Async delegation capacity reached ({max_async_children} running). Wait for one to finish "
             "(its result will re-enter the chat), or raise delegation.max_concurrent_children in "
@@ -1073,6 +1077,7 @@ def completion_event(record: dict[str, Any], result: dict[str, Any], status: str
         "origin_ui_session_id": record.get("origin_ui_session_id", ""),
         "origin_session_id": record.get("origin_session_id", ""),
         "parent_session_id": record.get("parent_session_id"),
+        **({"controller_worker": record["controller_worker"]} if record.get("controller_worker") else {}),
         "goal": record.get("goal", ""), **({"goals": record.get("goals")} if is_batch else {}),
         "context": record.get("context"), "toolsets": record.get("toolsets"), "role": record.get("role"),
         "model": record.get("model") if is_batch else (result.get("model") or record.get("model")),
@@ -1142,6 +1147,7 @@ def push_task_failure_notice(delegation_id: str, entry: dict[str, Any], *, n_tas
         "origin_ui_session_id": snapshot.get("origin_ui_session_id", ""),
         "origin_session_id": snapshot.get("origin_session_id", ""),
         "parent_session_id": snapshot.get("parent_session_id"),
+        **({"controller_worker": snapshot["controller_worker"]} if snapshot.get("controller_worker") else {}),
         "goal": snapshot.get("goal", ""), "goals": snapshot.get("goals"), "context": snapshot.get("context"),
         "toolsets": snapshot.get("toolsets"), "role": snapshot.get("role"), "model": snapshot.get("model"),
         "status": "running", "dispatched_at": snapshot.get("dispatched_at") or time.time(), "completed_at": time.time(),

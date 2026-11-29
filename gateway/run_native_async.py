@@ -82,7 +82,8 @@ async def _deliver_group(runner: Any, group: list[dict]) -> Optional[bool]:
     parent = str(first.get("parent_session_id") or "")
     if parent and await runner._classify_completion_target(parent, str(first.get("session_key") or "")) == "terminal":
         return None  # /new or similar: the next conversation is not the one that asked
-    return await runner._inject_watch_notification("\n\n".join(evt["text"] for evt in group), first)
+    from tools.process_registry_notifications import format_process_notification
+    return await runner._inject_watch_notification("\n\n".join(map(format_process_notification, group)), first)
 
 
 async def close_released_and_flush(runner: Any) -> None:

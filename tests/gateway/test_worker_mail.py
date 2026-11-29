@@ -108,6 +108,12 @@ def test_graceful_stop_flushes_what_the_window_still_holds(world):
     assert world.q.empty()
 
 
+def test_mail_handed_up_says_which_worker_it_was_for(world):
+    world.q.put({**mail("late word"), "meant_for": "sa-3-cccc"})
+    world.tick()
+    assert "sa-3-cccc" in texts(world)[0] and "late word" in texts(world)[0]
+
+
 def test_cli_and_tui_drains_read_the_same_event_as_verbatim_text():
     assert format_process_notification(mail("found it")) == "[WORKER sa-0-aaaa]\nfound it"
 

@@ -1655,10 +1655,12 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         await asyncio.sleep(3)  # let platforms finish connecting
         from gateway.run_native_async import deliver_worker_mail
         from tools.async_delegation import ORPHAN_SWEEP_INTERVAL_S
+        from tools.delegate_mail import flush_worker_events
         from tools.process_registry import process_registry as _pr
         last_orphan_sweep = None
         while self._running:
             with _log_suppressed(logging.DEBUG, "Async delegation watcher error: %s"):
+                await asyncio.to_thread(flush_worker_events, _pr.completion_queue)
                 # Completions whose owner process died while this gateway runs (#97202).
                 if last_orphan_sweep is None or time.monotonic() - last_orphan_sweep >= ORPHAN_SWEEP_INTERVAL_S:
                     last_orphan_sweep = time.monotonic()

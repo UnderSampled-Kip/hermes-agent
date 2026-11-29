@@ -750,6 +750,8 @@ def _build_result_entry(
 
     # A steer queued after the final assistant turn had no tool batch to land
     # in; name it so the parent sees it was MISSED rather than silently absorbed.
+    if result.get("pending_external"):
+        entry["pending_external"] = result["pending_external"]
     _missed_steer = result.get("pending_steer")
     if isinstance(_missed_steer, str) and _missed_steer.strip():
         entry["missed_steer"] = _missed_steer
@@ -839,6 +841,7 @@ class _ChildRun:
     heartbeat: Any = None
     child_start: float = field(default_factory=time.monotonic)
     final_out: bool = False  # the child's final reached the parent: ``close_child`` releases rather than closes
+    unread: bool = False  # its turn ended with text it never read: the child stays until it has
     worktree_info: Optional[dict[str, str]] = None
     child_task_id: str = ""
     parent_task_id: Optional[str] = None
@@ -1200,7 +1203,7 @@ class _ChildRun:
         def close() -> None:
             _close_child(child, "Failed to close child agent after delegation")
         if self.final_out:
-            park(child, self.parent_agent, close)
+            park(child, self.parent_agent, close, unread=self.unread)
         else:
             close()
 

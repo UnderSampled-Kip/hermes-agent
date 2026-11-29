@@ -37,6 +37,7 @@ _MAIL_PREVIEW_CHARS = 200
 _LISTED = 20
 _LIST_SCANNED = 200
 _RETENTION_SECONDS = 30 * 24 * 3600.0
+_WOKEN_NOTE = "[host note: this is not from your controller: your own workers reported, so you were woken to read it.]"
 # A delegated child's continuation inherits the _delegate_from naming its parent, so the stock chain walk (which skips
 # every delegated row) stops at the first segment. Only a marker naming the immediate parent is a new delegation.
 _NEXT_SEGMENT_SQL = (
@@ -95,6 +96,7 @@ _WORKERS_DDL = """
 CREATE TABLE IF NOT EXISTS delegation_workers (
     worker_id TEXT PRIMARY KEY,
     owner_session_id TEXT NOT NULL,
+    controller_worker TEXT,
     session_id TEXT NOT NULL,
     state TEXT NOT NULL,
     turn INTEGER NOT NULL DEFAULT 1,
@@ -109,6 +111,7 @@ CREATE TABLE IF NOT EXISTS delegation_workers (
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_delegation_workers_owner ON delegation_workers(owner_session_id, state);
+CREATE INDEX IF NOT EXISTS idx_delegation_workers_controller ON delegation_workers(controller_worker, state);
 """
 
 
@@ -161,14 +164,21 @@ def _tracked(parent_agent: Any) -> bool:
     joined in its turn and reserved through its owner."""
     from agent.runtime_session_store import RuntimeSessionStore, is_worker_process
     db, session_id = getattr(parent_agent, "_session_db", None), getattr(parent_agent, "session_id", None)
-    return (isinstance(session_id, str) and bool(session_id) and isinstance(getattr(db, "db_path", None), (str, Path))
-            and not is_worker_process() and not isinstance(db, RuntimeSessionStore))
+    # The agent's store is a storage interface handle now (no ``db_path``): any real, writable one tracks.
+    return (isinstance(session_id, str) and bool(session_id) and db is not None
+            and not getattr(db, "read_only", False) and not is_worker_process()
+            and not isinstance(db, RuntimeSessionStore))
 
 
 def _route_label(child: Any) -> Optional[str]:
     route = getattr(child, "_delegate_route", None)
     label = route.get("label") if isinstance(route, dict) else None
     return label or (str(getattr(child, "model", "") or "") or None)
+
+
+def _transcript_of(child: Any) -> Optional[str]:
+    path = getattr(child, "_live_transcript_path", None)
+    return path if isinstance(path, str) else None
 
 
 def open_workers(children: list[tuple], parent_agent: Any) -> None:
@@ -184,10 +194,11 @@ def open_workers(children: list[tuple], parent_agent: Any) -> None:
                 continue
             child._delegate_worker_id, child._delegate_worker_turn, child._delegate_owner_session = worker_id, 1, owner
             conn.execute(
-                f"INSERT OR REPLACE INTO delegation_workers ({_COLUMNS}, created_at, updated_at) "
-                "VALUES (?, ?, ?, 'running', 1, NULL, NULL, ?, ?, '[]', ?, ?, ?, ?)",
-                (worker_id, owner, str(child.session_id), getattr(child, "_live_transcript_path", None),
-                 json.dumps({**{k: v for k, v in spec.items() if k != "route"}, "route_label": _route_label(child)}), pid, started, now, now))
+                f"INSERT OR REPLACE INTO delegation_workers ({_COLUMNS}, controller_worker, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'running', 1, NULL, NULL, ?, ?, '[]', ?, ?, ?, ?, ?)",
+                (worker_id, owner, str(child.session_id), _transcript_of(child),
+                 json.dumps({**{k: v for k, v in spec.items() if k != "route"}, "route_label": _route_label(child)}),
+                 pid, started, worker_id_of(parent_agent), now, now))
     _prune()
 
 
@@ -207,6 +218,7 @@ class _Parked:
     child: Any
     parent_agent: Any
     close: Callable[[], None]
+    unread: bool = False  # its last turn ended with text it never read, on its way round again
     session_closed: bool = False
     closing: bool = False
 
@@ -223,9 +235,9 @@ def process_stopping() -> None:
     _stopping = True
 
 
-def park(child: Any, parent_agent: Any, close: Callable[[], None]) -> None:
-    """The final went out. Never blocks: with nothing running the child closes now, otherwise when its work ends. A
-    silence is reported to the controller, in its turn or through its mailbox."""
+def park(child: Any, parent_agent: Any, close: Callable[[], None], *, unread: bool = False) -> None:
+    """The final went out. Never blocks: with nothing running the child closes now, otherwise when its work ends, its
+    own workers' included. A silence is reported to the controller, in its turn or through its mailbox."""
     from agent.agent_runtime import SessionRef, release
     from tools.delegate_mail import post
     report_to = SessionRef(parent_agent, start_turn=lambda text, _external: post(child, text, about="silent"))
@@ -233,7 +245,7 @@ def park(child: Any, parent_agent: Any, close: Callable[[], None]) -> None:
     if worker_id is None:
         release(child, report_to=report_to, on_closed=close)
         return
-    entry = _Parked(child, parent_agent, close)
+    entry = _Parked(child, parent_agent, close, unread=unread)
     with _parked_lock:
         _parked[worker_id] = entry
 
@@ -243,10 +255,23 @@ def park(child: Any, parent_agent: Any, close: Callable[[], None]) -> None:
     release(child, report_to=report_to, on_closed=session_closed)
 
 
+def _controlled(worker_id: str) -> list[str]:
+    """Its own workers that still have work, or a parked child that could yet speak to it."""
+    return [row[0] for row in _read("SELECT worker_id FROM delegation_workers WHERE controller_worker=? "
+                                    "AND state IN ('running', 'draining')", (worker_id,))]
+
+
+def _awaits_final(session_id: str) -> bool:
+    return bool(_read("SELECT 1 FROM async_delegations WHERE parent_session_id=? AND delivery_state='pending' LIMIT 1",
+                      (session_id,)))
+
+
 def _close_if_done(worker_id: str, entry: _Parked) -> None:
-    """Close the child and only then free the row: only now may a reply start the next writer."""
+    """Close the child and only then free the row: only now may a reply start the next writer. A worker that controls
+    others stays for them: their finals wake this same child."""
     with _parked_lock:
-        if _parked.get(worker_id) is not entry or not entry.session_closed or entry.closing:
+        if (_parked.get(worker_id) is not entry or not entry.session_closed or entry.closing or entry.unread
+                or _controlled(worker_id) or _awaits_final(str(entry.child.session_id))):
             return
         entry.closing = True
     entry.child._delegate_closed = True
@@ -257,6 +282,68 @@ def _close_if_done(worker_id: str, entry: _Parked) -> None:
             return
         _write("UPDATE delegation_workers SET state='idle', owner_pid=NULL, owner_started_at=NULL, updated_at=? "
                "WHERE worker_id=? AND state='draining'", (time.time(), worker_id))
+    _recheck_controller(worker_id)
+
+
+def _recheck_controller(worker_id: str) -> None:
+    """A worker that stopped running may be the last thing its parked controller was staying for."""
+    rows = _read("SELECT controller_worker FROM delegation_workers WHERE worker_id=?", (worker_id,))
+    controller = rows[0][0] if rows else None
+    with _parked_lock:
+        entry = _parked.get(controller) if controller else None
+    if entry is not None:
+        _close_if_done(controller, entry)
+
+
+def live_agent(worker_id: str) -> Any:
+    """The worker's agent in this process, running or parked; None when it has no process."""
+    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+    with _active_subagents_lock:
+        record = _active_subagents.get(worker_id)
+    with _parked_lock:
+        entry = _parked.get(worker_id)
+    return record.get("agent") if record else entry.child if entry else None
+
+
+def controller_ref(worker_id: str) -> Any:
+    """Where a message to this worker goes: its running turn, else a new turn on its live child."""
+    from agent.agent_runtime import SessionRef
+    return SessionRef(live_agent(worker_id), start_turn=lambda text, _external: _wake(worker_id, text))
+
+
+def next_controller(worker_id: str) -> Optional[tuple[Optional[str]]]:
+    """After a missed delivery: None while the worker can still take it, or ``(whoever controls it,)``, whose own entry
+    may be None for a controller at the root."""
+    worker = get_worker(worker_id)
+    if worker is not None and worker.state in ("running", "draining"):
+        return None
+    rows = _read("SELECT controller_worker FROM delegation_workers WHERE worker_id=?", (worker_id,))
+    return (rows[0][0] if rows else None,)
+
+
+def _wake(worker_id: str, text: str) -> bool:
+    """A new turn on a parked child for what its own workers said. On its own thread: a capacity fallback runs a turn
+    inline, and a surface's tick must not wait for that."""
+    from agent.memory_provider import spawn_context_thread
+    worker = get_worker(worker_id)
+    with _parked_lock:
+        entry = _parked.get(worker_id)
+    if worker is None or entry is None:
+        return False
+    text = f"{_WOKEN_NOTE}\n\n{text}"
+    mail = _append_mail(worker, {**_mail_item(worker.turn + 1, text, "queued"), "resume": True})
+    won, taken = _claim(worker, mail)
+    if not won:
+        return False
+
+    def turn() -> None:
+        try:
+            _continue_live(worker, taken, text, taken.parent_agent, True)
+        except Exception:
+            logger.warning("waking worker %s failed", worker_id, exc_info=True)
+            _release(worker, mail, taken)
+    spawn_context_thread(turn, name=f"worker-wake-{worker_id}").start()  # the tick delivers in the worker's own context
+    return True
 
 
 def _settled_mail(mail: list[dict[str, Any]], turn: int, missed: Any) -> list[dict[str, Any]]:
@@ -277,12 +364,16 @@ def worker_id_of(child: Any) -> Optional[str]:
 
 
 def settle_worker(child: Any, entry: dict[str, Any]) -> None:
-    """The turn is over and its child closed: only now may a reply start the next writer. Stamps the entry with what the
-    parent needs to reply. A child a timed-out worker thread still owns settles when that thread lets go."""
+    """The turn is over and its child closed or parked: only now may a reply start the next writer. Stamps the entry
+    with what the parent needs to reply. A child a timed-out worker thread still owns settles when that thread lets go."""
+    from tools.delegate_mail import go_around
     worker_id = worker_id_of(child)
     if not worker_id:
         return
     entry.update(subagent_id=worker_id)
+    unread = entry.pop("pending_external", None)
+    if unread:
+        go_around(child, unread)
     unwinding = getattr(child, "_delegate_unwinding", None)
     if unwinding is not None and not unwinding.done():
         unwinding.add_done_callback(lambda _done: _record_settled(child, entry))
@@ -310,7 +401,9 @@ def _record_settled(child: Any, entry: dict[str, Any]) -> None:
             "WHERE worker_id=? AND turn=?",  # a turn long since reported lost never overwrites the one after it
             (settled, _outcome(entry), summary[:_SUMMARY_CHARS], json.dumps(spec),
              json.dumps(_settled_mail(mail, turn, entry.get("missed_steer"))),
-             getattr(child, "_live_transcript_path", None), time.time(), worker_id, child._delegate_worker_turn))
+             _transcript_of(child), time.time(), worker_id, child._delegate_worker_turn))
+    if settled == "idle":
+        _recheck_controller(worker_id)
 
 
 def reconcile_workers(alive: Any) -> int:
@@ -353,6 +446,7 @@ def _claim(worker: Worker, mail: list[dict[str, Any]]) -> tuple[bool, Optional[_
             (json.dumps(mail), pid, started, time.time(), worker.worker_id, worker.state, worker.turn)) == 1
         if won and entry is not None:
             del _parked[worker.worker_id]
+            entry.unread = False
     return won, entry if won else None
 
 
@@ -450,15 +544,14 @@ def _compression_tip(session_id: str) -> Optional[str]:
 def _continue_live(worker: Worker, entry: _Parked, text: str, parent_agent: Any, background: bool) -> str:
     """The next turn on the child that is still here, and its session if that is still open: the turn takes it back from
     its release. The batch it last ran on keeps its origin and its live transcript."""
-    from hermes_state_registry import acquire, release_or_close
+    from persistence.conversation.messages import ConversationRequest
+    from persistence_assembly import open_persistence, profile_scope
     from tools.delegate_tool_child_run import _attach_child
     from tools.delegate_tool_dispatch import _run_batch
     child, batch = entry.child, entry.child._delegate_batch
-    db = acquire(parent_agent._session_db.db_path)
-    try:
-        child._delegate_history = db.get_messages_as_conversation(str(child.session_id), repair_alternation=True)
-    finally:
-        release_or_close(db)
+    with open_persistence(profile_scope()) as store:
+        child._delegate_history = [m.as_openai_message() for m in store.messages.read_conversation(
+            str(child.session_id), ConversationRequest(repair_alternation=True))]
     child._delegate_worker_turn = worker.turn + 1
     task = {"goal": _resume_message(worker, text)}
     index = next(i for i, _task, built in batch.children if built is child)
@@ -485,9 +578,7 @@ def _start_turn(worker: Worker, text: str, parent_agent: Any, background: bool) 
     route, err = _resolve_route(spec, parent_agent)
     if err:
         return None, err
-    store_cm = open_persistence(profile_scope())  # never the parent's own handle: a gateway wraps it async
-    store = store_cm.__enter__()
-    try:
+    with open_persistence(profile_scope()) as store:  # never the parent's own handle: a gateway wraps it async
         session_id = _compression_tip(worker.session_id)
         history = ([m.as_openai_message() for m in store.messages.read_conversation(
             session_id, ConversationRequest(repair_alternation=True))] if session_id else None)
@@ -512,8 +603,6 @@ def _start_turn(worker: Worker, text: str, parent_agent: Any, background: bool) 
             return None, err
         child = children[0][2]
         store.sessions.reopen(session_id)  # its close() ended it; the rebuilt child's close() ends it again
-    finally:
-        store_cm.__exit__(None, None, None)
     child._delegate_worker_id, child._delegate_worker_turn = worker.worker_id, worker.turn + 1
     child._delegate_owner_session = worker.owner_session_id
     child._delegate_history = history
@@ -598,23 +687,29 @@ def _message(worker_id: str, text: Optional[str], parent_agent: Any, background:
                       ensure_ascii=False)
 
 
-def _stop_parked(worker_id: str) -> bool:
-    """End what a draining worker still runs. Its work reports itself stopped, and the child then closes as usual."""
+def _stop_tree(worker_id: str) -> None:
+    """Stop this worker and what it controls: a running turn at its next boundary; a draining worker's work reports
+    itself stopped, and its child then closes as usual."""
     from agent.agent_runtime import stop_released
+    from tools.delegate_tool_registry import interrupt_subagent
+    for below in _controlled(worker_id):
+        _stop_tree(below)
+    interrupt_subagent(worker_id)
     with _parked_lock:
         entry = _parked.get(worker_id)
-    if entry is None:
-        return False
-    stop_released(entry.child)
-    return True
+    if entry is not None:
+        stop_released(entry.child)
 
 
 def _stop(worker_id: str, parent_agent: Any) -> str:
     worker = _ownable(worker_id, parent_agent) if _tracked(parent_agent) else None
     if worker is None or worker.state != "draining":
+        if worker is not None:
+            for below in _controlled(worker_id):
+                _stop_tree(below)
         from tools.delegate_tool_registry import _handle_control_action
         return _handle_control_action("stop", worker_id, None, parent_agent)
-    _stop_parked(worker_id)
+    _stop_tree(worker_id)
     return json.dumps({"subagent_id": worker_id, "state": get_worker(worker_id).state, "status": "stopped"})
 
 
@@ -623,10 +718,7 @@ def _close(worker_id: str, parent_agent: Any) -> str:
     if worker is None:
         return tool_error(f"No worker '{worker_id}' in this conversation. Use action='list'.")
     _write("UPDATE delegation_workers SET state='closed', updated_at=? WHERE worker_id=?", (time.time(), worker_id))
-    if worker.state == "running":
-        from tools.delegate_tool_registry import interrupt_subagent
-        interrupt_subagent(worker_id)
-    _stop_parked(worker_id)
+    _stop_tree(worker_id)
     return json.dumps({"subagent_id": worker_id, "state": "closed"})
 
 

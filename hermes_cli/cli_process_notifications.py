@@ -43,10 +43,12 @@ class CLIProcessNotificationsMixin:
             return
         from tools.process_registry import process_registry
         from tools.async_delegation import claim_event_delivery, complete_event_delivery
+        from tools.delegate_mail import flush_worker_events
         from tools.process_registry_notifications import (
             HEARTBEAT_DISPLAY_KIND, ProcessNotificationBatch, TimelineNotification, group_process_notifications,
             heartbeat_display_text)
 
+        flush_worker_events(process_registry.completion_queue)
         claimed = []
         for event, text in process_registry.drain_notifications(
             session_key=getattr(self, "session_id", "") or "", owns_event=self._owns_process_notification,

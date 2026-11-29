@@ -831,6 +831,7 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
     path tools/kanban_tools.py documents for platform="tui" rows (issue #59890).
     """
     from tools import async_delegation
+    from tools.delegate_mail import flush_worker_events
     from tools.process_registry import process_registry
     from tools.process_registry_awaiting import release as release_in_flight, take_ready
     from tui_gateway import notification_park
@@ -842,6 +843,7 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
         sid, session, events, emitted, process_registry, format_process_notification, deferred)
     last_kanban_poll = last_loop_poll = 0.0
     while not stop_event.is_set() and not session.get("_finalized"):
+        flush_worker_events(queue)
         now = time.monotonic()
         # Completions whose owner process died after this one started (#97202); throttled per profile home.
         async_delegation.maybe_sweep_orphaned_completions(queue)

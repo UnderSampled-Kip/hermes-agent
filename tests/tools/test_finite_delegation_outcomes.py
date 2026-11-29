@@ -79,6 +79,7 @@ class _Child:
 
 @pytest.fixture
 def harness(monkeypatch, tmp_path):
+    monkeypatch.setattr("tools.delegate_tool_config._get_independent_completions", lambda: False)  # one event per call
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
     tokens = [(v, v.set(sc._UNSET)) for v in sc._VAR_MAP.values()]

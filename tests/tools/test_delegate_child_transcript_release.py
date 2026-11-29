@@ -85,6 +85,7 @@ def _fake_child(messages):
     child = MagicMock()
     child._credential_pool = None
     child._delegate_role = "leaf"
+    child._agent_runtime_ref = None  # no runtime owns it: a MagicMock would read as one with pending work
     child.session_estimated_cost_usd = 0.0123
     child.session_cost_status = "estimated"
     child.session_id = "child-sess"

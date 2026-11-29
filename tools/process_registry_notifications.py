@@ -551,6 +551,9 @@ def _completion_status(evt: dict) -> str:
 
 def format_process_notification(evt: dict) -> str | None:
     """Format a completion_queue event into an ``[IMPORTANT: ...]`` message."""
+    if evt.get("meant_for"):
+        return (f"[This was for your worker {evt['meant_for']}, which has no running process. Pass on what it needs with "
+                f"action='message'.]\n{format_process_notification({**evt, 'meant_for': None})}")
     evt_type = evt.get("type", "completion")
     # watch_disabled and overflow events carry their own human-readable `message`;
     # otherwise overflow events would fall through to the completion formatter as a

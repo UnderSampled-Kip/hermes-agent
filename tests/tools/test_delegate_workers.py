@@ -13,9 +13,11 @@ import agent.agent_runtime as agent_runtime
 import tools.async_delegation as ledger
 import tools.delegate_tool_registry as registry
 import tools.delegate_worker as workers
+from tools.delegate_mail import flush_worker_events
 from tools.delegate_tool import delegate_task
 from tools.process_registry import process_registry
 from tools.process_registry_notifications import format_process_notification
+from tools.registry import registry as tool_registry
 
 
 class ScriptedRuntime(agent_runtime.AgentRuntime):
@@ -35,6 +37,12 @@ class ScriptedRuntime(agent_runtime.AgentRuntime):
 
     def release(self, agent, on_closed):
         agent.on_closed = on_closed
+
+    def send(self, agent, text, *, external=False):
+        if external and agent.turn_running:
+            agent.heard.append(text)
+            return agent_runtime.Fate.QUEUED
+        return agent_runtime.Fate.MISSED
 
     def close_session(self, agent):
         agent.stopped.extend(agent.pending)
@@ -65,6 +73,9 @@ class ScriptedAgent:
         self.api_calls, self.closed, self.steers, self.last_activity = 0, False, [], time.time()
         self.interim_assistant_callback, self._native_background_publish = None, None
         self._scripted_session, self.pending, self.stopped, self.on_closed, self.silent_for = object(), [], [], None, 0.0
+        self.turn_running, self.heard = False, []
+        self._session_db, self._active_children, self._active_children_lock = self.db, [], threading.Lock()
+        self.prefill_messages, self.request_overrides, self.api_key, self.disabled_toolsets = None, {}, "k", []
         self.db.create_session(self.session_id, "subagent", model=self.model, parent_session_id=self._parent_session_id)
         world.built.append(self)
 
@@ -104,9 +115,11 @@ class ScriptedAgent:
         world = self.world
         self._scripted_session = self._scripted_session or object()
         assert agent_runtime.begin_runtime_turn(self, agent_runtime.get_runtime("scripted")), "a second writer"
+        self._interrupt_requested, self.turn_running = False, True
         try:
             return self._scripted_turn(user_message, task_id, conversation_history)
         finally:
+            self.turn_running = False
             agent_runtime.end_runtime_turn(self)
 
     def _scripted_turn(self, user_message, task_id, conversation_history):
@@ -188,6 +201,13 @@ class World:
                 return mail
         return []
 
+    def finals(self, count):
+        out, deadline = [], time.time() + 10
+        while len(out) < count and time.time() < deadline:
+            out += [e["results"][0]["summary"] for e in self.events(block=False) if "results" in e]
+            time.sleep(0.01)
+        return out
+
     def worker(self, sid):
         return next(w for w in self.act("list")["workers"] if w["subagent_id"] == sid)
 
@@ -228,7 +248,8 @@ def one(shared_db, monkeypatch):
     w.creds = {"provider": "anthropic", "base_url": "https://api.example/v1", "api_key": "secret-key", "api_mode": "x",
                "model": "route-model"}
     with patch("run_agent.AIAgent", ScriptedAgent), \
-            patch("tools.delegate_tool._load_config", return_value={"max_iterations": 9}), \
+            patch("tools.delegate_tool._load_config", return_value={"max_iterations": 9, "max_spawn_depth": 3}), \
+            patch("tools.delegate_tool._get_max_spawn_depth", return_value=3), \
             patch("tools.delegate_tool._resolve_delegation_credentials",
                   side_effect=lambda cfg, parent: {**w.creds, **({"model": cfg["model"]} if cfg.get("model") else {})}), \
             patch("tools.delegate_tool._resolve_child_runtime", side_effect=lambda *a, **k: {
@@ -529,7 +550,7 @@ def test_a_native_background_result_goes_up_to_the_controller(one):
             {"kind": "agent_task", "task_id": "t-7", "text": "ran the suite: 3 failed", "task_status": "completed"}))
         return "launched it"
     one.spawn(launching)
-    said = [e for e in one.events() if e.get("type") == "worker_message"]
+    said = one.said()
     assert published == [True]
     assert "t-7" in said[0]["text"] and said[0]["text"].endswith("ran the suite: 3 failed")
 
@@ -544,11 +565,19 @@ def test_secrets_are_scrubbed_from_commentary_as_from_finals(one):
     assert said and "a" * 40 not in said[0]["text"]
 
 
+def test_a_child_that_is_no_worker_has_no_mailbox(one):
+    """An internal caller's explicit route (/review): the person watching it reads it, and its model is not woken."""
+    one.script.append(lambda child, _m: "done" if child.interim_assistant_callback is None else "had a mailbox")
+    delegate_task(tasks=[{"goal": "review"}], background=True, parent_agent=one.parent,
+                  credentials_cfg={"provider": "anthropic", "model": "m"})
+    assert one.result()["summary"] == "done"
+
+
 def test_a_child_joined_in_the_tool_call_has_no_mailbox(one):
     """Nothing could read it: its controller is blocked in this call, and the final comes back as the tool result."""
     with patch("tools.delegate_tool_dispatch._resolve_async_wake_sid", return_value=None):
-        one.spawn(lambda child, _m: child.interim_assistant_callback and child.interim_assistant_callback("hi") or "done")
-    assert _mail(one.events(block=False)) == []
+        reply = one.spawn(lambda child, _m: "done" if child.interim_assistant_callback is None else "had a mailbox")
+    assert reply["results"][0]["summary"] == "done"
 
 
 # -- a final releases: the worker parks until its work ends ---------------------------------------------------------------
@@ -592,6 +621,23 @@ def test_a_message_to_a_draining_worker_reaches_the_live_child_never_a_second_wr
     one.built[0].work_ends()
 
 
+def test_work_ending_as_a_reply_takes_the_child_does_not_close_it(one):
+    sid = one.spawn(_with_work())["subagent_ids"][0]
+    one.result()
+    child, entry, closed_mid_turn = one.built[0], workers._parked[sid], []
+
+    def turn(_child, _message):
+        entry.session_closed = True  # the release watcher, past its own check, loses the race to the reply
+        workers._close_if_done(sid, entry)
+        closed_mid_turn.append(child.closed)
+        return "carried on"
+    one.message(sid, "and then?", turn)
+    one.result()
+    assert closed_mid_turn == [False]
+    child.pending.clear()
+    agent_runtime.stop_released(child)
+
+
 def test_a_worker_that_went_back_to_work_parks_again_and_still_closes(one):
     sid = one.spawn(_with_work())["subagent_ids"][0]
     one.result()
@@ -623,10 +669,7 @@ def test_close_ends_a_draining_worker_for_good(one):
 def test_a_silent_worker_is_reported_to_an_idle_controller_and_nothing_is_stopped(one, monkeypatch):
     monkeypatch.setattr(agent_runtime, "INACTIVITY_REPORT_S", 0.05)
     sid = one.spawn(lambda child, _m: setattr(child, "silent_for", 60.0) or child.pending.append("t") or "done")["subagent_ids"][0]
-    said = [e for e in one.events() if e.get("type") == "worker_message"]
-    deadline = time.time() + 5
-    while not said and time.time() < deadline:
-        said = _mail(one.events())
+    said = one.said()
     assert sid in said[0]["text"] and "silent" in said[0]["text"]
     assert workers.get_worker(sid).state == "draining" and one.built[0].stopped == []
     one.built[0].work_ends()
@@ -637,7 +680,7 @@ def test_a_draining_worker_whose_process_died_tells_its_controller_and_its_next_
     one.result()
     one.restart()
     workers.reconcile_workers(lambda _pid, _started: False)
-    told = _mail(one.events())
+    told = one.said()
     assert "task-1" in told[0]["text"] and sid in told[0]["text"]
     assert one.worker(sid)["state"] == "idle" and one.worker(sid)["outcome"] == "pending_work"
     one.message(sid, "where were we", "back")
@@ -667,6 +710,142 @@ def test_a_parked_workers_background_work_keeps_a_lease_until_the_worker_closes(
     child.work_ends()
     assert _state(one, sid, "idle") == "idle"
     assert not lease.valid()
+
+
+# -- every level: a worker controls its own background workers ---------------------------------------------------------
+
+def _below(one, controller, *script):
+    one.script.extend(script)
+    return json.loads(delegate_task(tasks=[{"goal": "sub task"}], background=True, parent_agent=controller))
+
+
+def _until(done):
+    deadline = time.time() + 10
+    while not done() and time.time() < deadline:
+        time.sleep(0.01)
+    assert done()
+
+
+def _flush_until(done):
+    deadline = time.time() + 10
+    while not done() and time.time() < deadline:
+        flush_worker_events(process_registry.completion_queue)
+        time.sleep(0.01)
+    assert done()
+
+
+def test_the_model_facing_path_dispatches_in_the_background_at_every_depth(one):
+    def controlling(child, _message):
+        one.script.append("sub final")
+        dispatched.update(json.loads(tool_registry.dispatch(
+            "delegate_task", {"tasks": [{"goal": "sub task"}]}, parent_agent=child)))
+        return "dispatched"
+    dispatched = {}
+    one.spawn(controlling)
+    one.result()
+    assert dispatched["status"] == "dispatched" and dispatched["mode"] == "background"
+    _flush_until(lambda: len(one.turns) >= 2)
+
+
+def test_a_workers_own_worker_reaches_it_inside_its_running_turn(one):
+    release = threading.Event()
+
+    def controlling(child, _message):
+        _below(one, child, lambda sub, _m: sub.interim_assistant_callback("halfway there") and "sub final")
+        release.wait(10)
+        return "mine"
+    one.spawn(controlling)
+    _flush_until(lambda: len(one.built) == 2 and any("sub final" in text for text in one.built[0].heard))
+    controller = one.built[0]
+    assert "halfway there" in controller.heard[0] and one.built[1]._subagent_id in controller.heard[0]
+    assert len(one.turns) == 2  # it joined the turn: nothing started a third
+    release.set()
+    assert one.result()["summary"] == "mine"
+
+
+def test_a_final_with_workers_running_parks_and_their_final_wakes_the_same_live_child(one):
+    gate = threading.Event()
+
+    def sub(_child, _message):
+        gate.wait(10)
+        return "sub final"
+
+    def controlling(child, _message):
+        _below(one, child, sub)
+        return "dispatched, ending my turn"
+    sid = one.spawn(controlling)["subagent_ids"][0]
+    assert one.result()["summary"] == "dispatched, ending my turn"
+    controller = one.built[0]
+    assert one.worker(sid)["state"] == "draining" and not controller.closed
+    one.script.append("read it, all good")
+    gate.set()
+    _flush_until(lambda: len(one.turns) == 3)
+    assert one.turns[-1].child is controller and len(one.built) == 2
+    assert "sub final" in one.turns[-1].message and "not from your controller" in one.turns[-1].message
+    assert one.result()["summary"] == "read it, all good"
+    assert _state(one, sid, "idle") == "idle" and controller.closed
+
+
+def test_a_worker_stays_open_while_its_own_worker_drains(one):
+    def controlling(child, _message):
+        _below(one, child, _with_work("sub-task"))
+        return "dispatched"
+    sid = one.spawn(controlling)["subagent_ids"][0]
+    one.result()
+    one.script.append("read it")
+    _flush_until(lambda: len(one.turns) == 3)
+    one.result()
+    assert _state(one, sid, "draining") == "draining" and not one.built[0].closed
+    one.built[1].work_ends()
+    assert _state(one, sid, "idle") == "idle" and one.built[0].closed
+
+
+def test_stop_on_a_draining_controller_stops_the_workers_it_controls(one):
+    gate = threading.Event()
+
+    def sub(child, _message):
+        while not child._interrupt_requested and not gate.wait(0.01):
+            pass
+        return {"final_response": "cut short", "interrupted": True, "completed": False, "api_calls": 1, "messages": []}
+
+    def controlling(child, _message):
+        _below(one, child, sub)
+        return "dispatched"
+    sid = one.spawn(controlling)["subagent_ids"][0]
+    one.result()
+    _until(lambda: len(one.turns) == 2)
+    one.act("stop", sid)
+    assert one.built[1]._interrupt_requested
+    gate.set()
+
+
+def test_mail_for_a_controller_with_no_process_goes_up_to_whoever_controls_it(one):
+    sid = one.spawn("first")["subagent_ids"][0]
+    one.result()
+    late = {"type": "worker_message", "event_id": "e-1", "worker": "sa-9", "text": "[WORKER sa-9]\nlate word",
+            "session_key": "agent:main:x", "parent_session_id": "worker-session", "controller_worker": sid}
+    process_registry.completion_queue.put(late)
+    flush_worker_events(process_registry.completion_queue)
+    event = one.events(block=False)[0]
+    assert event.get("controller_worker") is None
+    text = format_process_notification(event)
+    assert "late word" in text and sid in text and "action='message'" in text
+
+
+def test_a_tick_leaves_what_a_root_controller_is_owed_to_its_surface(one):
+    one.spawn(lambda child, _m: child.interim_assistant_callback("hello") and "done")
+    _until(lambda: process_registry.completion_queue.qsize() >= 2)
+    flush_worker_events(process_registry.completion_queue)
+    assert {e["type"] for e in one.events(block=False)} == {"worker_message", "async_delegation"}
+
+
+def test_text_a_turn_never_read_wakes_the_worker_again(one):
+    unread = {"final_response": "done", "completed": True, "api_calls": 1, "messages": [],
+              "pending_external": "[WORKER sa-9]\nsub final"}
+    sid = one.spawn(unread, "read it")["subagent_ids"][0]
+    _flush_until(lambda: len(one.turns) == 2)
+    assert one.turns[-1].child is one.built[0] and "sub final" in one.turns[-1].message
+    assert one.finals(2) == ["done", "read it"] and _state(one, sid, "idle") == "idle"
 
 
 def test_the_durable_table_exists_on_a_fresh_database(tmp_path):
