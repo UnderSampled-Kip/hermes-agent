@@ -194,6 +194,19 @@ class AgentRuntime(ABC):
         latter must never run as a user turn. Callers go through the module-level ``send``."""
         return Fate.MISSED
 
+    def export_context(self, source: Any, *, allow_model: bool = True) -> Any:
+        """A portable copy of this runtime's CURRENT working context of the conversation ``source``
+        (``agent.runtime_context.ContextSource``, a read-only view: no agent, no live session) as a ``ContextExport``,
+        or None when the runtime exports none. It must not change the source: no binding, transcript or native session
+        write, and any model call runs in an isolated or disposable context. ``allow_model=False`` forbids a model call
+        for this request. Admission and source selection are the host's (``agent.runtime_context``)."""
+        return None
+
+    def context_checkpoint(self, model_config: dict) -> Optional[int]:
+        """The newest Hermes row this runtime's native session of the conversation has seen (its binding checkpoint,
+        read from the session's ``model_config``), or None when it holds no native context for it. Cheap: no I/O."""
+        return None
+
 
 class HermesRuntime(AgentRuntime):
     """Ordinary Hermes, dispatched like native runtimes: it owns its primary client, loop state and model/tool
@@ -223,6 +236,10 @@ class HermesRuntime(AgentRuntime):
             agent.queue_external(text)
             return Fate.QUEUED
         return Fate.QUEUED if agent.steer(text) else Fate.MISSED
+
+    def export_context(self, source: Any, *, allow_model: bool = True) -> Any:
+        from agent.runtime_context import hermes_context
+        return hermes_context(source, self.name)
 
 
 _runtime_registry: ProviderRegistry[AgentRuntime] = ProviderRegistry(

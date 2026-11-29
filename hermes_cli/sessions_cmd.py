@@ -712,6 +712,29 @@ def _export_markdown_single(store, args, export_one, output_dir, lineage_is_logi
 
 # -- delete / prune / archive -------------------------------------------------
 
+def _cmd_context(args, *, persistence=None):
+    """``hermes sessions context``: the conversation's working context from its source runtime (read-only)."""
+    from agent.runtime_context import ContextExportError, export_session_context, render_context
+    from hermes_cli.plugins import discover_plugins
+    session_id = persistence.sessions.resolve_id(args.session_id)
+    if not session_id:
+        return _not_found(args.session_id)
+    discover_plugins()  # runtime plugins register the sources of their native sessions
+    try:
+        export = export_session_context(persistence, session_id, runtime=args.runtime, allow_model=not args.no_model)
+    except ContextExportError as exc:
+        print(f"No context export: {exc}")
+        return 1
+    if args.json:
+        print(json.dumps(export.to_dict(), indent=2, ensure_ascii=False, default=str))
+        return 0
+    unbounded = 1 << 62
+    print(render_context(export, max_chars=unbounded, tool_result_chars=unbounded).text)
+    if export.current_request:
+        print("\n[CURRENT REQUEST — unanswered]\n" + str(export.current_request.get("content") or ""))
+    return 0
+
+
 def _cmd_delete(args, *, persistence=None):
     resolved_session_id = persistence.sessions.resolve_id(args.session_id)
     if not resolved_session_id:
@@ -1461,9 +1484,9 @@ _PRE_DB_HANDLERS = {
     "discard": _cmd_discard,  # a gateway control (prompt.resolve_unknown), never a direct store write
     "adopt": _cmd_adopt,  # native resumes on the owner; reads its own store read-only
 }
-_OBSERVATIONAL_DB_ACTIONS = frozenset({"list", "stats", "pinned"})
+_OBSERVATIONAL_DB_ACTIONS = frozenset({"list", "stats", "pinned", "context"})
 _DB_HANDLERS = {
-    "list": _cmd_list, "export": _cmd_export, "delete": _cmd_delete, "rename": _cmd_rename, "pinned": _cmd_pinned,
+    "list": _cmd_list, "export": _cmd_export, "context": _cmd_context, "delete": _cmd_delete, "rename": _cmd_rename, "pinned": _cmd_pinned,
     "prune": partial(_cmd_prune_or_archive, action="prune"), "pin": partial(_cmd_pin, pinning=True),
     "archive": partial(_cmd_prune_or_archive, action="archive"), "unpin": partial(_cmd_pin, pinning=False),
     "retitle-skills": _cmd_retitle_skills, "browse": _cmd_browse, "optimize": _cmd_optimize,

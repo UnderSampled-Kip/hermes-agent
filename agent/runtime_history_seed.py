@@ -203,11 +203,19 @@ def omitted_history_floor(agent: Any) -> int | None:
     return None
 
 
-def omitted_history_record(native_id: str | None, floor: int | None, owner: str | None) -> dict[str, Any] | None:
+def omitted_history_record(native_id: str | None, floor: int | None, owner: str | None,
+                           through: int | None = None) -> dict[str, Any] | None:
     """The proven floor stamped with the native session it belongs to and the canonical Hermes session whose row ids
-    it counts, for that session row's ``model_config`` next to the binding. None (the key is cleared) unless all
-    exist: a never-seeded or legacy binding carries no record, and a zero floor means nothing was omitted."""
-    return {"native_id": native_id, "owner": owner, "before": floor} if native_id and owner and _is_floor(floor) else None
+    it counts, for that session row's ``model_config`` next to the binding. ``through`` is the newest Hermes row the
+    session holds only through its seed (``seed_through``), so an export of it can carry those rows. None (the key
+    is cleared) unless the ids and a floor or boundary exist: a never-seeded or legacy binding carries no record, and
+    a zero floor means nothing was omitted."""
+    if not (native_id and owner and (_is_floor(floor) or _is_floor(through))):
+        return None
+    record = {"native_id": native_id, "owner": owner, "before": floor if _is_floor(floor) else None}
+    if _is_floor(through):
+        record["through"] = through
+    return record
 
 
 def restored_omitted_floor(record: Any, native_id: str | None, owner: str | None) -> int | None:
@@ -217,6 +225,28 @@ def restored_omitted_floor(record: Any, native_id: str | None, owner: str | None
             and record.get("owner") == owner and _is_floor(record.get("before"))):
         return record["before"]
     return None
+
+
+def restored_seed_through(record: Any, native_id: str | None, owner: str | None) -> int | None:
+    """The seed boundary recorded for exactly ``native_id`` under exactly ``owner`` (None: none recorded)."""
+    if (native_id and owner and isinstance(record, dict) and record.get("native_id") == native_id
+            and record.get("owner") == owner and _is_floor(record.get("through"))):
+        return record["through"]
+    return None
+
+
+def seed_through(db: Any, session_id: str | None) -> int | None:
+    """Newest active conversation row of ``session_id`` before the turn being submitted (a trailing user row): the
+    last row a seed built now can carry, and so the boundary below which a fresh native session holds this
+    conversation only through its seed. None when the store cannot say."""
+    try:
+        rows = [r for r in db.get_messages(session_id) if r.get("role") in {"user", "assistant", "tool"}]
+    except Exception:
+        logger.debug("history seed: cannot read %s for its seed boundary", session_id, exc_info=True)
+        return None
+    if rows and rows[-1].get("role") == "user" and not rows[-1].get("_compressed_summary"):
+        rows = rows[:-1]
+    return rows[-1].get("id") if rows and _is_floor(rows[-1].get("id")) else None
 
 
 def recall_wire_name(agent: Any, names: dict[str, str]) -> str | None:

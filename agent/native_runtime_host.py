@@ -300,6 +300,37 @@ class NativeHost:
         from agent.runtime_history_seed import build_history_seed
         return build_history_seed(messages, self._agent, names)
 
+    def prior_context(self, messages: list[dict]) -> Any:
+        """The newest working context another runtime holds for this conversation (``ContextExport``), for a fresh
+        native session to seed from with its own budget (``agent.runtime_context.render_context``). None when the
+        Hermes transcript is itself the newest working context (seed with ``history_seed``) or no export could be
+        built (logged; the caller falls back to ``history_seed``). The source runs as admitted work and changes
+        nothing; ``messages`` ends with the turn being submitted."""
+        from agent.runtime_context import build_source, choose_runtime, export_source
+        db = self._db()
+        if db is None:
+            return None
+        current = messages[-1] if messages and messages[-1].get("role") == "user" else None
+        try:
+            source = build_source(db, self.session_id, current)
+            runtime = choose_runtime(source)
+        except Exception:
+            logger.debug("prior context: no source view of session %s", self.session_id, exc_info=True)
+            return None
+        if not runtime.api_mode:
+            return None
+        try:
+            return export_source(source, runtime)
+        except Exception:
+            logger.warning("%s context export for session %s failed; seeding from the Hermes transcript",
+                           runtime.name, self.session_id, exc_info=True)
+            return None
+
+    def recall_tool(self, names: dict[str, str]) -> Optional[str]:
+        """Wire name of ``session_search`` when the host selected it for this session, else None."""
+        from agent.runtime_history_seed import recall_wire_name
+        return recall_wire_name(self._agent, names)
+
     # -- the durable native binding (this session row's model_config) -------------------------------------------
     def _db(self) -> Any:
         return getattr(self._agent, "_session_db", None) if self.session_id else None
@@ -330,9 +361,22 @@ class NativeHost:
         from agent.runtime_history_seed import restored_omitted_floor
         return restored_omitted_floor(record, native_id, self.session_id)
 
-    def omitted_record(self, native_id: Optional[str], floor: Optional[int]) -> Optional[dict]:
+    def omitted_record(self, native_id: Optional[str], floor: Optional[int],
+                       through: Optional[int] = None) -> Optional[dict]:
         from agent.runtime_history_seed import omitted_history_record
-        return omitted_history_record(native_id, floor, self.session_id)
+        return omitted_history_record(native_id, floor, self.session_id, through)
+
+    def seed_through(self) -> Optional[int]:
+        """The newest Hermes row a seed built now carries: a fresh native session seeded now holds the rows through it
+        only through its seed (recorded with its binding, ``omitted_record(through=)``)."""
+        from agent.runtime_history_seed import seed_through
+        db = self._db()
+        return seed_through(db, self.session_id) if db is not None else None
+
+    def seeded_through(self, record: Any, native_id: Optional[str]) -> Optional[int]:
+        """The seed boundary the binding recorded for exactly ``native_id`` (None: none recorded)."""
+        from agent.runtime_history_seed import restored_seed_through
+        return restored_seed_through(record, native_id, self.session_id)
 
     # -- turn services ------------------------------------------------------------------------------------------
     def persist(self, native: Any, messages: list[dict]) -> bool:
