@@ -165,6 +165,13 @@ def undelivered_native_steers(agent) -> tuple[str, ...]:
     return tuple(held()) if held is not None else ()
 
 
+def native_turn_open(agent) -> Optional[bool]:
+    """Whether ``agent``'s native session has a running turn ``send`` can join; None when the runtime cannot say (a
+    Hermes loop, or a native session without the hook): the caller then goes by the agent alone."""
+    probe = _ic_runtime_session_method(agent, "turn_open")
+    return bool(probe()) if probe is not None else None
+
+
 def _ic_abort_active_request(agent, reason: str, failure_log: str) -> None:
     """Shut the registered in-flight request's sockets (cron turns register their client here)."""
     abort = getattr(agent, "_active_request_abort", None)

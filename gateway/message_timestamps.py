@@ -128,6 +128,12 @@ def strip_leading_message_timestamps(content: str, tz=None) -> tuple[str, Option
     return text, embedded_epoch
 
 
+def carries_message_timestamp(content: Any) -> bool:
+    """True when a line of *content* opens with a timestamp prefix: a busy message steered into a
+    running turn is stamped inside its frame, so its row needs no second stamp on replay."""
+    return isinstance(content, str) and any(_TIMESTAMP_PREFIX_RE.match(line) for line in content.splitlines())
+
+
 def render_user_content_with_timestamp(content: str, ts_value: Any = None, tz=None) -> str:
     """Render a user message for LLM context with exactly one timestamp prefix; an
     existing prefix is stripped and its parsed time wins over ``ts_value``."""
