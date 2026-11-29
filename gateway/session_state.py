@@ -37,7 +37,8 @@ class TurnState:
     # never a successor's (an evicted turn and its replacement may both hold one briefly).
     lease_tokens: dict[int, Any] = field(default_factory=dict)
     # Agents taken out of the cache while this turn still ran them (a one-turn ``model_override``
-    # agent): ``_release_running_agent_state`` releases them once the slot clears.
+    # agent, any agent holding a runtime session): ``_release_running_agent_state`` releases them
+    # once the slot clears.
     retired_agents: list[Any] = field(default_factory=list)
 
     def running_event(self) -> Any:
