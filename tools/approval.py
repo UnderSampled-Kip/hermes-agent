@@ -1091,7 +1091,8 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
         # command still executes after approval and persistence keys off pattern_key.
         display_command = redact_approval_display(command)
         display_description = redact_approval_display(description)
-        notify_cb = _gateway_notify_cb(session_key)
+        route = approval_context.get_current_approval_route()
+        notify_cb = _gateway_notify_cb(route)
         if notify_cb is not None:
             # Smart DENY overrides are one-operation decisions, so the UI must not offer a
             # permanent or session scope.
@@ -1103,7 +1104,7 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
             }
             if smart_denied:
                 data["smart_denied"] = True
-            decision = _await_gateway_decision(session_key, notify_cb, data, surface="gateway", identity=command)
+            decision = _await_gateway_decision(route, notify_cb, data, surface="gateway", identity=command)
             if decision.get("notify_failed"):
                 return _denied(spec.notify_failed, pattern_key=pattern_key,
                                description=description, outcome="notify_failed", noun=spec.noun)

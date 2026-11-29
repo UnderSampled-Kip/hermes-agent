@@ -141,6 +141,12 @@ VALID_HOOKS: set[str] = {
     "on_session_open",
     # on_skill_lifecycle: successful skill lifecycle facts (local skill name visible to plugins).
     "on_skill_lifecycle", "subagent_start", "subagent_stop",
+    # background_delegation_start/_end: a background (async) delegate_task unit's lifetime. _start fires ON THE UNIT'S
+    # WORKER THREAD just before its runner, so a plugin may bind per-unit context there (e.g.
+    # tools.approval_context.bind_approval_route); _end fires once when the unit is finalized (finished, /stop, stall,
+    # crash), from whichever thread finalizes it. Kwargs: delegation_id, session_key, parent_session_id,
+    # origin_ui_session_id, origin_session_id, goal, role, model, dispatched_at. Observers; fail-open.
+    "background_delegation_start", "background_delegation_end",
     # pre_gateway_dispatch: once per incoming MessageEvent, after the internal-event guard, BEFORE
     # auth/pairing and dispatch. Kwargs: event, gateway, session_store. Return {"action": "skip",
     # "reason"} -> drop; {"action": "rewrite", "text"} -> replace event.text; "allow"/None -> normal.

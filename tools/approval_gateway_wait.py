@@ -85,7 +85,10 @@ def _poll_event(event: threading.Event, session_key: str, *, interrupt_log: str,
     withdrawn prompt without inventing a user refusal."""
     deadline = time.monotonic() + max(_ctx._get_approval_timeout() if timeout_s is None else timeout_s, 0)
     heartbeat = activity_heartbeat("waiting for user approval")
-    with human_wait_window(session_key):
+    # A bound approval route queues under its own key, but the wait blocks the session whose concurrent tool batch
+    # excludes human-wait time (``human_wait_seconds(<session key>)``), so account it there.
+    wait_key = _ctx.get_current_session_key() if session_key == _ctx.get_current_approval_route() else session_key
+    with human_wait_window(wait_key):
         while True:
             # The poll loop below is verifiably blocked on a human answer (the user tapping approve/deny on
             # the gateway surface), bounded by the approval timeout. Record it as human-wait time so the

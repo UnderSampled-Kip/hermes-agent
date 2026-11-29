@@ -681,6 +681,10 @@ class GatewayInboundMixin(
             # Any recognized slash command dispatches per its declared busy_policy (dispatch /
             # interrupt_then_dispatch / reject). Unrecognized commands and plain text fall through.
             return True, await self._dispatch_busy_slash_command(event, _cmd_def_inner, _quick_key, source)
+        if _evt_cmd and event.allow_gateway_control:
+            _handled, _reply = await self._hm_busy_plugin_command(event, source, _evt_cmd)
+            if _handled:
+                return True, _reply
 
         # Telegram photo bursts arrive as near-simultaneous updates — never interrupt for a
         # photo-only follow-up; adapter-level batching absorbs them.

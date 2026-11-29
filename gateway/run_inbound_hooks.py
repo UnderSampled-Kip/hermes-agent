@@ -292,6 +292,21 @@ class GatewayInboundHooksMixin:
                 logger.warning("Plugin command dispatch failed: %s", e, exc_info=True)
         return False, None, command
 
+    async def _hm_busy_plugin_command(
+        self, event: MessageEvent, source: SessionSource, command: str
+    ) -> tuple[bool, Optional[str]]:
+        """A plugin slash command that registered ``busy_safe`` runs while the chat's agent turn is running, so an answer
+        to what that turn (or its background work) is blocked on never queues behind it. Any other plugin command keeps
+        the busy path's queue/interrupt handling. Same handler and session binding as the idle path."""
+        from hermes_cli.plugins import get_plugin_commands
+        entry = get_plugin_commands().get(command.replace("_", "-"))
+        if not entry or not entry.get("busy_safe"):
+            return False, None
+        from gateway.run_busy import _busy_accepted
+        await _busy_accepted()
+        async with self._async_profile_scope_for_source(source):
+            return True, await self._hm_run_plugin_handler(entry["handler"], event, source)
+
     async def _hm_run_plugin_handler(
         self, plugin_handler, event: MessageEvent, source: SessionSource, session_entry=None, args=None
     ) -> Optional[str]:

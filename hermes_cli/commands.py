@@ -501,7 +501,20 @@ def should_bypass_active_session(command_name: str | None) -> bool:
 
     See #10370, #4665, #5057, #6252.
     """
-    return resolve_command(command_name) is not None if command_name else False
+    if not command_name:
+        return False
+    return resolve_command(command_name) is not None or _is_busy_safe_plugin_command(command_name)
+
+
+def _is_busy_safe_plugin_command(name: str) -> bool:
+    """A plugin command registered ``busy_safe=True`` (``PluginContext.register_command``): dispatched mid-run like a
+    built-in one; every other plugin command keeps the busy path's queue/interrupt handling."""
+    try:
+        from hermes_cli.plugins import get_plugin_commands
+        entry = (get_plugin_commands() or {}).get(name.lower().lstrip("/").replace("_", "-"))
+    except Exception:
+        return False
+    return bool(entry and entry.get("busy_safe"))
 
 
 def _resolve_config_gates() -> set[str]:

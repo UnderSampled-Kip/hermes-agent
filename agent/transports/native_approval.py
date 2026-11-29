@@ -9,7 +9,7 @@ def resolve_approval_callback():
     api_server turn whose notifier a client can answer (``/v1/runs``, streaming chat: the gate ``_presence``
     applies to ordinary tools). Cron, ``-q``, plain API calls with no notifier and other unattended contexts, or a
     gateway turn with no notifier, get None and the ask is denied."""
-    from tools.approval_context import _no_user_can_answer, _is_gateway_approval_context, get_current_session_key
+    from tools.approval_context import _no_user_can_answer, _is_gateway_approval_context, get_current_approval_route
     from tools.terminal_tool import _get_approval_callback
     from tools.approval import _gateway_notify_cb, unattended_notifier_answers
     answerable_run = unattended_notifier_answers()
@@ -17,7 +17,7 @@ def resolve_approval_callback():
         return None
     callback = _get_approval_callback()
     gateway_answers = ((_is_gateway_approval_context() or answerable_run)
-                       and _gateway_notify_cb(get_current_session_key()) is not None)
+                       and _gateway_notify_cb(get_current_approval_route()) is not None)
     # A delegated child's worker carries a placeholder deny callback only so a prompt can't fall back to input();
     # with an answerable gateway session it must not shadow the human (an explicit auto-approve opt-in still wins).
     if callback is not None and not (gateway_answers and getattr(callback, "defers_to_gateway", False)):
@@ -31,9 +31,9 @@ def gateway_approval_prompt(command, description, *, allow_permanent=False):
     Returns the user's choice, ``"deny"``/``"timeout"`` per the host's answer, or ``"unavailable"`` when the
     prompt was cancelled or could not be delivered. A one-operation prompt: never offers session/permanent scope."""
     from agent.redact import redact_sensitive_text
-    from tools.approval_context import get_current_session_key
+    from tools.approval_context import get_current_approval_route
     from tools.approval import _gateway_notify_cb, _await_gateway_decision
-    key = get_current_session_key()
+    key = get_current_approval_route()
     notify = _gateway_notify_cb(key)
     if notify is None:
         return "unavailable"

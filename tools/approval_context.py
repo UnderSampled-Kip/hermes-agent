@@ -123,6 +123,24 @@ def reset_current_session_key(token: contextvars.Token[str]) -> None:
     _approval_session_key.reset(token)
 
 
+# The key a gateway prompt is queued and answered under. It is the session key except where a plugin bound a route for a
+# worker that outlives the turn whose notifier hangs on the session key (a ``background_delegation_start`` hook).
+# Policy state (yolo, session grants) stays on the session key.
+_approval_route_key: contextvars.ContextVar[str] = _ctx("approval_route_key")
+
+
+def bind_approval_route(route_key: str) -> contextvars.Token[str]:
+    return _approval_route_key.set(route_key or "")
+
+
+def reset_approval_route(token: contextvars.Token[str]) -> None:
+    _approval_route_key.reset(token)
+
+
+def get_current_approval_route() -> str:
+    return _approval_route_key.get() or get_current_session_key()
+
+
 _Tokens = tuple[contextvars.Token[str], contextvars.Token[str], contextvars.Token[str]]
 
 

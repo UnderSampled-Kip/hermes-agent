@@ -868,6 +868,7 @@ def _dispatch_admitted(
                 # The stall clock starts when the runner starts; a unit queued behind a full pool is not stalled.
                 rec.update(_started=True, _progress_ts=time.time())
         try:
+            _fire_lifecycle_hook("background_delegation_start", record)
             result = run_with_notify_lease(lease, runner) or {}
             status = classify(result)
         except Exception as exc:
@@ -983,6 +984,17 @@ def _keep_finished_children(record: dict[str, Any], result: Any, status: str) ->
     indexes = record.get("task_indexes") or range(len(record.get("goals") or []))
     return {**result, "results": [finished.get(i) or {"task_index": i, "status": status, "summary": None,
                                                       "error": result.get("error")} for i in indexes]}
+_HOOK_FIELDS = ("delegation_id", "session_key", "parent_session_id", "origin_ui_session_id", "origin_session_id",
+                "goal", "role", "model", "dispatched_at")
+
+
+def _fire_lifecycle_hook(name: str, record: dict[str, Any]) -> None:
+    """Fire a plugin observer for one background unit with its identifying fields only (never the live record)."""
+    try:
+        from hermes_cli.lifecycle import invoke_hook
+        invoke_hook(name, **{field: record.get(field) for field in _HOOK_FIELDS})
+    except Exception:
+        logger.warning("%s hook failed for %s", name, record.get("delegation_id"), exc_info=True)
 
 
 def _finalize(delegation_id: str, result: Any, status: str) -> None:
@@ -1005,6 +1017,9 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
     lease = snapshot.get("_approval_lease")
     if lease is not None:
         lease.release()
+    # Before the completion is published, and here rather than at the worker's exit so a forced (stall) finalization
+    # ends the unit's plugin-owned state while its worker thread is still unwinding.
+    _fire_lifecycle_hook("background_delegation_end", snapshot)
     final = result(snapshot) if callable(result) else result
     _push_completion_event(snapshot, _keep_finished_children(snapshot, final, status), status)
     with _records_lock:
