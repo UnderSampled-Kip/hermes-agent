@@ -36,6 +36,7 @@ def test_cli_idle_injection_keeps_existing_queue_behaviour():
     )
     manager._cli_ref = cli
 
+    assert context.message_injection_allowed() is True
     assert context.inject_message("new input") is True
     assert cli._pending_input.get_nowait() == "new input"
     assert cli._interrupt_queue.empty()
@@ -92,6 +93,19 @@ def test_key_less_gateway_injection_requires_explicit_permission(tmp_path, monke
 
     assert context.inject_message("wake up") is False
     injector.assert_not_called()
+
+
+def test_message_injection_preflight_checks_permission_and_bound_gateway_origin(tmp_path, monkeypatch):
+    from gateway.session_context import scoped_session_key
+
+    _write_plugin_config(tmp_path, monkeypatch, {"allow_gateway_injection": True})
+    context, manager = _context()
+    assert context.message_injection_allowed() is False
+
+    manager.set_gateway_message_injector(object(), MagicMock(return_value=True))
+    assert context.message_injection_allowed() is False
+    with scoped_session_key("agent:main:telegram:dm:42"):
+        assert context.message_injection_allowed() is True
 
 
 def test_gateway_injection_requires_explicit_permission(tmp_path, monkeypatch):
@@ -319,6 +333,7 @@ def test_origin_injection_permission_comes_from_the_plugins_own_profile(tmp_path
     )
     token = set_hermes_home_override(granting)
     try:
+        assert context.gateway_injection_allowed() is False
         assert context.inject_message("x", origin=ORIGIN) is False
     finally:
         reset_hermes_home_override(token)
