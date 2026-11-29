@@ -27,6 +27,7 @@ from typing import Any, Callable, Optional
 
 from agent.runtime_turn_result import TurnResult
 from agent.provider_registry import ProviderRegistry, lower_key
+from hermes_constants import normalize_scope
 from registration_lifecycle import UnloadGuard
 
 logger = logging.getLogger(__name__)
@@ -225,6 +226,8 @@ class HermesRuntime(AgentRuntime):
 _runtime_registry: ProviderRegistry[AgentRuntime] = ProviderRegistry(
     label="Agent runtime", provider_cls=AgentRuntime, logger=logger, normalize=lower_key,
 )
+# The profile scope each runtime generation was registered in: a replacement adopts a session only within it.
+_registered_scope: "weakref.WeakKeyDictionary[AgentRuntime, Optional[str]]" = weakref.WeakKeyDictionary()
 
 
 def register_runtime(runtime: AgentRuntime, *, scope: Optional[str] = None) -> None:
@@ -249,6 +252,7 @@ def register_runtime(runtime: AgentRuntime, *, scope: Optional[str] = None) -> N
         elif {name, mode} & {lower_key(owner.name), owner.api_mode} - {""}:
             raise ValueError(f"runtime identifier {name!r}/{mode!r} collides with runtime {owner.name!r}")
     _runtime_registry.register(runtime, scope=scope)
+    _registered_scope[runtime] = normalize_scope(scope)
 
 
 def register_runtime_provider(runtime: AgentRuntime, *, scope: Optional[str] = None) -> AgentRuntime:
@@ -322,7 +326,10 @@ def get_runtime_for_agent(agent: Any, name_or_api_mode: Optional[str] = None) ->
 def turn_runtime(agent: Any) -> AgentRuntime:
     """The runtime that executes host-initiated work for this agent's api_mode: its session's owner generation or the
     live registration, else ordinary Hermes when the mode is a provider transport. A stamped mode that is neither (a
-    removed or never-loaded runtime plugin) raises ``RuntimeSelectionError`` instead of becoming Hermes."""
+    removed or never-loaded runtime plugin) raises ``RuntimeSelectionError`` instead of becoming Hermes. An idle session
+    whose generation a plugin reload replaced is first retired through that generation (``_retire_replaced_owner``), so
+    the work runs on the replacement, which resumes the durable native binding."""
+    _retire_replaced_owner(agent)
     runtime = get_runtime_for_agent(agent)
     if runtime is not None:
         return runtime
@@ -488,6 +495,7 @@ _lifecycle_lock = threading.RLock()
 _owner_bound: dict[int, weakref.ref] = {}
 _in_flight: dict[int, tuple[AgentRuntime, str, int]] = {}  # agent id -> (runtime, work label, depth)
 _retired: weakref.WeakSet = weakref.WeakSet()
+_retiring: set[int] = set()  # agents whose replaced owner's session is being closed: admission refused until done
 
 
 def _forget_owner_bound(key: int, ref: weakref.ref) -> None:
@@ -514,9 +522,9 @@ def begin_runtime_turn(agent: Any, runtime: AgentRuntime, kind: str = "foregroun
 
 def _admit(agent: Any, runtime: AgentRuntime, kind: str) -> bool:
     """Under ``_lifecycle_lock``: count work in flight for ``agent`` if ``runtime`` is the live, unretired generation."""
-    if runtime in _retired or get_runtime(runtime.name) is not runtime:
-        return False
     key = id(agent)
+    if runtime in _retired or get_runtime(runtime.name) is not runtime or key in _retiring:
+        return False
     _, label, depth = _in_flight.get(key, (runtime, f"{kind}:{getattr(agent, 'session_id', '') or key}", 0))
     _in_flight[key] = (runtime, label, depth + 1)
     return True
@@ -582,6 +590,75 @@ def send(ref: SessionRef, text: str, *, external: bool = False) -> Fate:
     if fate is Fate.MISSED and ref.start_turn is not None and ref.start_turn(text, external):
         return Fate.DELIVERED
     return fate
+
+
+def _retire_replaced_owner(agent: Any) -> None:
+    """Hand an idle conversation from a replaced generation to its replacement: close the session through the owner
+    generation that created it (owner retirement; the durable native binding is kept) and drop the owner reference, so
+    the next selection is the live registration, which opens its own session from that binding. The live object never
+    crosses generations, and the replacement gets no authority a gateway restart would not give it. Only once the
+    owner was retired by its guarded unload, for a distinct live replacement of the SAME runtime (name and api_mode)
+    registered in the owner's profile scope, while the session owns no pending work and nothing is admitted for this
+    agent; otherwise the owner stays and admission fails closed as before. The close runs outside the lifecycle lock,
+    and this agent's admission is refused until the owner reference is gone, so no work races the teardown. A close
+    that raises is not swallowed here (the successor would open the same binding while the old native session may
+    still be live): owner, session and binding are kept, ``RuntimeSelectionError`` carries the cause, and the next
+    turn or compaction retries the close."""
+    owner = getattr(agent, "_agent_runtime_ref", None)
+    if owner is None or not owner.api_mode or get_runtime_for_agent(agent) is not owner:
+        return
+    key = id(agent)
+    with _lifecycle_lock:
+        if not _replaced_by_successor(owner) or key in _retiring or key in _in_flight:
+            return
+        _retiring.add(key)
+    try:
+        if owner.session(agent) is not None and owner.pending_work(agent):
+            return
+        try:
+            _close_replaced_session(owner, agent)
+        except Exception as exc:
+            from hermes_cli.runtime_provider import RuntimeSelectionError
+            raise RuntimeSelectionError(
+                f"runtime {owner.name!r} was replaced (plugin reload), but its session could not be closed "
+                f"({type(exc).__name__}: {exc}); the conversation stays on the retired generation with its session and "
+                "native binding, and is refused until a later turn closes it") from exc
+        with _lifecycle_lock:
+            _drop_owner(agent, owner)
+        logger.info("runtime %s: closed the replaced generation's session (session=%s); the live registration resumes "
+                    "its native binding", owner.name, getattr(agent, "session_id", "") or "none")
+    finally:
+        with _lifecycle_lock:
+            _retiring.discard(key)
+
+
+def _close_replaced_session(owner: AgentRuntime, agent: Any) -> None:
+    """Close the replaced owner's session for a handoff: a native runtime's ``close()`` failure propagates and leaves the
+    session in its slot (``NativeRuntime.close_session`` is best effort, which suits a retirement nothing follows)."""
+    from agent.native_runtime_host import NativeRuntime
+    if not isinstance(owner, NativeRuntime):
+        owner.close_session(agent)
+        return
+    session = owner.session(agent)
+    if session is not None:
+        session.close()
+    setattr(agent, owner.session_attr, None)
+
+
+def _replaced_by_successor(owner: AgentRuntime) -> bool:
+    """Under the lifecycle lock: ``owner`` was retired and a distinct, unretired registration of the same runtime (name
+    and api_mode) now serves the profile scope ``owner`` was registered in."""
+    live = get_runtime(owner.name)
+    return (owner in _retired and live is not None and live is not owner and live not in _retired
+            and lower_key(live.name) == lower_key(owner.name) and live.api_mode == owner.api_mode
+            and _registered_scope.get(live, "") == _registered_scope.get(owner))
+
+
+def retired_view(agent: Any, runtime: AgentRuntime) -> bool:
+    """A view of ``runtime`` serving ``agent`` is stale: its generation was retired and no longer owns this agent's
+    session, so late callbacks of its closed session must not reach the conversation a replacement now serves. Reads
+    without the lifecycle lock: plugin callbacks may run while an unload check holds it."""
+    return runtime in _retired and getattr(agent, "_agent_runtime_ref", None) is not runtime
 
 
 def unload_guard(runtime: AgentRuntime) -> UnloadGuard:

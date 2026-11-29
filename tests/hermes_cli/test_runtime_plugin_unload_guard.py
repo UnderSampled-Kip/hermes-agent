@@ -297,8 +297,7 @@ def test_idle_owner_agent_is_not_readmitted_after_explicit_unload(probe):
 
 
 def test_idle_owner_agent_is_not_readmitted_into_old_generation_after_force_reload(probe):
-    from agent.agent_runtime import Release, get_runtime, get_runtime_for_agent, release_after_turn
-    from hermes_cli.runtime_provider import RuntimeSelectionError
+    from agent.agent_runtime import get_runtime, get_runtime_for_agent
 
     home, manager, v1, make_agent = probe
     agent = make_agent()
@@ -310,15 +309,12 @@ def test_idle_owner_agent_is_not_readmitted_into_old_generation_after_force_relo
     assert v2 is not v1 and _teardown(home) == ["teardown v1"]
 
     kind, outcome = _second_turn(agent)
-    # neither the retired v1 on its closed resource, nor a silent move of the old session onto v2
-    assert _turns(home) == ["run_turn v1 resource_open=True"], _turns(home)
-    assert kind == "raised" and isinstance(outcome, RuntimeSelectionError), (kind, outcome)
-    assert get_runtime_for_agent(agent) is v1 and agent._probe_session is session
-    # rightful cleanup through the original owner releases the session; only then does the agent reach v2
-    assert release_after_turn(agent) == {"runtime_probe": Release.RELEASED}
-    assert _teardown(home) == ["teardown v1", "close-session v1"]
-    assert agent.run_conversation("three")["final_response"] == "ran v2-reloaded"
+    # the retired v1 never runs on its closed resource: it only closes its own session, and the turn runs on v2 in a
+    # session v2 opened itself (the live object never moves; test_runtime_plugin_reload_handoff covers the binding)
+    assert (kind, outcome) == ("ok", "ran v2-reloaded")
     assert _turns(home) == ["run_turn v1 resource_open=True", "run_turn v2-reloaded resource_open=True"]
+    assert _teardown(home) == ["teardown v1", "close-session v1"] and session.closed
+    assert get_runtime_for_agent(agent) is v2 and agent._probe_session.generation == "v2-reloaded"
 
 
 def test_owner_admission_racing_unload_is_refused_after_teardown(probe):
