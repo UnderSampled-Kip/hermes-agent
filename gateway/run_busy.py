@@ -218,13 +218,15 @@ class GatewayBusySessionMixin:
 
     async def _wake_for_leftover_external(self, result: Any, session_key: Optional[str]) -> None:
         """External text a turn handed back wakes the session as an internal notice: unlike a leftover /steer it is not
-        from the user, so it never becomes the next user turn."""
+        from the user, so it never becomes the next user turn. It names the conversation that held it, as any
+        completion does: the session authority admits nothing unpinned."""
         text = (result or {}).get("pending_external")
         if not text:
             return
         try:
             taken = await self._inject_watch_notification(
-                text, {"type": "pending_external", "external_id": uuid.uuid4().hex, "session_key": session_key})
+                text, {"type": "pending_external", "external_id": uuid.uuid4().hex, "session_key": session_key,
+                       "parent_session_id": result.get("session_id")})
         except Exception:  # health: allow BLE001 -- the turn's own reply is still to be sent; the loss is logged
             logger.warning("External text for session %s could not be admitted", session_key, exc_info=True)
             return

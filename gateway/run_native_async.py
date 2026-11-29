@@ -57,6 +57,15 @@ async def offer_native_completion(runner: Any, evt: dict, text: str, source: Any
     return True
 
 
+async def offer_running_turn(runner: Any, session_key: str, session_id: str, text: str) -> bool:
+    """True when this conversation's running turn took ``text`` as non-user input. False keeps the caller's durable FIFO
+    wake: the fallback is the row itself, and text a turn takes but never reads comes back as ``pending_external``."""
+    agent = live_session_agent(runner, session_key)
+    if agent is None or str(getattr(agent, "session_id", "") or "") != session_id:
+        return False
+    return await asyncio.to_thread(send, SessionRef(agent), text, external=True) is not Fate.MISSED
+
+
 async def deliver_worker_mail(runner: Any, mail: list[dict]) -> None:
     """Every word each controller has waiting, as one delivery. What a platform refused waits for a later tick."""
     from tools.process_registry import process_registry
