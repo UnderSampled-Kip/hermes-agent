@@ -376,6 +376,9 @@ def _merge_sticky_events(sync_data: dict[str, Any]) -> None:
 
 
 _RTC_REQUEST_PREFIX = "rtc-"  # message id of a handed-off voice request; its turn's answer replies to it
+# A voice answer is spoken only; a reply starting with this flag is also sent as a text in the turn's own chat.
+_RTC_SEND_TEXT_FLAG = "[[send_text]]"
+_RTC_SPOKEN_PREFIX = "rtc-spoken:"  # synthetic id of a voice answer that was spoken, not posted
 _CALL_COMMAND = re.compile(r"^[!/]call(?:\s+(accept|answer|hangup|end|decline|start|status))?$", re.I)
 _E2EE_INSTALL_HINT = "Install with: pip install 'mautrix[encryption]' asyncpg aiosqlite  (requires libolm C library)"
 
@@ -1297,8 +1300,10 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         voice_request = reply_to if isinstance(reply_to, str) and reply_to.startswith(_RTC_REQUEST_PREFIX) else None
         if voice_request:
             reply_to = None  # the anchor is a handed-off voice request, not a Matrix event to reply to
-            if self._rtc is not None:
-                self._rtc.note_reply(voice_request, content)
+            spoken = self._rtc_note_answer(voice_request, content)
+            if spoken is not None:
+                return SendResult(success=True, message_id=spoken)  # speech only: the voice is the reply
+            content = content.replace(_RTC_SEND_TEXT_FLAG, "").strip() or content  # no live call: post it
         last_event_id = None
         for chunk in self.truncate_message(
                 self.format_message(content), self.max_message_length, len_fn=self.message_len_fn):
@@ -1394,6 +1399,10 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
 
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
         voice_request = getattr(self, "_rtc_answer_events", {}).get(message_id)
+        if voice_request and str(message_id).startswith(_RTC_SPOKEN_PREFIX):
+            if self._rtc_note_answer(voice_request, content, message_id=message_id) is not None:
+                return SendResult(success=True, message_id=message_id)  # a streamed spoken answer: no Matrix edit
+            return await self.send(chat_id, content.replace(_RTC_SEND_TEXT_FLAG, "").strip() or content)
         if voice_request and self._rtc is not None:
             self._rtc.note_reply(voice_request, content)
         formatted = self.format_message(content)
@@ -2536,11 +2545,40 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             if reaction_event_id:
                 self._pending_reactions[(room_id, msg_id)] = reaction_event_id
 
+    def _rtc_note_answer(self, request_id: str, content: str, *, message_id: Optional[str] = None) -> Optional[str]:
+        """Give a voice request's answer to its live call. Returns the (synthetic) message id standing in for the
+        unposted reply, or None when no live call is waiting for it (the caller then posts it normally)."""
+        if self._rtc is None:
+            return None
+        spoken = content.replace(_RTC_SEND_TEXT_FLAG, "").strip() or content
+        if not self._rtc.note_reply(request_id, spoken):
+            return None
+        answers = self.__dict__.setdefault("_rtc_answers", {})
+        answers[request_id] = content  # the latest full answer, flag included: decides text delivery at completion
+        message_id = message_id or f"{_RTC_SPOKEN_PREFIX}{request_id}"
+        events = self.__dict__.setdefault("_rtc_answer_events", {})
+        events[message_id] = request_id
+        for store in (answers, events):
+            while len(store) > 256:
+                store.pop(next(iter(store)))
+        return message_id
+
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         msg_id, room_id = event.message_id, event.source.chat_id
         if event.metadata.get("matrix_rtc_voice"):
             if self._rtc is not None and msg_id:
-                self._rtc.note_turn_complete(msg_id, outcome == ProcessingOutcome.SUCCESS)
+                ok = outcome == ProcessingOutcome.SUCCESS
+                answer = self.__dict__.setdefault("_rtc_answers", {}).pop(msg_id, "")
+                if answer.lstrip().startswith(_RTC_SEND_TEXT_FLAG):
+                    # Explicitly requested text: one normal send in the turn's own chat; the voice confirms only
+                    # after it was delivered.
+                    text = answer.replace(_RTC_SEND_TEXT_FLAG, "").strip()
+                    result = await self.send(room_id, text) if text else SendResult(success=False)
+                    ok = ok and bool(result.success)
+                    self._rtc.note_reply(msg_id, (
+                        f"I sent you a text in this chat: {text[:300]}" if result.success else
+                        "I couldn't send that as a text."))
+                self._rtc.note_turn_complete(msg_id, ok)
             return
         if (not self._reactions_enabled or not msg_id or not room_id or outcome == ProcessingOutcome.CANCELLED
                 or event.metadata.get("matrix_reaction")):

@@ -575,12 +575,14 @@ class MatrixRTCService:
             "type": "room_context", "role": "assistant" if author == self.me[0] else "user", "author": author,
             "room": room_id, "text": text[:4000]}))
 
-    def note_reply(self, request_id: str, text: str) -> None:
-        """The handed-off request's turn sent (or edited) its answer: the voice may speak it."""
+    def note_reply(self, request_id: str, text: str) -> bool:
+        """The handed-off request's turn sent (or edited) its answer: the voice may speak it. True when the request
+        is pending on a live call (the answer reaches the voice), False when there is no such call."""
         call = self._pending_call(request_id)
         if call and text:
             self._spawn(call, self._send_consumer(call, {"type": "reply", "text": text[:8000], "final": False,
                                                          "request": call.pending[request_id]}))
+        return call is not None
 
     def note_turn_complete(self, request_id: str, ok: bool) -> None:
         """The handed-off request's turn finished: its last reply is the answer the voice should speak."""
