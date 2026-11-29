@@ -75,7 +75,12 @@ class RTCConfig:
             return os.environ.get(name, extra.get(key, default))
 
         enabled = str(get("MATRIX_RTC", "rtc", "")).strip().lower() in {"1", "true", "yes", "on"}
-        users = get("MATRIX_RTC_AUTO_ACCEPT_USERS", "rtc_auto_accept_users", "")
+        # Auto-join (see ``_auto_join``) has its own key: older builds read ``rtc_auto_accept_users`` with ring-only,
+        # encryption-unchecked semantics, so a rollback to one must not inherit this list.
+        users = get("MATRIX_RTC_AUTO_JOIN_USERS", "rtc_auto_join_users", "")
+        if get("MATRIX_RTC_AUTO_ACCEPT_USERS", "rtc_auto_accept_users", ""):
+            logger.warning("Matrix RTC: rtc_auto_accept_users is ignored by this build; use rtc_auto_join_users "
+                           "(and remove the old key so an older build does not auto-answer)")
         if isinstance(users, str):
             users = [u.strip() for u in users.split(",")]
         command = get("MATRIX_RTC_CONSUMER_COMMAND", "rtc_consumer_command", "")
@@ -146,6 +151,9 @@ class MatrixRTCService:
         self._lock = asyncio.Lock()
         self._closing = False
         self.joined: dict[str, set[str]] = {}  # room -> joined Matrix users (room membership, not call membership)
+        self._auto_tasks: set = set()  # pending auto-joins (kept referenced)
+        # room -> memberships present when someone hung Kip up: their refreshes must not pull Kip back in
+        self._auto_suppressed: dict[str, set[tuple[str, str, str]]] = {}
         self._inboxes: dict[str, asyncio.Queue] = {}
         self._workers: dict[str, asyncio.Task] = {}
 
@@ -274,6 +282,10 @@ class MatrixRTCService:
                     gone.append(room.pop(k))
         if key is None or key == self.me:
             return
+        for member in gone:
+            self._auto_suppressed.get(room_id, set()).discard((member.user_id, member.device_id, member.livekit_identity))
+        if parsed is not None and parsed.active() and parsed.user_id in self.config.auto_accept_users:
+            self._schedule_auto_join(room_id, parsed)
         call = self.calls.get(room_id)
         if call is None or call.state == "ended":
             return
@@ -349,21 +361,54 @@ class MatrixRTCService:
             self.calls[room_id] = call
         logger.info("Matrix RTC: incoming call %s from %s in %s", call.call_id, sender, room_id)
         self._spawn(call, self._ring_timeout(call))
-        if sender in self.config.auto_accept_users and await self.host._is_dm_room(room_id):
-            self._spawn(call, self._auto_accept(call))
+        if sender in self.config.auto_accept_users:
+            self._spawn(call, self._auto_join(room_id, sender, rung=True))
         else:
             await self._notice(room_id, "📞 Incoming call. Reply `!call accept` to answer or `!call hangup` to decline.")
 
-    async def _auto_accept(self, call: Call) -> None:
-        """Answer without a typed accept only when every device the caller is in the call with is trusted."""
-        peers = [m for m in self._participants(call) if m.user_id == call.controller]
-        if not peers or not all([await self._device_trusted(m.user_id, m.device_id) for m in peers]):
-            await self._notice(call.room_id, "📞 Incoming call from an unverified device. Reply `!call accept` to answer.")
+    def _schedule_auto_join(self, room_id: str, member: p.Membership) -> None:
+        if (member.user_id, member.device_id, member.livekit_identity) in self._auto_suppressed.get(room_id, set()):
+            return
+        task = asyncio.ensure_future(self._auto_join(room_id, member.user_id))
+        self._auto_tasks.add(task)
+        task.add_done_callback(self._auto_tasks.discard)
+        task.add_done_callback(_log_task_error)
+
+    async def _auto_gate(self, room_id: str, user_id: str) -> str:
+        """Why ``user_id``'s call presence may not bring Kip in ("" when it may)."""
+        if not await self._may_control(room_id, user_id) or self.me[0] not in self.joined.get(room_id, set()):
+            return "not authorized"
+        allowed = getattr(self.host, "_is_allowed_matrix_room_event", None)
+        if callable(allowed) and not await allowed(room_id):
+            return "room not allowed"
+        encrypted = getattr(self.host, "_rtc_room_encrypted", None)
+        if not callable(encrypted) or not await encrypted(room_id):
+            return "room not encrypted"
+        mine = [m for m in self._remote_members(room_id) if m.user_id == user_id]
+        if not mine:
+            return "not in the call"
+        if not all([await self._device_trusted(m.user_id, m.device_id) for m in mine]):
+            return "unverified device"
+        return ""
+
+    async def _auto_join(self, room_id: str, user_id: str, *, rung: bool = False) -> None:
+        """"If I'm in the call, then you join": an auto-join user's authenticated presence in a call in a room
+        Kip is in and allowed to use brings Kip in (no ring or typed accept needed). One join per call."""
+        existing = self.calls.get(room_id)
+        if existing is not None and existing.state not in {"ringing", "ended"}:
+            return
+        why = await self._auto_gate(room_id, user_id)
+        if why:
+            logger.info("Matrix RTC: not auto-joining %s for %s: %s", room_id, user_id, why)
+            if rung:
+                await self._notice(room_id, "📞 Incoming call from an unverified device. Reply `!call accept` to answer."
+                                   if why == "unverified device" else
+                                   "📞 Incoming call. Reply `!call accept` to answer or `!call hangup` to decline.")
             return
         try:
-            await self.accept(call.room_id, requested_by=call.controller)
+            await self.accept(room_id, requested_by=user_id)
         except CallError as exc:
-            logger.warning("Matrix RTC: auto-accept failed: %s", exc)
+            logger.info("Matrix RTC: auto-join of %s not needed or failed: %s", room_id, exc)
 
     async def on_decline(self, evt: Any) -> None:
         call = self.calls.get(str(evt.room_id))
@@ -469,6 +514,9 @@ class MatrixRTCService:
             raise CallError("there is no call in this room")
         if requested_by != self.me[0] and not await self._may_control(room_id, requested_by):
             raise CallError("only a user authorized in this room can end Kip's call")
+        # A hangup is a decision: the memberships present now must not auto-join Kip again when they refresh.
+        self._auto_suppressed[room_id] = {(m.user_id, m.device_id, m.livekit_identity)
+                                          for m in self._remote_members(room_id) if m.user_id in self.config.auto_accept_users}
         await self._end(call, reason)  # never waits for a join in progress: the join notices and unwinds
         return call.summary()
 
