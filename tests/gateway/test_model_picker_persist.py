@@ -427,7 +427,7 @@ async def test_uncached_model_switch_accepts_native_policy_on_an_ordinary_route(
     result = replace(_fake_switch_result(), api_mode="chat_completions")
     monkeypatch.setattr("hermes_cli.model_switch.switch_model", lambda **_kw: result)
 
-    runner = _make_store_runner(_FakePickerAdapter(), tmp_path / "sessions", monkeypatch)
+    runner = _make_store_runner(_FakePickerAdapter(), tmp_path / "sessions")
     source = _make_event("x").source
     session_key = runner._session_key_for_source(source)
     runner.session_store.get_or_create_session(source)
@@ -461,7 +461,7 @@ async def assert_cold_switch_refused(load_plugin, tmp_path, monkeypatch, picker,
     result = replace(_fake_switch_result(), api_mode=api_mode)
     monkeypatch.setattr("hermes_cli.model_switch.switch_model", lambda **_kw: result)
 
-    runner = _make_store_runner(_FakePickerAdapter(), tmp_path / "sessions", monkeypatch)
+    runner = _make_store_runner(_FakePickerAdapter(), tmp_path / "sessions")
     source = _make_event("x").source
     session_key = runner._session_key_for_source(source)
     runner.session_store.get_or_create_session(source)
@@ -490,7 +490,7 @@ async def test_uncached_model_switch_accepts_compatible_compaction_policy(tmp_pa
         monkeypatch,
         {"default": "old-model", "provider": "openrouter"},
     )
-    runner = _make_store_runner(_FakePickerAdapter(), tmp_path / "sessions", monkeypatch)
+    runner = _make_store_runner(_FakePickerAdapter(), tmp_path / "sessions")
     source = _make_event("x").source
     session_key = runner._session_key_for_source(source)
     runner.session_store.get_or_create_session(source)

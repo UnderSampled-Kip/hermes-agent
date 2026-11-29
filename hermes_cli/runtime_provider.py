@@ -375,20 +375,140 @@ def _external_api_modes() -> frozenset:
     return external_api_modes()
 
 
-def select_runtime(*, provider: str, api_mode: str, requested_provider: str = "", explicit: Optional[str] = None,
-                   model_cfg: Optional[dict[str, Any]] = None, base_url: str = "", target_model: Optional[str] = None) -> str:
-    """The ONE execution-runtime decision: explicit request/session > profile pin > provider > model default >
-    deprecated ``model.openai_runtime`` (only without a modern selection) > ordinary Hermes.
+def canonical_runtime_name(name: Any) -> str:
+    """``name`` as the registry spells it (``codex`` -> ``codex_app_server``, ``hermes`` -> ``default``); an unknown name
+    is returned lowercased, for ``select_runtime`` to refuse."""
+    key = str(name or "").strip().lower()
+    if not key:
+        return ""
+    from hermes_cli.plugins import discover_plugins
+    discover_plugins()
+    from agent.agent_runtime import get_runtime
+    rt = get_runtime(key)
+    return rt.name if rt is not None else key
 
-    Runtime is orthogonal to provider/auth/endpoint/model: only ``api_mode`` is returned; the resolved route is never
-    changed. ``default`` returns the provider's ordinary wire api_mode. An unknown name or a native runtime the resolved
-    route cannot serve raises ``RuntimeSelectionError`` (fail before execution, never another runtime)."""
+
+def runtime_owned_profile(provider: Any):
+    """The provider profile of a runtime-owned provider (``codex``, ``claude-code``: it means one runtime and uses that
+    runtime's own login), else None."""
+    name = str(provider or "").strip().lower()
+    if not name:
+        return None
+    try:
+        from providers import get_provider_profile
+        profile = get_provider_profile(name)
+    except Exception:
+        return None
+    return profile if profile is not None and getattr(profile, "runtime", "") and profile.name == name else None
+
+
+def _owned_provider_of(runtime_name: str) -> str:
+    """The runtime-owned provider that means ``runtime_name`` (to name it in an error), or ''."""
+    try:
+        from providers import list_providers
+        return next((p.name for p in list_providers() if getattr(p, "runtime", "") == runtime_name), "")
+    except Exception:
+        return ""
+
+
+def _registry_auth_type(provider: str) -> str:
+    try:
+        from hermes_cli.auth import PROVIDER_REGISTRY
+        return str(getattr(PROVIDER_REGISTRY.get(provider), "auth_type", "") or "")
+    except Exception:
+        return ""
+
+
+def credential_kind(provider: str, api_key: Any, *, auth_type: str = "") -> str:
+    """How a runtime would have to inject this resolved credential: ``api_key`` (a plain key), ``bearer`` (an Anthropic
+    OAuth/setup/adopted-login token, which Claude Code takes as ``ANTHROPIC_AUTH_TOKEN``), or ``login`` (a credential of a
+    provider whose auth is a Hermes-held OAuth/device login, e.g. the ChatGPT login of ``openai-codex``: it has no
+    injection path into any runtime, whatever token it resolves to)."""
+    if not api_key:
+        return "none"
+    if auth_type and auth_type not in ("api_key", "bearer"):
+        return "login"
+    if str(provider or "").strip().lower() == "anthropic":
+        from agent.anthropic_credentials import _is_oauth_token
+        return "bearer" if _is_oauth_token(str(api_key)) else "api_key"
+    return "api_key"
+
+
+def forwarded_route(agent: Any, runtime: Any) -> Optional[dict[str, Any]]:
+    """What a native ``runtime`` is handed instead of its own login: the REAL provider's resolved endpoint and credential
+    for ``agent`` (exactly what the ordinary loop would send), with the wire format and credential kind the runtime
+    must use to take them. None for the runtime's own provider (its CLI login is used, nothing is forwarded) and for a
+    runtime that cannot be pointed at an endpoint. ``select_runtime`` has already refused the pairings it cannot serve."""
+    provider = str(getattr(agent, "provider", "") or "").strip().lower()
+    if not getattr(runtime, "forward_api_modes", ()) or not provider or runtime_owned_profile(provider) is not None:
+        return None
+    base_url = str(getattr(agent, "base_url", "") or "")
+    key = getattr(agent, "api_key", "")
+    if not (isinstance(key, str) and key):
+        return None
+    from hermes_cli.providers import determine_api_mode
+    return {"provider": provider, "base_url": base_url, "api_key": key,
+            "wire_api_mode": determine_api_mode(provider, base_url, str(getattr(agent, "model", "") or "")),
+            "credential_kind": credential_kind(provider, key, auth_type=_registry_auth_type(provider))}
+
+
+_FORWARD_WARNED: set[tuple[str, str]] = set()
+
+
+def _check_forwarding(rt, name: str, *, provider: str, api_mode: str, base_url: str, route: Optional[dict[str, Any]]) -> None:
+    """A REAL provider on a native runtime that can be pointed at an endpoint: the runtime will be handed Hermes's
+    resolved endpoint and credential (exactly what the ordinary loop would send). Refuse, naming the runtime's own
+    provider, when the wire format is one the runtime cannot speak or the credential cannot be injected."""
+    own = _owned_provider_of(name)
+    hint = f" Use provider {own!r} to run it on its own login." if own else ""
+    if api_mode not in rt.forward_api_modes:
+        raise RuntimeSelectionError(
+            f"runtime {name!r} cannot run provider {provider!r}: its endpoint speaks {api_mode or 'an unknown wire format'}, "
+            f"and {name} accepts {', '.join(rt.forward_api_modes)}.{hint}")
+    if route is None:
+        return
+    kind = credential_kind(provider, route.get("api_key"), auth_type=_registry_auth_type(provider))
+    if kind == "none":
+        raise RuntimeSelectionError(
+            f"runtime {name!r} on provider {provider!r}: Hermes has no credential for it to forward.{hint}")
+    if kind not in rt.forward_credentials:
+        raise RuntimeSelectionError(
+            f"runtime {name!r} cannot be given provider {provider!r}'s credential: it is a "
+            f"{'Hermes-held OAuth/device login' if kind == 'login' else kind + ' credential'}, which {name} has no way to take "
+            f"(it accepts {', '.join(rt.forward_credentials) or 'none'}).{hint}")
+    if (provider, name) not in _FORWARD_WARNED:
+        _FORWARD_WARNED.add((provider, name))
+        logger.warning("runtime %s runs on provider %s's endpoint and credential from Hermes (it no longer uses its own login "
+                       "for this route; billing follows that credential). Use provider %s for the runtime's login.",
+                       name, provider, own or "<runtime provider>")
+
+
+def select_runtime(*, provider: str, api_mode: str, requested_provider: str = "", explicit: Optional[str] = None,
+                   model_cfg: Optional[dict[str, Any]] = None, base_url: str = "", target_model: Optional[str] = None,
+                   route: Optional[dict[str, Any]] = None) -> str:
+    """The ONE execution-runtime decision: runtime-owned provider > explicit request/session > profile pin > provider >
+    model default > deprecated ``model.openai_runtime`` (only without a modern selection) > ordinary Hermes.
+
+    A runtime-owned provider (``ProviderProfile.runtime``) means its runtime: it needs no ``provider_defaults`` entry, and
+    pairing it with another runtime is an error. Any other provider keeps its route; only ``api_mode`` is returned. A
+    native runtime on a real provider is handed that route's endpoint and credential (``route``: the resolved runtime
+    dict) when the runtime declares it can take one (``forward_api_modes``); an unknown name, a wire format or credential
+    it cannot take, or an unavailable runtime raises ``RuntimeSelectionError`` (fail before execution, never another
+    runtime). ``default`` returns the provider's ordinary wire api_mode."""
     # Runtime providers are loaded lazily with the rest of the profile's plugins; this is idempotent.
     from hermes_cli.plugins import discover_plugins
     discover_plugins()
     from agent.agent_runtime import get_runtime, runtime_names
     model = target_model or (model_cfg or {}).get("default") or ""
-    name = str(explicit or "").strip().lower() or _configured_runtime(provider, requested_provider, model)
+    chosen = canonical_runtime_name(explicit) or _configured_runtime(provider, requested_provider, model)
+    owner = runtime_owned_profile(provider) or runtime_owned_profile(requested_provider)
+    if owner is not None:
+        chosen = canonical_runtime_name(chosen)
+        if chosen and chosen != owner.runtime:
+            raise RuntimeSelectionError(
+                f"provider {owner.name!r} runs only on runtime {owner.runtime!r}; it cannot be paired with runtime {chosen!r}")
+        chosen = owner.runtime
+    name = canonical_runtime_name(chosen) or None
     if name is None:
         legacy = _maybe_apply_legacy_runtime(
             provider=provider, api_mode=api_mode, model_cfg=model_cfg, requested_provider=requested_provider)
@@ -403,9 +523,18 @@ def select_runtime(*, provider: str, api_mode: str, requested_provider: str = ""
             from hermes_cli.providers import determine_api_mode
             return determine_api_mode(provider or "", base_url or "")
         return api_mode
-    if not rt.eligible(provider, requested_provider):
-        raise RuntimeSelectionError(
-            f"runtime {name!r} cannot serve provider {provider!r}; refusing to fall back to another runtime")
+    if owner is None:
+        if rt.forward_api_modes:
+            # A caller holding an already-stamped route (an API-server locked session) passes the RUNTIME's api_mode:
+            # the provider's own wire is then derived from its endpoint, as ``forwarded_route`` does.
+            wire = api_mode
+            if api_mode in _external_api_modes():
+                from hermes_cli.providers import determine_api_mode
+                wire = determine_api_mode(provider or "", base_url or "", target_model or "")
+            _check_forwarding(rt, name, provider=provider, api_mode=wire, base_url=base_url, route=route)
+        elif not rt.eligible(provider, requested_provider):
+            raise RuntimeSelectionError(
+                f"runtime {name!r} cannot serve provider {provider!r}; refusing to fall back to another runtime")
     return rt.api_mode
 
 
@@ -1453,6 +1582,20 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     target_model overrides model_cfg["default"] when computing provider-specific api_mode (e.g.
     OpenCode Zen/Go where different models route through different API surfaces)."""
     requested_provider = resolve_requested_provider(requested)
+    if runtime_selection is None:
+        # ``--runtime`` on a CLI/TUI/one-shot launch: an explicit selection for this process (top precedence).
+        from agent.session_client_env import bound_client_env
+        client = bound_client_env()
+        runtime_selection = ((client.get("HERMES_INFERENCE_RUNTIME", "") if client is not None
+                              else get_secret_str("HERMES_INFERENCE_RUNTIME", "")).strip() or None)
+    owned = runtime_owned_profile(requested_provider)
+    if owned is not None:
+        # A runtime-owned provider is the runtime's own login: nothing to resolve, forward or pool here.
+        api_mode = select_runtime(
+            provider=owned.name, api_mode=owned.api_mode, requested_provider=owned.name, explicit=runtime_selection,
+            model_cfg=_get_model_config(), base_url="", target_model=target_model)
+        return {"provider": owned.name, "api_mode": api_mode, "base_url": "", "api_key": "", "source": "runtime-login",
+                "requested_provider": owned.name}
     from hermes_cli.left_core_migration import recover_for_provider
     recover_for_provider(requested_provider)  # a provider whose plugin left core: install it before resolving
     _raise_if_provider_disabled(requested_provider)
@@ -1471,7 +1614,7 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     api_mode = select_runtime(
         provider=runtime.get("provider", ""), api_mode=runtime.get("api_mode", ""), requested_provider=requested_alias,
         explicit=runtime_selection, model_cfg=_get_model_config(), base_url=runtime.get("base_url", "") or "",
-        target_model=target_model)
+        target_model=target_model, route=runtime)
     if api_mode != runtime.get("api_mode"):
         logger.info("runtime %s overrides the %s wire api_mode (source=%s); the Hermes-resolved provider/model are unchanged, but an "
                     "external runtime authenticates and routes through its own login/settings, not the resolved credential/endpoint",

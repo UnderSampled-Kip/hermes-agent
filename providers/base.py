@@ -310,6 +310,16 @@ class ProviderProfile:
     # plugin subclass's own positional options keep their constructor slots.
     _: KW_ONLY
 
+    # ── Runtime-owned providers (a runtime plugin's own login; empty = an ordinary provider) ──
+    # ``runtime``: the one execution runtime this provider means. Selecting the provider selects that runtime (no
+    # ``runtime.provider_defaults`` entry), and pairing it with another runtime is a selection error. Hermes holds no
+    # credential for it: the runtime's CLI uses its own login, so nothing is resolved, forwarded or pooled here.
+    runtime: str = ""
+    # ``aux_fallback_provider``: the ordinary Hermes provider whose credentials serve Hermes-side calls (title
+    # generation, compression summaries, the host client) while this provider is the main one; empty = none, those calls
+    # then follow ``auxiliary.<task>`` config only.
+    aux_fallback_provider: str = ""
+
     # ── L6: provider-owned setup + sign-in surfaces (all optional; None/empty = core's generic path) ──
     # ``account_card``: Accounts-tab card overrides ``{name, flow, cli_command, docs_url}`` for the
     # Desktop/dashboard (``/api/providers/oauth``); non-empty also lists a Keys-tab profile there.

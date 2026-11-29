@@ -148,6 +148,7 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
     model, route = resume_route(model_config, model=row.get("model"), billing_provider=row.get("billing_provider"),
                                 billing_base_url=row.get("billing_base_url"))
     provider, base_url, api_mode = (str(value or "").strip() for value in (route.provider, route.base_url, route.api_mode))
+    explicit_runtime = str(route.runtime or "").strip()
     service_tier = str(model_config.get("service_tier") or "").strip()
     reasoning_config = model_config.get("reasoning_config")
     from hermes_cli.runtime_provider import is_foreign_provider_endpoint
@@ -175,7 +176,8 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
         # Same dict-shaped override live /model switches use, so a DB-restored session keeps custom endpoint
         # metadata across resume and rebuilds (/new). Raw api_key is never persisted/restored.
         overrides["model_override"] = {
-            "model": model, "provider": provider or None, "base_url": base_url or None, "api_mode": api_mode or None}
+            "model": model, "provider": provider or None, "base_url": base_url or None, "api_mode": api_mode or None,
+            **({"runtime": explicit_runtime} if explicit_runtime else {})}
     if provider:
         overrides["provider_override"] = provider
     if isinstance(reasoning_config, dict):
@@ -220,6 +222,7 @@ def _runtime_model_config(agent, existing: dict | None = None) -> dict:
         # An empty dict is still a real (present) reasoning config.
         "reasoning_config": reasoning_config if isinstance(reasoning_config, dict) else None,
         "service_tier": getattr(agent, "service_tier", None),
+        "runtime": attr("_explicit_runtime"),  # the explicitly chosen runtime only; falsy deletes a stale one
     }
     for key, value in live.items():
         if value or isinstance(value, dict):
@@ -579,6 +582,8 @@ def _resolve_agent_model_runtime(model_override, provider_override) -> tuple[str
             # Failing identity recovery, still hand base_url to the direct-alias branch so pool/env credentials resolve.
             resolve_kwargs["explicit_base_url"] = override_base_url
         resolve_kwargs.update(requested=requested_provider, target_model=model or None)
+        if model_override.get("runtime"):  # the session's explicit runtime keeps its top slot across a rebuild/resume
+            resolve_kwargs["runtime_selection"] = model_override["runtime"]
         overrides = {k: model_override.get(k) for k in ("base_url", "api_key", "api_mode")}
         if not provider_norm and requested_provider:
             # The healed entry supplies its own endpoint and wire; the row's may be stamps from misrouted turns.
@@ -722,6 +727,8 @@ def _make_agent(
     if context_cwd_is_launch_artifact is None:
         context_cwd_is_launch_artifact = _context_cwd_is_launch_artifact(session)
     agent._context_cwd_is_launch_artifact = bool(context_cwd_is_launch_artifact)
+    if isinstance(model_override, dict) and model_override.get("runtime"):
+        agent._explicit_runtime = str(model_override["runtime"])  # carried by later model-only picks, persisted again
     if fallback_notice:
         # Emitted once at the start of the next turn via _emit_pending_fallback_notice -> status_callback.
         agent._pending_fallback_notice = fallback_notice

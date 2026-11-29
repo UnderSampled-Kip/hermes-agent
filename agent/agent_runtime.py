@@ -94,6 +94,16 @@ class AgentRuntime(ABC):
     harness_efforts: tuple[str, ...] = ()
     # Attached images reach the runtime as file references in the prompt text, never as native content parts.
     text_image_refs: bool = False
+    # Other spellings accepted wherever a runtime NAME is (``--runtime``, ``runtime.agent``, ``provider_defaults``);
+    # the canonical ``name`` is what gets stored and reported.
+    spellings: tuple[str, ...] = ()
+    # FORWARDING a real provider's route to this runtime. ``forward_api_modes``: the wire formats (the provider's ordinary
+    # api_mode, e.g. ``anthropic_messages``) of an endpoint the runtime can be pointed at; empty = it cannot be (the
+    # runtime then serves only providers ``eligible`` accepts, on its own login). ``forward_credentials``: the credential
+    # kinds it can inject ("api_key", "bearer"); a credential of another kind (an OAuth login) is a selection error.
+    # The runtime's OWN provider (``ProviderProfile.runtime``) is never forwarded anything: it uses its own login.
+    forward_api_modes: tuple[str, ...] = ()
+    forward_credentials: tuple[str, ...] = ()
 
     @abstractmethod
     def eligible(self, provider: str, requested_provider: str = "") -> bool:
@@ -212,6 +222,7 @@ class HermesRuntime(AgentRuntime):
     """Ordinary Hermes, dispatched like native runtimes: it owns its primary client, loop state and model/tool
     iteration (agent/hermes_runtime.py); the host keeps admission, preparation, persistence and delivery."""
     name, api_mode = DEFAULT_RUNTIME, ""
+    spellings = ("hermes",)
     progress = "host"
     post_final_work = "host"  # background delegation/processes are host-owned (process registry + completion queue)
 
@@ -264,11 +275,12 @@ def register_runtime(runtime: AgentRuntime, *, scope: Optional[str] = None) -> N
         raise ValueError(f"runtime {name!r}: post_final_work must be one of {POST_FINAL_WORK}, got {runtime.post_final_work!r}")
     if runtime.post_final_work == "runtime" and type(runtime).pending_work is AgentRuntime.pending_work:
         raise ValueError(f"runtime {name!r} declares post_final_work='runtime' but does not implement pending_work")
+    spelled = {lower_key(s) for s in runtime.spellings}
     for owner in _runtime_registry.list_providers(scope=scope):
         if lower_key(owner.name) == name:
             if scope is None and type(owner) is not type(runtime):
                 raise ValueError(f"runtime identifier {name!r} collides with runtime {owner.name!r}")
-        elif {name, mode} & {lower_key(owner.name), owner.api_mode} - {""}:
+        elif ({name, mode} | spelled) & ({lower_key(owner.name), owner.api_mode} | {lower_key(s) for s in owner.spellings}) - {""}:
             raise ValueError(f"runtime identifier {name!r}/{mode!r} collides with runtime {owner.name!r}")
     _runtime_registry.register(runtime, scope=scope)
     _registered_scope[runtime] = normalize_scope(scope)
@@ -290,7 +302,7 @@ def get_runtime(name_or_api_mode: Optional[str]) -> Optional[AgentRuntime]:
     """The live registration the active profile sees under this name or api_mode."""
     key = str(name_or_api_mode or "").strip().lower()
     return _runtime_registry.get_provider(key) or next(
-        (rt for rt in _runtime_registry.list_providers() if key and rt.api_mode == key), None)
+        (rt for rt in _runtime_registry.list_providers() if key and (rt.api_mode == key or key in rt.spellings)), None)
 
 
 def external_runtimes() -> list[AgentRuntime]:

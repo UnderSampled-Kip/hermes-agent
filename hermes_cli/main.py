@@ -2585,6 +2585,9 @@ def _prepare_agent_startup(args) -> None:
     # See #7994.
     if getattr(args, "yolo", False):
         os.environ["HERMES_YOLO_MODE"] = "1"
+    if getattr(args, "runtime", None):
+        # An explicit selection for everything this process resolves (``resolve_runtime_provider`` reads it).
+        os.environ["HERMES_INFERENCE_RUNTIME"] = str(args.runtime)
     if args.command in {None, "chat"} and _bypass_chat_launch(args):
         # Bypass launches are frozen by the gateway owner and executed out of process. This
         # client is a transport: no env mutation (it would ride into an authority spawn),

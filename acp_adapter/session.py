@@ -431,13 +431,14 @@ class SessionManager:
         # Ensure model is a plain string (not a MagicMock or other proxy).
         model_str = str(state.model) if state.model else None
         session_meta = {"cwd": state.cwd}
-        for key in ("provider", "base_url", "api_mode"):
+        for key, attr in (("provider", "provider"), ("base_url", "base_url"), ("api_mode", "api_mode"),
+                          ("runtime", "_explicit_runtime")):
             # Prefer the route's named form (``custom:<name>``) for provider: the bare kind a
             # named custom provider leaves on agent.provider cannot be re-resolved on resume (#139908).
             if key == "provider":
-                value = getattr(state.agent, "provider_route", None) or getattr(state.agent, key, None)
+                value = getattr(state.agent, "provider_route", None) or getattr(state.agent, attr, None)
             else:
-                value = getattr(state.agent, key, None)
+                value = getattr(state.agent, attr, None)
             if isinstance(value, str) and value.strip():
                 session_meta[key] = value.strip()
 
@@ -573,6 +574,7 @@ class SessionManager:
             agent = self._make_agent(
                 session_id=session_id, cwd=cwd, model=model, api_mode=meta.get("api_mode") or None,
                 requested_provider=meta.get("provider") or row.billing_provider,
+                runtime_selection=meta.get("runtime") or None,
                 base_url=meta.get("base_url") or row.billing_base_url)
         except Exception:
             logger.warning("Failed to recreate agent for ACP session %s", session_id, exc_info=True)
@@ -586,7 +588,8 @@ class SessionManager:
 
     def _make_agent(self, *, session_id: str, cwd: str, model: str | None = None,
                     requested_provider: str | None = None, base_url: str | None = None, api_mode: str | None = None,
-                    enabled_toolsets: list[str] | None = None, disabled_toolsets: list[str] | None = None):
+                    enabled_toolsets: list[str] | None = None, disabled_toolsets: list[str] | None = None,
+                    runtime_selection: str | None = None):
         """``enabled_toolsets``/``disabled_toolsets`` carry a live session's toolsets into a rebuild; ``None`` derives
         them from config (fresh session)."""
         if self._agent_factory is not None:
@@ -648,7 +651,8 @@ class SessionManager:
                              "named custom provider", exc_info=True)
         try:
             runtime = resolve_runtime_provider(
-                requested=requested, target_model=(model or default_model) or None)
+                requested=requested, target_model=(model or default_model) or None,
+                runtime_selection=runtime_selection or None)
             # The resolved key belongs to the resolved endpoint: a recorded base_url on another
             # origin (a row stamped by an earlier fallback build, #142714) would send it there.
             if base_url and runtime.get("base_url") and not _same_origin(base_url, runtime["base_url"]):
@@ -711,4 +715,5 @@ class SessionManager:
         route = str(requested or config_provider or "").strip()
         if route and kwargs.get("provider") == "custom":
             agent.provider_route = route
+        agent._explicit_runtime = str(runtime_selection or "")  # the session's explicit runtime only (never a derived one)
         return agent

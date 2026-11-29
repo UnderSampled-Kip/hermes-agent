@@ -1,5 +1,5 @@
 """An idle cached agent continues its native conversation on a force-reloaded runtime generation, through the real
-PluginManager, a real AIAgent and a real SessionDB. The fixture runtime is a generation-tagged plugin whose "native
+PluginManager, a real AIAgent and a real storage handle. The fixture runtime is a generation-tagged plugin whose "native
 session" is an in-process fake bound to the session row (``probe_native_id``), like Codex's thread id and Claude's
 session id; ``events.log`` records every open/run/close/teardown with the generation that did it."""
 from __future__ import annotations
@@ -9,6 +9,9 @@ from pathlib import Path
 
 import hermes_yaml as yaml
 import pytest
+
+from tests.fixtures.storage_read import transcript_rows
+from tests.gateway.fixtures.storage_handles import close_storage_handles  # noqa: F401  (autouse)
 
 MODE = "runtime_probe_mode"
 SID = "sess-reload-handoff"
@@ -83,7 +86,7 @@ def _events(home: Path) -> list[str]:
 @pytest.fixture
 def handoff(tmp_path, monkeypatch):
     from hermes_cli.plugins import _reset_plugin_managers_for_tests, discover_plugins, get_plugin_manager
-    from hermes_state import SessionDB
+    from tests.gateway.fixtures.storage_handles import storage_handle
 
     home = tmp_path / "profile"
     home.mkdir()
@@ -92,14 +95,14 @@ def handoff(tmp_path, monkeypatch):
     _write_plugin(home, "v1")
     discover_plugins()
     manager = get_plugin_manager()
-    db = SessionDB(tmp_path / "state.db")
+    db = storage_handle(home)
     agents = []
 
     def make_agent():
         from run_agent import AIAgent
         agent = AIAgent(api_key="stub", base_url="https://stub.invalid", provider="openai", api_mode=MODE, model="m1",
                         quiet_mode=True, skip_context_files=True, skip_memory=True, enabled_toolsets=[],
-                        session_db=db, session_id=SID)
+                        session_db=db, persistence=db, session_id=SID)
         agent._spawn_background_review = lambda **kw: None
         agents.append(agent)
         return agent
@@ -111,7 +114,6 @@ def handoff(tmp_path, monkeypatch):
             agent.close()
         manager.unload()
         _reset_plugin_managers_for_tests()
-        db.close()
 
 
 def _turn(agent, text, history):
@@ -130,7 +132,7 @@ def _first_turn(home, manager, make_agent):
 
 
 def _user_rows(db) -> list[str]:
-    return [row["content"] for row in db.get_messages(SID) if row["role"] == "user"]
+    return [row["content"] for row in transcript_rows(db, SID) if row["role"] == "user"]
 
 
 def test_idle_cached_agent_continues_the_same_native_conversation_on_the_reloaded_generation(handoff):
@@ -152,7 +154,7 @@ def test_idle_cached_agent_continues_the_same_native_conversation_on_the_reloade
                              "close v1 native-v1", "open v2-reloaded native-v1 resumed=True",
                              "run v2-reloaded native-v1"]
     assert old.closed and agent._probe_session is not old and agent._agent_runtime_ref is v2
-    assert db.get_session_model_config_value(SID, "probe_native_id") == "native-v1"
+    assert db.sessions.get_model_config_value(SID, "probe_native_id") == "native-v1"
     assert _user_rows(db) == ["remember amber", "which word?"]  # no row added by the handoff
 
     # a late callback of the closed v1 session cannot reach the conversation v2 now serves
@@ -161,7 +163,7 @@ def test_idle_cached_agent_continues_the_same_native_conversation_on_the_reloade
         with pytest.raises(RuntimeSelectionError, match="no longer serves"):
             late(old.host)
     assert agent._probe_session.generation == "v2-reloaded" and not agent._probe_session.closed
-    assert db.get_session_model_config_value(SID, "probe_native_id") == "native-v1"
+    assert db.sessions.get_model_config_value(SID, "probe_native_id") == "native-v1"
     # host async events now enter the live v2 session, never the retired one
     assert send(SessionRef(agent), "done", external=True) is Fate.DELIVERED
     assert _events(home)[-1] == "admit v2-reloaded native-v1"
@@ -181,7 +183,7 @@ def test_failed_replacement_fails_closed_and_keeps_the_session_and_binding(hando
         agent.run_conversation("which word?", conversation_history=history)
     # nothing was closed or rebound, and no new native conversation was started anywhere
     assert not old.closed and agent._probe_session is old and agent._agent_runtime_ref is v1
-    assert db.get_session_model_config_value(SID, "probe_native_id") == "native-v1"
+    assert db.sessions.get_model_config_value(SID, "probe_native_id") == "native-v1"
     assert not any(line.startswith(("open v2", "run v2", "close")) for line in _events(home))
 
     _write_plugin(home, "v3-fixed")  # the next good release adopts the same conversation
@@ -251,7 +253,7 @@ def test_failed_close_of_the_replaced_session_fails_closed_and_a_later_turn_retr
         agent.run_conversation("which word?", conversation_history=history)
     assert isinstance(refused.value.__cause__, RuntimeError) and "still draining" in str(refused.value)
     assert not old.closed and agent._probe_session is old and agent._agent_runtime_ref is v1
-    assert db.get_session_model_config_value(SID, "probe_native_id") == "native-v1"
+    assert db.sessions.get_model_config_value(SID, "probe_native_id") == "native-v1"
     assert not any(line.startswith(("open v2", "run v2", "close")) for line in _events(home))
 
     v1.control.pop("close_error")  # the later deliberate retry: the next turn closes it and hands off

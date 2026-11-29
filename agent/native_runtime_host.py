@@ -290,6 +290,15 @@ class NativeHost:
         return str(getattr(self._agent, "provider", "") or "")
 
     @property
+    def forwarded_route(self) -> Optional[dict]:
+        """Where this runtime is pointed when the route is a REAL provider's instead of the runtime's own: ``{provider,
+        base_url, api_key, wire_api_mode, credential_kind}`` exactly as Hermes resolved them (config, env or pool, as the
+        ordinary loop would), or None when the runtime uses its own login (its own provider) or cannot be pointed at an
+        endpoint. The credential is for injection into the runtime's launch only; never store, log or echo it."""
+        from hermes_cli.runtime_provider import forwarded_route
+        return forwarded_route(self._agent, self._runtime)
+
+    @property
     def requested_provider(self) -> str:
         """The provider name the user selected before resolution (``providers.<name>`` for a named custom one)."""
         return str(getattr(self._agent, "requested_provider", "") or "")

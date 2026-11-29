@@ -5,7 +5,7 @@ sidebar_label: Agent Runtimes
 
 # Agent Runtimes
 
-An **agent runtime** decides which loop runs a whole turn. It is independent of the model and provider you configured: choosing a runtime never changes which provider or model Hermes resolved, and Hermes never changes your provider to make a runtime work. What a native runtime does with the resolved credentials and endpoint is runtime-specific; see [Authentication and the auxiliary lane](#authentication-and-the-auxiliary-lane).
+An **agent runtime** decides which loop runs a whole turn. A route is *runtime + provider + model*, and the runtime is optional: choosing one never changes which provider or model Hermes resolved, and Hermes never changes your provider to make a runtime work. Each native runtime has an own [runtime-owned provider](#runtime-owned-providers) (`codex`, `claude-code`) that means "this runtime on its own login"; any other provider can also run on a native runtime, in which case Hermes [forwards that provider's endpoint and credential](#real-providers-on-a-native-runtime) to it. See also [Authentication and the auxiliary lane](#authentication-and-the-auxiliary-lane).
 
 Ordinary Hermes ships with Hermes; native runtimes are runtime plugins:
 
@@ -21,14 +21,15 @@ In every case Hermes keeps ownership of the selected tools and their executor, a
 
 Precedence, highest first:
 
-1. **Explicit request/session selection.** The API server `runtime` request field on chat completions, responses, Runs and session chat (see [API server: per-request runtime](./api-server.md#per-request-runtime)). `runtime: "default"` runs that task on ordinary Hermes without editing the profile. A surface adding a persistent session selector should pass the session choice only when the request has no override; this version has no Matrix session-runtime selector.
+0. **A runtime-owned provider** (`codex`, `claude-code`) means its runtime. It needs no `provider_defaults` entry, and pairing it with any other runtime (an explicit one, `runtime.agent`, a default) is a selection error.
+1. **Explicit selection.** `/model --runtime <name>` for a chat, CLI, TUI or ACP session, `--runtime <name>` on the CLI wherever `--provider` is accepted (`hermes`, `hermes chat`, `-z`, the TUI and `hermes acp`), a `runtime` key on a delegation route (including a `model_map` option, with the advanced-delegation plugin pin that carries it), and the API server `runtime` request field on chat completions, responses, Runs and session chat (see [API server: per-request runtime](./api-server.md#per-request-runtime)). `runtime: "default"` (or `hermes`) runs that task on ordinary Hermes without editing the profile. A gateway, classic CLI, TUI or ACP session saves an explicit runtime with its provider and model (never a derived one), so it survives a restart or resume and keeps this slot; a model-only `/model` keeps it, a provider change clears it, and a session that never chose one saves none and keeps following config. A CLI session owned by a gateway launch policy has no runtime slot and refuses `--runtime` with a message. Surfaces that store only a provider (`model.provider` and `/model --global`, a local session's launch policy, the API server's model lock) have no runtime slot: they follow config, and `--runtime` there is refused with a message rather than dropped.
 2. **Profile pin**, `runtime.agent` in the profile's `config.yaml`.
 3. **Provider default**, `runtime.provider_defaults.<provider>`. The explicitly requested provider identity is checked before the resolved provider class, so named endpoints can have their own policy.
 4. **Model default**, `runtime.model_defaults.<model>`, using the exact target model ID after model/alias resolution, not the profile's old model. No wildcard or model-family guessing.
 5. **Deprecated** `model.openai_runtime: codex_app_server`, honoured only without a modern selection (a deprecation warning is logged). Like `runtime.agent`, it fails closed: a runtime that is not registered, or cannot serve the resolved provider, is an error rather than a silent run on ordinary Hermes. It is the only legacy selector; `model.anthropic_runtime` and `model.runtime_overrides` remain removed.
 6. Ordinary Hermes.
 
-Thus a request wins over a session choice, then profile > provider > model. Empty selections inherit; `default` explicitly selects ordinary Hermes. A provider default is intentionally stronger than a model default, so a model rule does not override a matching provider rule. Defaults do not change the selected route or replace an incompatible runtime with another one.
+Thus an explicit choice wins, then profile > provider > model; a runtime-owned provider overrides all of them by refusing a different pairing. Empty selections inherit; `default` explicitly selects ordinary Hermes. A provider default is intentionally stronger than a model default, so a model rule does not override a matching provider rule. Defaults do not change the selected route or replace an incompatible runtime with another one.
 
 Because the setting lives in the profile's `config.yaml`, profiles are independent: switching from profile A (`runtime.agent: claude_code`) to profile B (unset) and back changes the runtime with the profile and nothing else.
 
@@ -48,6 +49,41 @@ claude_code:
 
 An unknown runtime name, or a native runtime the resolved provider cannot serve (for example `claude_code` on an OpenAI route), is an error before the turn starts. Hermes does **not** substitute another runtime.
 
+## Runtime-owned providers
+
+`codex` (from the codex-runtime plugin) and `claude-code` (from the claude-code-runtime plugin) are providers like any other (`model.provider`, `--provider`, `/model --provider`, delegation routes, cron, fallbacks, auxiliary routing), with one difference: they mean *the runtime CLI's own login and config*. Hermes holds no credential for them: nothing is resolved, pooled or forwarded, and the runtime's CLI authenticates itself. Selecting one selects its runtime. Each plugin supplies the provider's own metadata: the model catalogue for `/model` listing and validation, context windows, the capacity/usage reading for that login, and the provider Hermes-side calls use (`aux_fallback_provider`: `codex` -> `openai-codex`, `claude-code` -> `anthropic`, so titles, summaries and vision keep today's credentials and billing).
+
+Upstream treats `codex` and `claude-code` as legacy spellings of `openai-codex` and `anthropic`. With these plugins loaded the registered provider name wins: `--provider codex` is the Codex login, not Hermes's ChatGPT login. `openai-codex` still means "Hermes holds the ChatGPT login"; `anthropic` still means "Hermes holds an Anthropic credential".
+
+Accepted spellings of a runtime *name* (wherever one is accepted): `codex` for `codex_app_server`, `claude-code` for `claude_code`, `hermes` for `default`. The canonical id is what is stored and reported.
+
+## Real providers on a native runtime
+
+Any other provider can run on Claude Code or Codex (`runtime.provider_defaults`, `--runtime`, `/model --runtime`, a delegation route's `runtime`). Hermes resolves that provider's endpoint and credential exactly as its own loop would (config, environment or credential pool, honouring any `base_url` you configured), and hands them to the runtime in place of its login:
+
+- **Claude Code** gets `ANTHROPIC_BASE_URL` and the credential as `ANTHROPIC_API_KEY` (a key) or `ANTHROPIC_AUTH_TOKEN` (a bearer/OAuth token). It needs an Anthropic-format (`anthropic_messages`) endpoint.
+- **Codex** gets a `model_providers` entry (`base_url`, the key through an environment variable named by `env_key`, `wire_api`) selected for the session. It needs a Responses (`codex_responses`) or chat-completions endpoint.
+
+Whatever credential Hermes resolved for the provider is what the runtime gets: an API key, or an Anthropic OAuth/setup token (including a Claude Code login Hermes adopted into its pool), which Claude Code takes as a bearer. A pairing the runtime cannot serve is a selection error that names the provider to use instead (`claude-code`, `codex`): a provider whose endpoint speaks another wire format, a provider with no credential, or a credential with no way to be injected, which means only a provider whose auth is a Hermes-held OAuth/device login (such as `openai-codex`'s ChatGPT login, for Codex or Claude Code). It never falls back to another runtime or to the runtime's login. The runtime's own provider is never forwarded anything. The credential is for the runtime's launch only; it is not stored in sessions, bindings or logs.
+
+This changes the meaning of the old defaults: `runtime.provider_defaults: {anthropic: claude_code}` used to run Claude Code on its own login and now forwards Hermes's Anthropic credential (billing follows that key). To keep using the CLI's login, select the `claude-code` provider; for Codex, `codex`.
+
+```yaml
+model:
+  provider: codex            # Codex on its own login; no provider_defaults entry needed
+  default: gpt-6.1-sol
+runtime:
+  provider_defaults:
+    openrouter: default       # real providers still go through these (forwarded, when a native runtime is named)
+delegation:
+  backends:
+    model_map:
+      options:
+        - {name: opus, provider: claude-code, model: claude-opus-5-5}
+        - {name: sol,  provider: codex,       model: gpt-6.1-sol}
+        - {name: fwd,  provider: openai,      model: gpt-6.1-sol, runtime: codex}   # a real provider's key, run by Codex
+```
+
 ## Claude Code runtime
 
 Install the optional SDK extra (`pip install 'hermes-agent[claude-code]'`). If it is missing, Hermes attempts to install the pinned extra on first use where installation is permitted and otherwise reports what to install. The `claude` CLI must be installed and authenticated by its own means (`claude` login, or the CLI's own settings); Hermes does not log it in, hand it a credential or check which account it uses. See [Authentication and the auxiliary lane](#authentication-and-the-auxiliary-lane).
@@ -63,7 +99,7 @@ Claude owns the session. `/compress` runs the SDK's native `/compact` on that se
 
 ## Authentication and the auxiliary lane
 
-**Claude Code runtime authentication.** The `claude` CLI authenticates and routes by its own login and settings, apart from Hermes' provider credentials and `hermes auth`. That can be a subscription login, an API credential the CLI itself is configured with (for example its `apiKeyHelper` setting), or a proxy the CLI is configured for. Hermes does not choose among them and does not check which account, key or endpoint results. Anything the CLI reads from its own configuration, such as `CLAUDE_CONFIG_DIR` or its settings files, is left as it is.
+**Claude Code runtime authentication.** On the `claude-code` provider the `claude` CLI authenticates and routes by its own login and settings, apart from Hermes' provider credentials and `hermes auth` (for a real provider on Claude Code, see [Real providers on a native runtime](#real-providers-on-a-native-runtime): the forwarded credential replaces the login for that route). That can be a subscription login, an API credential the CLI itself is configured with (for example its `apiKeyHelper` setting), or a proxy the CLI is configured for. Hermes does not choose among them and does not check which account, key or endpoint results. Anything the CLI reads from its own configuration, such as `CLAUDE_CONFIG_DIR` or its settings files, is left as it is.
 
 What the CLI does not receive:
 

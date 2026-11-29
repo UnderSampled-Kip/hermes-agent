@@ -428,13 +428,21 @@ def _direct_endpoint_credentials(v: dict, explicit_request_overrides) -> dict:
         _merge_request_overrides(request_overrides, explicit_request_overrides),
     )
 
-def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_base_url: Optional[str] = None) -> dict:
+def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_base_url: Optional[str] = None,
+                                  runtime_selection: Optional[str] = None) -> dict:
     """``delegation.provider`` branch: full bundle via the runtime provider system. ``explicit_base_url`` is handed
-    to the resolver the way the main agent hands it ``model.base_url``: the provider keeps its own key on it."""
+    to the resolver the way the main agent hands it ``model.base_url``: the provider keeps its own key on it.
+    ``runtime_selection``: the route's explicit runtime (its ``runtime`` key); with a ``base_url``/``api_key`` on the
+    route they ride to the resolver as explicit overrides, which a native runtime is then handed (forwarded) like any
+    other real provider route."""
     configured_provider = v["provider"]
     try:
         from hermes_cli.runtime_provider import resolve_runtime_provider
         endpoint = {"explicit_base_url": explicit_base_url} if explicit_base_url else {}
+        if runtime_selection:
+            endpoint = {k: val for k, val in (("runtime_selection", runtime_selection),
+                                              ("explicit_base_url", explicit_base_url or v.get("base_url")),
+                                              ("explicit_api_key", v.get("api_key"))) if val}
         runtime = resolve_runtime_provider(requested=configured_provider, target_model=v["model"], **endpoint)
     except Exception as exc:
         raise ValueError(
@@ -445,7 +453,8 @@ def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_
         ) from exc
 
     api_key = runtime.get("api_key", "")
-    if not api_key:
+    own_login = runtime.get("source") == "runtime-login"  # a runtime-owned provider: the runtime's CLI holds the login
+    if not api_key and not own_login:
         endpoint_hint = f", or set delegation.api_key for {explicit_base_url}" if explicit_base_url else ""
         raise ValueError(
             f"Delegation provider '{configured_provider}' resolved but has no API key. "
@@ -462,7 +471,7 @@ def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_
     # A provider override is assembled into the child as one bundle (see _resolve_child_runtime), so it must
     # carry its own endpoint. ACP transports are addressed by command and native-SDK providers by their SDK,
     # so neither needs a URL; anything else without one would otherwise be built with no endpoint at all.
-    if (not runtime.get("base_url") and not pinned_command
+    if (not runtime.get("base_url") and not pinned_command and not own_login
             and configured_provider.strip().lower() not in _NATIVE_SDK_PROVIDERS):
         raise ValueError(
             f"Delegation provider '{configured_provider}' resolved without a base_url. "
@@ -496,10 +505,14 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
     with a user-facing message."""
     values = {k: str(cfg.get(k) or "").strip() or None for k in ("model", "provider", "base_url", "api_key")}
     values["api_mode"] = str(cfg.get("api_mode") or "").strip().lower() or None
+    runtime_selection = str(cfg.get("runtime") or "").strip() or None  # an explicit execution runtime for this child
     explicit_request_overrides = cfg.get("request_overrides") if isinstance(cfg.get("request_overrides"), dict) else None
     is_native_sdk_provider = (values["provider"] or "").strip().lower() in _NATIVE_SDK_PROVIDERS
 
-    if values["base_url"] and not is_native_sdk_provider:
+    if runtime_selection and not values["provider"]:
+        raise ValueError(f"Delegation route names runtime '{runtime_selection}' without a provider: a runtime runs a "
+                         f"provider's route (the runtime-owned providers are 'codex' and 'claude-code').")
+    if values["base_url"] and not is_native_sdk_provider and not runtime_selection:
         if (values["provider"] or "").lower() not in ("", "custom", "auto") and not values["api_key"]:
             # The parent's key belongs to the parent's provider: a named provider resolves its own key for this URL.
             named = _runtime_provider_credentials(values, explicit_request_overrides, values["base_url"])
@@ -520,7 +533,7 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
             values["model"], None, None, None, None,
             _merge_request_overrides(getattr(parent_agent, "request_overrides", None), explicit_request_overrides),
         )
-    return _runtime_provider_credentials(values, explicit_request_overrides)
+    return _runtime_provider_credentials(values, explicit_request_overrides, runtime_selection=runtime_selection)
 
 def _load_config() -> dict:
     """The ``delegation`` config section (read-only — do NOT mutate; no deepcopy, since this runs on

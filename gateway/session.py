@@ -481,7 +481,9 @@ def build_session_context_prompt(context: SessionContext, *, redact_pii: bool = 
 
 
 # /model override keys safe to persist; ``api_key``/``api_mode`` must NEVER reach sessions.json.
-PERSISTABLE_MODEL_OVERRIDE_KEYS = ("model", "provider", "base_url")
+# ``runtime`` is present only when a runtime was explicitly chosen for the session (``/model --runtime``); absent,
+# the runtime is derived from config (a runtime-owned provider, ``runtime.provider_defaults``...) on every rehydration.
+PERSISTABLE_MODEL_OVERRIDE_KEYS = ("model", "provider", "base_url", "runtime")
 
 
 def sanitize_model_override(override: Optional[dict[str, Any]]) -> Optional[dict[str, str]]:

@@ -153,11 +153,16 @@ def _session_override_uses_managed_oauth(override: Optional[dict]) -> bool:
     return (override.get("base_url") or "").rstrip("/") in managed_hosts
 
 
-def resolve_override_runtime_kwargs(provider: str, model: Optional[str], base_url: Optional[str]) -> dict:
+def resolve_override_runtime_kwargs(provider: str, model: Optional[str], base_url: Optional[str], *,
+                                    runtime_selection: Optional[str] = None) -> dict:
     """Credentials for a saved /model override: the provider's ordinary route (its api_mode and key
     order) when it serves the saved endpoint; a bare ``custom`` override at another endpoint (a model
-    alias) is resolved for that endpoint, never handed the profile route's key (#161848)."""
+    alias) is resolved for that endpoint, never handed the profile route's key (#161848).
+    ``runtime_selection``: the session's explicitly chosen runtime (``/model --runtime``)."""
+    from functools import partial
     from gateway.run import _resolve_runtime_agent_kwargs_for_provider as resolve
+    if runtime_selection:
+        resolve = partial(resolve, runtime_selection=runtime_selection)
     from hermes_cli.runtime_provider_custom import _route_key
     pinnable = str(provider).strip().lower() == "custom" and bool(_route_key(base_url))
     try:
@@ -182,7 +187,8 @@ def resolve_override_runtime_kwargs(provider: str, model: Optional[str], base_ur
 
 
 def _resolve_session_override_runtime(override: dict, *, managed_oauth: bool) -> dict:
-    runtime = resolve_override_runtime_kwargs(override["provider"], override.get("model"), override.get("base_url"))
+    runtime = resolve_override_runtime_kwargs(override["provider"], override.get("model"), override.get("base_url"),
+                                              runtime_selection=override.get("runtime") or None)
     if managed_oauth:
         if (runtime.get("provider") != override["provider"]
                 or (runtime.get("base_url") or "").rstrip("/") != override["base_url"].rstrip("/")

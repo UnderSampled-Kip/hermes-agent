@@ -1736,9 +1736,17 @@ def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_
     agent._reasoning_echo_flag = agent._read_reasoning_echo_from_config()
     # Empty base_url while the provider changes means upstream resolution failed; falling back to
     # the old provider's URL pairs the wrong host and persists via _primary_runtime. Fail loud.
-    # Same-provider re-select (credential refresh) may keep the URL. A moved route never keeps its old key.
-    agent.api_key = api_key or (NO_KEY_PLACEHOLDER if old_norm != new_norm or (base_url or agent.base_url or "").rstrip("/") != (agent.base_url or "").rstrip("/") else agent.api_key)
-    if base_url:
+    # Same-provider re-select (credential refresh) may keep the URL. A moved route never keeps its old key. A
+    # runtime-owned provider (``codex``, ``claude-code``) has no endpoint or Hermes credential by design: its runtime
+    # runs on its own login, so the old provider's URL and key are dropped, exactly as agent init leaves them
+    # (``_init_runtime_owned_client``).
+    from hermes_cli.runtime_provider import runtime_owned_profile
+    owned = runtime_owned_profile(new_provider) is not None
+    if not owned:
+        agent.api_key = api_key or (NO_KEY_PLACEHOLDER if old_norm != new_norm or (base_url or agent.base_url or "").rstrip("/") != (agent.base_url or "").rstrip("/") else agent.api_key)
+    if owned:
+        agent.base_url, agent.api_key, api_key = "", "", ""
+    elif base_url:
         agent.base_url = base_url
     elif old_norm != new_norm:
         raise ValueError(
@@ -1757,6 +1765,7 @@ def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_
         # A pool bound to the old provider is worse than none: the recovery guard rejects it.
         agent._credential_pool = None
         agent._credential_pool_entry_id = None
+    if agent._credential_pool is None and not owned:  # an owned provider's login is no Hermes credential to pool
         try:
             from agent.custom_entry_pool import load_route_pool
             agent._credential_pool = load_route_pool(new_provider, agent.base_url)
@@ -1765,7 +1774,12 @@ def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_
                 "switch_model: credential pool reload failed for %s (%s); "
                 "continuing without pool rotation this turn", new_provider, _pool_exc,
             )
-    _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new_norm)
+    if owned:
+        agent._anthropic_client, agent._anthropic_api_key, agent._is_anthropic_oauth = None, "", False
+        agent._client_kwargs = {}
+        agent.client, agent._primary_client_deferred = None, True
+    else:
+        _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new_norm)
     sync_credential_pool_entry_id(agent)
 
 

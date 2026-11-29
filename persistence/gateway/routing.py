@@ -149,13 +149,15 @@ class GatewayRuntime:
     provider: Optional[str] = None
     base_url: Optional[str] = None
     api_mode: Optional[str] = None
+    # An explicitly chosen agent runtime (``/model --runtime``, a runtime-owned provider), persisted with the route.
+    runtime: Optional[str] = None
 
     @property
     def is_empty(self) -> bool:
-        return self.provider is None and self.base_url is None and self.api_mode is None
+        return self.provider is None and self.base_url is None and self.api_mode is None and self.runtime is None
 
 
-_ROUTE_KEYS = ("provider", "base_url", "api_mode")
+_ROUTE_KEYS = ("provider", "base_url", "api_mode", "runtime")
 
 
 def _route(members: Mapping[str, JsonValue], *, keep_falsy: bool) -> GatewayRuntime:

@@ -142,7 +142,13 @@ class SlashCommandsMixin:
             provider = getattr(state.agent, "provider", None) or "auto"
             return f"Current model: {model}\nProvider: {provider}"
 
-        current_provider, target_provider, new_model = self._switch_model(state, args)
+        from hermes_cli.model_switch import parse_model_switch_args
+        request = parse_model_switch_args(args)  # ``--provider``/``--runtime`` ride the same parser as every /model
+        if request.errors:
+            return request.error_messages()[0]
+        raw = f"{request.explicit_provider}:{request.target}" if request.explicit_provider else request.target
+        current_provider, target_provider, new_model = self._switch_model(
+            state, raw or (state.model or ""), runtime=request.runtime)
         provider_label = getattr(state.agent, "provider", None) or target_provider or current_provider or "openrouter"
         logger.info("Session %s: model switched to %s", state.session_id, new_model)
         return f"Model switched to: {new_model}\nProvider: {provider_label}"

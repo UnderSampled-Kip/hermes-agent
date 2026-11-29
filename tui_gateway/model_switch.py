@@ -273,6 +273,7 @@ def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: 
             logger.warning("In-place model switch failed for TUI agent: %s", exc)
             raise ValueError(f"Model switch to {result.new_model} failed ({exc}); "
                              f"staying on {getattr(agent, 'model', current_model)}.") from exc
+        agent._explicit_runtime = str(getattr(result, "runtime", "") or "")  # explicit only; derived follows config
         _restart_slash_worker(sid, session)
         _persist_live_session_runtime(session)
         _persist_live_session_system_prompt(session)
@@ -312,11 +313,14 @@ def _apply_model_switch(
         cfg = load_config()
         user_provs = cfg.get("providers")
         custom_provs = get_compatible_custom_providers(cfg)
+    runtime = str(getattr(parsed_flags, "runtime", "") or "")  # ``--runtime``: an explicit runtime for this session
+    held = str(getattr(agent, "_explicit_runtime", "") or "")  # the one this session already chose explicitly
     result = switch_model(
-        raw_input=model_input, current_provider=current_provider, current_model=current_model,
-        current_base_url=current_base_url, current_api_key=current_api_key, is_global=persist_global,
-        explicit_provider=explicit_provider, user_providers=user_provs,
-        custom_providers=custom_provs)
+        raw_input=model_input or (current_model if runtime else ""), current_provider=current_provider,
+        current_model=current_model, current_base_url=current_base_url, current_api_key=current_api_key,
+        is_global=persist_global, explicit_provider=explicit_provider, user_providers=user_provs,
+        custom_providers=custom_provs, **({"runtime": runtime} if runtime else {}),
+        **({"current_runtime": held} if held else {}))
     if not result.success:
         raise ValueError(result.error_message or "model switch failed")
     if persist_global:  # the exact plan, incl. conditional clears: still before any confirm or commit
@@ -354,7 +358,8 @@ def _apply_model_switch(
     if pin_session_override and isinstance(session, dict) and not one_turn:
         session["model_override"] = {
             "model": result.new_model, "provider": result.target_provider,
-            "base_url": result.base_url, "api_key": result.api_key, "api_mode": result.api_mode}
+            "base_url": result.base_url, "api_key": result.api_key, "api_mode": result.api_mode,
+            **({"runtime": result.runtime} if getattr(result, "runtime", "") else {})}
     if persist_global:
         from hermes_cli.model_switch import persist_model_selection
         persist_model_selection(result)

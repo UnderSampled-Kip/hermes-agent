@@ -273,6 +273,7 @@ class CLIInitMixin:
         self._default_alias_route = (
             {"model": self.model, "provider": _startup_provider_override or None}
             if _startup_base_url_override and not (model or provider or base_url) else None)
+        self._explicit_runtime = ""  # an explicit runtime chosen in-session with /model --runtime (never a derived one)
 
         # Resolved lazily at use-time via _ensure_runtime_credentials().
         self.requested_provider = (
