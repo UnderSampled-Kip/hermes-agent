@@ -14,7 +14,7 @@ def test_string_turn_gets_prefetch_and_plugin_context_exactly_as_the_hermes_loop
     messages = [{"role": "assistant", "content": "earlier"}, {"role": "user", "content": "question"}]
     sent = native_turn_input(messages, 1, "question", PREFETCH, PLUGIN)
     assert sent == compose_user_api_content("question", PREFETCH, PLUGIN)
-    assert sent.startswith("question\n\n") and PREFETCH in sent and sent.endswith(PLUGIN)
+    assert sent.endswith("\n\nquestion") and PREFETCH in sent and PLUGIN in sent  # the user's words end the message
     assert messages[1]["content"] == "question"          # the transcript row is untouched
 
 
@@ -28,5 +28,5 @@ def test_list_content_is_sent_as_the_live_parts_that_already_carry_the_context()
 
 
 def test_a_turn_row_that_is_not_the_current_user_message_falls_back_to_the_submitted_text():
-    assert native_turn_input([], 0, "question", "", PLUGIN) == f"question\n\n{PLUGIN}"
-    assert native_turn_input([{"role": "assistant", "content": "x"}], 0, "question", "", PLUGIN) == f"question\n\n{PLUGIN}"
+    assert native_turn_input([], 0, "question", "", PLUGIN) == f"{PLUGIN}\n\nquestion"
+    assert native_turn_input([{"role": "assistant", "content": "x"}], 0, "question", "", PLUGIN) == f"{PLUGIN}\n\nquestion"

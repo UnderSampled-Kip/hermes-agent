@@ -116,7 +116,7 @@ def compose_multimodal_context_part(
     ext_prefetch_cache: str, plugin_user_context: str,
 ) -> Optional[str]:
     """The ephemeral context of one turn (memory prefetch + ``pre_llm_call``) as one text
-    block; ``None`` when nothing is injected. The string sidecar appends it to ``content``;
+    block; ``None`` when nothing is injected. The string sidecar puts it before ``content``;
     a multimodal (list) turn carries it as a durable text part (#71998)."""
     fenced = build_memory_context_block(ext_prefetch_cache) if ext_prefetch_cache else ""
     injections = [part for part in (fenced, plugin_user_context) if part]
@@ -130,11 +130,15 @@ def compose_user_api_content(
 
     Single source for the ``api_content`` sidecar and the wire bytes so they never drift
     (what turn N sends is what turn N+1 replays). ``None`` when nothing is injected or the
-    content is not a string (list content takes the text-part path)."""
+    content is not a string (list content takes the text-part path).
+
+    The context comes first and the user's own words end the message: a message that joins the
+    running turn (a busy redirect, a native ``priority: "now"`` message) then follows the user's
+    text directly, never with a capacity snapshot or other host context between the two."""
     if not isinstance(content, str):
         return None
     injection = compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context)
-    return None if injection is None else content + "\n\n" + injection
+    return None if injection is None else injection + "\n\n" + content
 
 
 def native_turn_input(
@@ -214,7 +218,9 @@ def _stamp_typed_ask_once(agent: Any, turn_user_msg: dict) -> None:
 
 def append_notes_to_multimodal_content(content: Any, notes: Optional[str]) -> bool:
     """Append must-deliver notes as a durable text part on a multimodal (list) user
-    message (the sidecar path returns ``None`` for non-string content)."""
+    message (the sidecar path returns ``None`` for non-string content). Unlike the string
+    sidecar the part stays last: an image turn's replay rebuild folds a leading text part into
+    the user's text, so a front part would not replay byte-identically."""
     if not notes or not isinstance(content, list):
         return False
     with suppress(Exception):

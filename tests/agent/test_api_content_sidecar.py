@@ -53,11 +53,11 @@ class TestComposeUserApiContent:
 class TestComposeMultimodalContextPart:
     def test_is_the_string_sidecar_injection_tail(self):
         """Both content shapes inject byte-identical context (#71998): the text part a list
-        turn carries is exactly what the string sidecar appends after ``content``."""
+        turn carries is exactly what the string sidecar puts before ``content``."""
         assert compose_multimodal_context_part("", "") is None
         sidecar = compose_user_api_content("hello", "likes tea", "CTX")
         part = compose_multimodal_context_part("likes tea", "CTX")
-        assert sidecar == "hello\n\n" + part
+        assert sidecar == part + "\n\nhello"
 
 
 class TestMemoryQueryText:
@@ -271,9 +271,9 @@ class TestPrologueStamping:
         assert msg["api_content"] == compose_user_api_content(
             "hello", ctx.ext_prefetch_cache, ctx.plugin_user_context
         )
-        assert msg["api_content"] == "hello\n\nPLUGIN-CTX"
+        assert msg["api_content"] == "PLUGIN-CTX\n\nhello"
         # The early persist saw the stamped sidecar (written in one insert).
-        assert agent.api_content_at_persist == "hello\n\nPLUGIN-CTX"
+        assert agent.api_content_at_persist == "PLUGIN-CTX\n\nhello"
 
     def test_no_stamp_without_injections(self):
         agent = _FakeAgent()
@@ -530,7 +530,7 @@ class TestWireInvariant:
         assert len(reqs) == 2
         sent_1 = _user_messages(reqs[0])[0]["content"]
         sent_2 = _user_messages(reqs[1])[0]["content"]
-        assert sent_1 == "hello please\n\nPLUGIN-CTX"
+        assert sent_1 == "PLUGIN-CTX\n\nhello please"
         assert sent_2 == sent_1  # repeated builds: identical bytes
 
         # The sidecar never reaches the provider.
@@ -571,7 +571,7 @@ class TestWireInvariant:
 
         # And the new current-turn message got its own injection + sidecar.
         current = _user_messages(_chat_requests(handler)[0])[-1]
-        assert current["content"] == "second question\n\nPLUGIN-CTX"
+        assert current["content"] == "PLUGIN-CTX\n\nsecond question"
 
     def test_multimodal_turn_sends_persists_and_replays_context_part(self, wire_env):
         """#71998: on a list-content (image) turn the ``pre_llm_call`` context reaches the
@@ -698,9 +698,9 @@ class TestPrologueMoaAndInPlaceBackfill:
 
         msg = ctx.messages[ctx.current_turn_user_idx]
         assert msg["content"] == "hello"
-        assert msg["api_content"] == "hello\n\nPLUGIN-CTX"
+        assert msg["api_content"] == "PLUGIN-CTX\n\nhello"
         agent._session_db.set_latest_user_api_content.assert_called_once_with(
-            "sess-1", "hello", "hello\n\nPLUGIN-CTX"
+            "sess-1", "hello", "PLUGIN-CTX\n\nhello"
         )
 
 

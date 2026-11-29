@@ -1290,12 +1290,14 @@ def _build_gateway_agent_history(
             if (inject_timestamps and role == "user" and isinstance(content, str) and not is_compaction_scaffolding(msg)
                     and not _stamped_steer):
                 rendered = _render_msg_ts(content, replay_timestamp, tz=_msg_tz)
-                # Preserve only a sidecar matching the complete rendered message,
-                # optionally followed by the normal context separator. Cleanup
-                # above already invalidated sidecars containing stripped content.
+                # Preserve only a sidecar matching the complete rendered message, with
+                # the turn's context before it (or, in rows written before that order,
+                # after it). Cleanup above already invalidated sidecars containing
+                # stripped content.
                 sidecar = entry.get("api_content")
                 if rendered != content and sidecar and not (
-                    sidecar == rendered or sidecar.startswith(rendered + "\n\n")
+                    sidecar == rendered or sidecar.endswith("\n\n" + rendered)
+                    or sidecar.startswith(rendered + "\n\n")
                 ):
                     entry.pop("api_content", None)
                 entry["content"] = rendered

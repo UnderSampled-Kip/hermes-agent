@@ -97,7 +97,7 @@ class TestPrologueRowAddressedBackfill:
 
         assert (
             ctx.messages[ctx.current_turn_user_idx]["api_content"]
-            == "hello\n\nPLUGIN-CTX"
+            == "PLUGIN-CTX\n\nhello"
         )
         agent._session_db.set_message_api_content.assert_not_called()
         agent._session_db.set_latest_user_api_content.assert_not_called()
@@ -240,7 +240,7 @@ class TestRealEarlyFlushAndOverrideLifecycle:
 
             rows = {r["id"]: r for r in transcript_rows(db, sid)}
             assert rows[t1_user_row["id"]]["api_content"] == "ok\n\nTURN-1-CTX"
-            assert rows[t2_user_row["id"]]["api_content"] == "ok\n\nTURN-2-CTX"
+            assert rows[t2_user_row["id"]]["api_content"] == "TURN-2-CTX\n\nok"
         finally:
             db.close()
 
@@ -265,7 +265,7 @@ class TestRowAddressedBackfillThroughTheWriterHandle:
             preflight_compressed=False,
         )
         agent.persistence.messages.set_message_api_content.assert_called_once_with(
-            "s1", 7, "question", "question\n\nPLUGIN CONTEXT")
+            "s1", 7, "question", "PLUGIN CONTEXT\n\nquestion")
         assert agent._session_db.method_calls == []
 
     def test_sidecar_after_in_place_compaction_stamps_the_newest_user_row(self):
@@ -274,7 +274,7 @@ class TestRowAddressedBackfillThroughTheWriterHandle:
             agent, [{"role": "user", "content": "question"}], 0, "", "PLUGIN CONTEXT", preflight_compressed=True,
         )
         agent.persistence.messages.set_latest_user_api_content.assert_called_once_with(
-            "s1", "question", "question\n\nPLUGIN CONTEXT")
+            "s1", "question", "PLUGIN CONTEXT\n\nquestion")
         assert agent._session_db.method_calls == []
 
     def test_multimodal_context_rewrites_the_row_by_id(self):
