@@ -84,7 +84,8 @@ async def test_the_conversation_starts_with_the_brief_and_kip_as_a_tool():
     # With a suggested opening the model writes its own welcome; mid-call silence gets one long, model-written poke.
     assert config["generate_welcome_message"] is True
     assert config["no_input_poke_sec"] == P.MIDCALL_POKE_S == 45 and config["generate_no_input_poke_text"] is True
-    tool, quiet = config["tools"]
+    tool, remember, hang_up, quiet = config["tools"]
+    assert hang_up["tool_schema"]["function"]["name"] == "hang_up"  # the voice's own hang-up (test_matrix_rtc_voice_hangup)
     assert quiet == {"type": "built_in", "name": "choose_not_to_respond", "tool_config": {"respond_after_sec": None}}
     assert tool["type"] == "custom_websocket" and tool["tool_schema"]["function"]["name"] == "dig_in"
     assert tool["tool_schema"]["function"]["strict"] is True and tool["allow_tool_chaining"] is False
@@ -344,3 +345,33 @@ async def test_a_call_without_a_brief_gets_phonics_own_welcome():
         assert ws.sent[0]["generate_welcome_message"] is expected, (welcome, opening)
         assert ws.sent[0]["system_prompt"].endswith("brief: missing") is welcome
         await voice.close()
+
+
+def test_remember_is_dig_ins_quick_sibling_for_recall_instead_of_guessing():
+    config = P.config_message(model="phonic-1.1", voice="", instructions="I", startup="", opening="none")
+    dig_in, remember = config["tools"][0], config["tools"][1]
+    function = remember["tool_schema"]["function"]
+    assert function["name"] == "remember" and function["parameters"]["required"] == ["question"]
+    for words in ("what we were doing", "what's pending", "whether something actually", "sentence or two",
+                  "otherwise guess", "use dig_in instead"):
+        assert words in function["description"]
+    assert {k: v for k, v in remember.items() if k != "tool_schema"} == {k: v for k, v in dig_in.items() if k != "tool_schema"}
+
+
+@pytest.mark.asyncio
+async def test_a_remember_call_is_a_quick_delegation():
+    ws = _WS([{"type": "ready_to_start_conversation"}])
+    voice, _ = _voice(ws)
+    await voice.open("Persona.")
+    ws.feed({"type": "tool_call", "tool_name": "remember", "tool_call_id": "r1",
+             "parameters": {"question": "Did the disk cleanup actually run?"}})
+    ws.feed({"type": "tool_call", "tool_name": "dig_in", "tool_call_id": "d1", "parameters": {"request": "Run it."}})
+    events = []
+    async for event in voice.events():
+        if event["type"] == "delegation":
+            events.append(event)
+        if len(events) == 2:
+            break
+    assert events == [{"type": "delegation", "id": "r1", "text": "Did the disk cleanup actually run?", "quick": True},
+                      {"type": "delegation", "id": "d1", "text": "Run it.", "quick": False}]
+    await voice.close()

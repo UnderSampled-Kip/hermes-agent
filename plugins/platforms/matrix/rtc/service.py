@@ -29,12 +29,22 @@ from .consumer import ConsumerSession, ConsumerTimeout, launch_subprocess
 logger = logging.getLogger(__name__)
 
 RING_TIMEOUT_S = 60.0
+# A call the voice itself ended (its ``hang_up`` tool, after the caller's goodbye had played out); Kip's call-end turn
+# follows as for any hang-up.
+VOICE_HANGUP_REASON = "the voice hung up after the caller said goodbye"
 # How long an inbound auto-join waits for Kip's call-start brief (his turn on the ring) before it answers without one.
 BRIEF_TIMEOUT_S = 20.0
+# ...and how long in all once a turn has the ring in hand (its processing started, or it was steered into the turn that
+# was running), still ringing. 2026-11-26: Kip's answer came 7.9 s after the ring (16:23, cold, with a ToolSearch
+# fetch) and 17.5 s after it (12:58, while reading docs; the caller had left at 15 s); a ring steered into a running turn
+# also waits for that turn's tool in flight. 30 s covers those with room, and the caller stays in the call meanwhile.
+BRIEF_CAP_S = 30.0
 # The voice's instructions are Hermes's own session-start assembly for the ``voice`` platform (SOUL, memory, user
 # profile and the voice's platform hint: ``agent.system_prompt.build_spoken_system_prompt``); Kip's brief rides as
 # startup data. A brief that failed or timed out (or a turn that ended without one) has the voice greet on its own.
 UNBRIEFED = frozenset({"turn_failed", "timeout", "turn_without_brief"})
+LATE_BRIEF = ("Your memory of this call has come through now (you picked up before it did). Use it from here on; "
+              "don't announce it.")
 MAX_MEMORY_CHARS = 6000
 MAX_OPENING_CHARS = 1000
 JOINED = frozenset({"joining", "calling", "active"})
@@ -70,6 +80,7 @@ class RTCConfig:
     consumer_cwd: str = ""
     ring_timeout_s: float = RING_TIMEOUT_S
     brief_timeout_s: float = BRIEF_TIMEOUT_S
+    brief_cap_s: float = BRIEF_CAP_S
     allow_insecure_loopback: bool = False  # fixtures only: http://127.0.0.1 services
     mode: str = "auto"  # auto (Matrix 2.0 when the homeserver supports sticky events) | matrix_2_0 | compatibility
     # Media keys are exchanged only with devices at least this trusted (mautrix TrustState). Element devices are
@@ -108,6 +119,7 @@ class RTCConfig:
                    consumer_command=tuple(command), consumer_cwd=str(get("MATRIX_RTC_CONSUMER_CWD", "rtc_consumer_cwd", "")),
                    ring_timeout_s=float(get("MATRIX_RTC_RING_TIMEOUT", "rtc_ring_timeout", RING_TIMEOUT_S) or RING_TIMEOUT_S),
                    brief_timeout_s=float(get("MATRIX_RTC_BRIEF_TIMEOUT", "rtc_brief_timeout", BRIEF_TIMEOUT_S) or BRIEF_TIMEOUT_S),
+                   brief_cap_s=float(get("MATRIX_RTC_BRIEF_CAP", "rtc_brief_cap", BRIEF_CAP_S) or BRIEF_CAP_S),
                    allow_insecure_loopback=str(get("MATRIX_RTC_ALLOW_LOOPBACK_HTTP", "rtc_allow_loopback_http", "")).lower()
                    in {"1", "true", "yes"},
                    mode=str(get("MATRIX_RTC_MODE", "rtc_mode", "auto") or "auto").strip().lower(),
@@ -186,6 +198,7 @@ class MatrixRTCService:
         self._consumer_factory = consumer_factory
         self._direct_factory: Optional[Callable[[], Any]] = None  # tests: a fake direct voice session
         self._briefs: dict[str, asyncio.Future] = {}  # room -> the ring waiting for Kip's call-start brief
+        self._ring_in_hand: set[str] = set()  # rooms whose waiting ring a turn has taken up (``ring_turn_started``)
         self._http = http
         self.calls: dict[str, Call] = {}
         self.members: dict[str, dict[tuple[str, str], p.Membership]] = {}
@@ -497,9 +510,18 @@ class MatrixRTCService:
         if wake is None or self.config.brief_timeout_s <= 0:
             return "", "", "none"
         waiting = self._briefs[room_id] = asyncio.get_running_loop().create_future()
+        self._ring_in_hand.discard(room_id)
+        started = asyncio.get_running_loop().time()
         try:
             await wake(room_id, user_id)
-            memory, opening, brief = await asyncio.wait_for(asyncio.shield(waiting), self.config.brief_timeout_s)
+            try:
+                memory, opening, brief = await asyncio.wait_for(asyncio.shield(waiting), self.config.brief_timeout_s)
+            except asyncio.TimeoutError:
+                more = self.config.brief_cap_s - (asyncio.get_running_loop().time() - started)
+                if room_id not in self._ring_in_hand or more <= 0:
+                    raise
+                logger.info("Matrix RTC: Kip's turn has the ring in %s; ringing up to %.0f s more", room_id, more)
+                memory, opening, brief = await asyncio.wait_for(asyncio.shield(waiting), more)
         except asyncio.TimeoutError:
             memory, opening, brief = "", "", "timeout"
         except Exception as exc:
@@ -507,6 +529,7 @@ class MatrixRTCService:
             memory, opening, brief = "", "", "turn_failed"
         finally:
             self._briefs.pop(room_id, None)
+            self._ring_in_hand.discard(room_id)
         logger.info("Matrix RTC: answering %s with brief status %s", room_id, brief)
         return memory, opening, brief
 
@@ -517,6 +540,26 @@ class MatrixRTCService:
             return False
         waiting.set_result((str(memory or "")[:MAX_MEMORY_CHARS], str(opening or "")[:MAX_OPENING_CHARS], "kip"))
         return True
+
+    def late_brief(self, room_id: str, memory: str, opening: str) -> bool:
+        """Kip's brief for a call that was already answered without it (``matrix_call`` answer after the pickup): the
+        voice gets it as silent context, to use from now on. False when there is no such call."""
+        from .voice_backend import startup_text
+        call = self.calls.get(room_id)
+        if call is None or call.state != "active" or call.brief not in UNBRIEFED or call.direct is None:
+            return False
+        text = startup_text(str(memory or "")[:MAX_MEMORY_CHARS], str(opening or "")[:MAX_OPENING_CHARS])
+        if not text:
+            return False
+        call.brief = "kip_late"
+        self._spawn(call, call.direct.thinking(f"{LATE_BRIEF}\n\n{text}"))
+        return True
+
+    def ring_turn_started(self, room_id: str) -> None:
+        """A turn has the ring in hand (its own, or the running turn it was steered into): the pickup waits for its
+        brief up to ``brief_cap_s`` instead of ``brief_timeout_s``."""
+        if room_id in self._briefs:
+            self._ring_in_hand.add(room_id)
 
     def ring_turn_done(self, room_id: str, ok: bool) -> None:
         """The ring's turn ended: without a brief it answers now, never waiting out the timeout."""
@@ -826,13 +869,17 @@ class MatrixRTCService:
                 if call.direct is not direct or call.state == "ended":
                     return
                 if event["type"] == "delegation":  # the room's session takes its turn (on the caller's latest words)
-                    await self._handoff(call, (event.get("text") or "")[:4000], event["id"][:200])
+                    await self._handoff(call, (event.get("text") or "")[:4000], event["id"][:200],
+                                        quick=bool(event.get("quick")))
                 elif event["type"] == "transcript" and self.dispatch_authorized(call.room_id):
                     heard += 1
                     await self.host._rtc_record_utterance(call.room_id, call.call_id, event["role"], event["text"][:8000],
                                                           event.get("id") or f"d{heard}")
                 elif event["type"] == "audio":
                     await self._send_consumer(call, {"type": "audio", "pcm": _b64(event["pcm"])})
+                elif event["type"] == "hangup":  # the voice ended the call after the caller's goodbye
+                    await self.hangup(call.room_id, requested_by=self.me[0], reason=VOICE_HANGUP_REASON)
+                    return
                 elif event["type"] == "error":
                     logger.warning("Matrix RTC: voice session error: %s", event.get("message"))
                 elif event["type"] == "closed":
@@ -843,7 +890,7 @@ class MatrixRTCService:
         if call.direct is direct and call.state != "ended":
             await self._end(call, reason or "voice session ended")
 
-    async def _handoff(self, call: Call, text: str, delegation_id: str = "") -> None:
+    async def _handoff(self, call: Call, text: str, delegation_id: str = "", *, quick: bool = False) -> None:
         """Delegated work goes to the call's backing room's normal text session, whatever the headcount: a group
         room's session for a group-backed call, the DM for a DM-backed one. Group-call speech is unattributed and
         is admitted as the call itself (never as the controller), only while room authorization holds for every
@@ -859,8 +906,8 @@ class MatrixRTCService:
         request_id = f"rtc-{uuid.uuid4().hex}"
         call.pending[request_id], call.delegations = delegation_id, call.delegations + 1
         try:
-            await self.host._rtc_deliver_voice_request(call.room_id, call.controller, text,
-                                                       request_id=request_id, attributed=attributed)
+            await self.host._rtc_deliver_voice_request(call.room_id, call.controller, text, request_id=request_id,
+                                                       attributed=attributed, **({"quick": True} if quick else {}))
         except Exception as exc:
             call.pending.pop(request_id, None)
             logger.warning("Matrix RTC: voice request delivery failed: %s", _safe(exc))

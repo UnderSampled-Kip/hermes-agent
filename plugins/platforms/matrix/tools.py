@@ -213,9 +213,14 @@ def matrix_call(args, **kw) -> str:
         elif action == "answer":
             async def brief():  # the ring's waiting future belongs to the gateway loop
                 return rtc.brief_answer(room_id, memory, opening)
-            if not on_gateway_loop(brief):
-                return tool_error("No call is ringing for you to answer in this room.")
-            result = {**(rtc.status(room_id) or {}), "state": "answering", "brief": "kip"}
+            if on_gateway_loop(brief):
+                result = {**(rtc.status(room_id) or {}), "state": "answering", "brief": "kip"}
+            else:  # already picked up without the brief: the voice gets it now
+                async def late():
+                    return rtc.late_brief(room_id, memory, opening)
+                if not on_gateway_loop(late):
+                    return tool_error("No call is ringing for you to answer in this room.")
+                result = {**(rtc.status(room_id) or {}), "brief": "kip_late"}
         elif action == "hangup":  # the call's own turn ends it as Kip
             result = on_gateway_loop(lambda: rtc.hangup(room_id, requested_by=rtc.me[0] if own_call else peer))
         else:
