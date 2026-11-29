@@ -8,6 +8,7 @@ for GatewayRunner (mixin bound via the MRO).
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import TYPE_CHECKING
 import asyncio
 import contextlib
@@ -333,6 +334,21 @@ class GatewayBusySessionMixin:
                     return None, None
         return pending_event, pending
 
+    async def _wake_for_leftover_external(self, result: Any, session_key: Optional[str]) -> None:
+        """External text a turn handed back wakes the session as an internal notice: unlike a leftover /steer it is not
+        from the user, so it never becomes the next user turn."""
+        text = (result or {}).get("pending_external")
+        if not text:
+            return
+        try:
+            taken = await self._inject_watch_notification(
+                text, {"type": "pending_external", "external_id": uuid.uuid4().hex, "session_key": session_key})
+        except Exception:  # health: allow BLE001 -- the turn's own reply is still to be sent; the loss is logged
+            logger.warning("External text for session %s could not be admitted", session_key, exc_info=True)
+            return
+        if not taken:
+            logger.warning("External text for session %s found no route and was dropped", session_key)
+
     def _merge_leftover_steer(
         self, result: Any, adapter: Any, source: SessionSource, session_key: Optional[str],
         pending_event: Optional[MessageEvent], pending: Optional[str],
@@ -564,9 +580,14 @@ class GatewayBusySessionMixin:
         return accepted
 
     def _steer_running_agent(self, running_agent: Any, text: str) -> bool:
-        """``running_agent.steer(text)`` plus fan-out to its active subagents (see
-        :meth:`_steer_active_subagents`); True when the parent or any child queued it."""
-        accepted = bool(running_agent.steer(text))
+        """Into the parent's running turn (``send``: a native runtime owns that turn, and ``steer``'s buffer is read only
+        by Hermes' own loop) plus fan-out to its active subagents (see :meth:`_steer_active_subagents`); True when the
+        parent or any child queued it."""
+        from agent.agent_runtime import Fate, SessionRef, live_native_session, send
+        if live_native_session(running_agent) is not None:
+            accepted = send(SessionRef(running_agent), text) is not Fate.MISSED or bool(running_agent.steer(text))
+        else:
+            accepted = bool(running_agent.steer(text))
         return bool(self._steer_active_subagents(running_agent, text)) or accepted
 
     async def _session_has_compression_in_flight(self, session_key: str) -> bool:

@@ -330,3 +330,23 @@ def suspend_self(environ: Optional[dict] = None, *, socket_path: str = FLY_API_S
         logger.warning("scale-to-zero: flaps suspend rejected: %s %s", status_line,  # health: allow HX017 -- flaps API error body
                        json.dumps(body)[:500])
     return answer
+
+
+def _delegations_active() -> bool:
+    from agent.subagents.background import active_count
+    return active_count() > 0
+
+
+def _processes_active() -> bool:
+    from terminal_backends.process_registry import process_registry
+    return bool(process_registry.has_any_active() or process_registry.pending_watchers)
+
+
+def _released_runtimes_active() -> bool:
+    from agent.agent_runtime import released_runtime_count
+    return released_runtime_count() > 0
+
+
+# Work no gateway task tracks that must block a suspend: (log label, probe).
+LIVE_WORK_PROBES = (("async-delegation", _delegations_active), ("bg-work", _processes_active),
+                    ("released-runtime", _released_runtimes_active))

@@ -6593,7 +6593,6 @@ export interface SideAgentCompletePayload {
   tool_use_id?: string | null
   output_file?: string | null
   description?: string | null
-  async_event_id?: string | null
 }
 /** ``methods_prompt`` restart body + ``agent_callbacks._preview_restart_callbacks``. */
 export interface PreviewRestartProgressPayload {

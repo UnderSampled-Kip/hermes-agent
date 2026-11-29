@@ -211,6 +211,9 @@ def drop_stale_api_content(msg: dict[str, Any]) -> None:
 
 
 STEER_DISPLAY_KIND = "steer"
+# Mirrors agent.prompt_builder: rows a mid-turn delivery (``/steer``, an external message) persisted.
+EXTERNAL_DISPLAY_KIND = "external"
+MID_TURN_DISPLAY_KINDS = (STEER_DISPLAY_KIND, EXTERNAL_DISPLAY_KIND)
 
 # The marker a mid-turn steer is delivered in (``agent.prompt_builder.format_steer_marker``, which documents it).
 # Here so storage can read a steer row's words, re-exported from ``agent.prompt_builder``.
@@ -1654,9 +1657,9 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
             # A summary carrier followed by a new user row is a deliberate durable shape after
             # retry/rewind; never mutate the persisted carrier (sanitizers merge copies later).
             and split_user_originated_turn(prev)[0] is None
-            # A /steer row that ended the previous run is already persisted; merging the next
-            # prompt into it would rewrite it in place and re-break replay parity.
-            and prev.get("display_kind") != STEER_DISPLAY_KIND
+            # A /steer or external row that ended the previous run is already persisted; merging
+            # the next prompt into it would rewrite it in place and re-break replay parity.
+            and prev.get("display_kind") not in MID_TURN_DISPLAY_KINDS
             # Plain-text only, and never a passive (``observed``) row into an addressed turn: the merged
             # row keeps observed=True, so replay would fold the addressed text into the group context.
             and _plain_text(prev.get("content", "")) and _plain_text(msg.get("content", ""))

@@ -1490,8 +1490,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             if not owns_queue():  # invalidated during STT: the event left with the stopped conversation
                 return None, None
 
-        # Leftover /steer (arrived after the last tool batch): deliver as the next user turn.
         pending_event, pending = self._merge_leftover_steer(result, adapter, source, session_key, pending_event, pending)
+        await self._wake_for_leftover_external(result, session_key)
 
         pending_event, pending = self._discard_pending_command(result, pending_event, pending)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
 

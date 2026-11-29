@@ -382,28 +382,40 @@ class InterruptControlMixin:
         self._turn_user_intervened = True
         return True
 
+    def queue_external(self, text: str) -> None:
+        """Hold a message that is not from the user for the next model request, apart from the steer buffer: a steer
+        carries user authority and a leftover one becomes the next user turn."""
+        with _ic_lock(self, "_pending_steer_lock"):
+            vars(self).setdefault("_pending_external", []).append(text)
+
+    def _drain_pending_external(self) -> list[str]:
+        with _ic_lock(self, "_pending_steer_lock"):
+            return vars(self).pop("_pending_external", [])
+
+    def _deliver_pending_external(self, messages: list) -> None:
+        """The held external text as one row after the tool results the transcript ends with. A transcript ending in
+        any other row is not at a tool boundary: the text waits for one, or for the turn to hand it back."""
+        from agent.prompt_builder import MID_TURN_DISPLAY_KINDS, external_user_row
+        tail = len(messages)
+        while tail and messages[tail - 1].get("display_kind") in MID_TURN_DISPLAY_KINDS:
+            tail -= 1
+        if tail and messages[tail - 1].get("role") == "tool":
+            texts = self._drain_pending_external()
+            if texts:
+                messages.append(external_user_row(texts))
+
     def redirect(self, text: str) -> bool:
         """Redirect the active turn without converting it into a new task: during a model request only that
         request is cancelled (completed messages kept, partial reasoning becomes assistant context, the
         correction is appended as a real user message, the loop retries); during tool execution it degrades
-        to ``steer()``; Codex app-server uses native ``turn/steer``. False when no live turn / empty text."""
+        to ``steer()``; a native runtime takes it through ``send``. False when no live turn / empty text."""
         if not text or not text.strip():
             return False
         cleaned = text.strip()
 
-        _native_steer = _ic_runtime_session_method(self, "request_steer")
-        if _native_steer is not None:
-            with _ic_lock(self, "_pending_redirect_lock"):
-                if self._interrupt_requested:
-                    return False
-            try:
-                accepted = bool(_native_steer(cleaned))
-                if accepted:
-                    self._turn_user_intervened = True
-                return accepted
-            except Exception:
-                logger.debug("native runtime steer failed", exc_info=True)
-                return False
+        from agent.agent_runtime import Fate, SessionRef, live_native_session, send
+        if live_native_session(self) is not None:
+            return send(SessionRef(self), cleaned, interrupt=True) is not Fate.MISSED
 
         # Never kill a tool to deliver guidance; the steer drain puts it on the final tool result.
         # A foreground terminal command would park that delivery until it exits (a 5-minute

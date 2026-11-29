@@ -153,7 +153,13 @@ def _shutdown_cached_aux_clients() -> None:
 _CLEANUP_STEPS = (
     ("_stop_cli_wake_word", Exception), ("_cleanup_all_terminals", Exception),
     ("_cleanup_all_browsers", Exception), ("_shutdown_cached_aux_clients", Exception),
+    ("_close_released_runtimes", Exception),
 )
+
+
+def _close_released_runtimes() -> None:
+    from agent.agent_runtime import close_released_runtimes
+    close_released_runtimes()
 
 
 def _gateway_owns_session_end(agent) -> bool:

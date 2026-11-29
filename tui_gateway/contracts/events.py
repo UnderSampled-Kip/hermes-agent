@@ -672,8 +672,6 @@ class SideAgentCompletePayload(Payload):
     tool_use_id: str | None = None
     output_file: str | None = None
     description: str | None = None
-    # The host event (``AgentRuntime.admit_async_event``) this autonomous result answers.
-    async_event_id: str | None = None
 
 
 event("background.complete", SideAgentCompletePayload, doc="A /background side agent finished.")

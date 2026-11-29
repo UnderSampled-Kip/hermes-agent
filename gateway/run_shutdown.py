@@ -346,15 +346,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             for t in self._background_tasks
         ):
             return True
-        def _delegations_active() -> bool:
-            from agent.subagents.background import active_count
-            return active_count() > 0
-
-        def _processes_active() -> bool:
-            from terminal_backends.process_registry import process_registry
-            return bool(process_registry.has_any_active() or process_registry.pending_watchers)
-
-        for label, probe in (("async-delegation", _delegations_active), ("bg-work", _processes_active)):
+        from gateway.scale_to_zero import LIVE_WORK_PROBES
+        for label, probe in LIVE_WORK_PROBES:
             with _log_suppressed(logging.DEBUG, f"scale-to-zero {label} check failed", exc_info=True):
                 if probe():
                     return True
@@ -818,7 +811,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
 
     # Drain / interrupt
     def _drain_work_counts(self) -> tuple:
-        """``(agents, cron, api, deferred, delegations)`` the drain waits on; a managed-worker turn is a chat turn."""
+        """``(agents, cron, api, deferred, delegations)`` the drain waits on: managed-worker turns are chat, released runtimes deferred."""
+        from agent.agent_runtime import released_runtime_count
         cron = self._active_cron_job_count()
         with suppress(Exception):  # restart: per profile; a scoped worker of any age outlives it
             from cron.scheduler import get_running_job_details
@@ -826,7 +820,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 cron = sum(not run["restart_safe"] for run in get_running_job_details()) + self._cron_fire_admissions()
         return (
             self._running_agent_count() + managed_turn_count(self), cron,
-            self._active_api_run_count(), self._active_deferred_agent_worker_count(),
+            self._active_api_run_count(), self._active_deferred_agent_worker_count() + released_runtime_count(),
             _active_async_delegation_count(),
         )
 
@@ -1852,6 +1846,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         if self._restart_requested and self._restart_detached:
             with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart: %s"):
                 await self._launch_detached_restart_command()
+        from agent.agent_runtime import close_released_runtimes
+        with _log_suppressed(logging.WARNING, "Released runtimes did not close: %s"):
+            await asyncio.wait_for(asyncio.to_thread(close_released_runtimes), timeout=30)
         await self._finalize_shutdown_agents(ctx.active_agents)
         # Idle cached agents too: their MemoryProviders may never have seen on_session_end().
         _cache_lock = getattr(self, "_agent_cache_lock", None)

@@ -8,9 +8,9 @@ AIAgent backs these services. Each member exists because a shipped runtime plugi
 agent facade, and it grows only with a consumer.
 
 The plugin's session object (stored in the ``session_attr`` slot through ``NativeHost.session``) answers ``close()``,
-``is_closed``, ``pending_work()``, ``request_interrupt()`` and ``admit_async(event)``; the host's lifecycle paths
-(release, close, unload guard, interrupt, async admission) use only those, plus the optional ``release_native``
-primitive.
+``is_closed``, ``pending_work()``, ``request_interrupt()``, ``send(text, *, external=False)``, ``release(on_closed)`` and
+``idle_seconds()``; the host's lifecycle paths (release, close, unload guard, interrupt, send) use only those, plus the
+optional ``release_native`` primitive.
 """
 from __future__ import annotations
 
@@ -19,8 +19,7 @@ import inspect
 import logging
 from typing import Any, Callable, Iterator, Optional
 
-from agent.agent_runtime import AgentRuntime, Release, _admit_on_session
-from agent.runtime_async_events import AsyncAdmission, AsyncEvent
+from agent.agent_runtime import AgentRuntime, Fate, Release
 from agent.runtime_host_helpers import _call_guarded
 from agent.runtime_turn_result import TurnResult
 
@@ -100,8 +99,25 @@ class NativeRuntime(AgentRuntime):
             return Release.RELEASED
         return Release.PENDING if self.pending_work(agent) else Release.RETAINED
 
-    def admit_async_event(self, agent: Any, event: AsyncEvent) -> AsyncAdmission:
-        return _admit_on_session(self.session(agent), event)
+    def release(self, agent: Any, on_closed: Callable[[], None]) -> None:
+        """The session owns the wait: it closes itself when its work ends, or stands down if a new turn starts on it."""
+        self.session(agent).release(on_closed)
+
+    def idle_seconds(self, agent: Any) -> float:
+        session = self.session(agent)
+        return session.idle_seconds() if session is not None else 0.0
+
+    def send(self, agent: Any, text: str, *, external: bool = False, interrupt: bool = False) -> Fate:
+        """The session owns the native protocol; with no live session, or a turn being stopped, nothing takes this. A
+        session whose ``send`` has no ``interrupt`` takes a redirect as it takes any other message."""
+        session = self.session(agent)
+        if session is None or getattr(agent, "_interrupt_requested", False):
+            return Fate.MISSED
+        cut = {"interrupt": True} if interrupt and "interrupt" in inspect.signature(session.send).parameters else {}
+        fate = session.send(text, external=external, **cut)
+        if fate is not Fate.MISSED and not external:
+            agent._turn_user_intervened = True
+        return fate
 
     def native_auto_compaction(self, agent: Any) -> bool:
         from agent.auto_compaction import host_auto_enabled

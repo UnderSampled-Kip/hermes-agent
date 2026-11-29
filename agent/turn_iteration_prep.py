@@ -177,6 +177,7 @@ def prepare_iteration(
     # tool row, never inserted mid-list). Otherwise it stays buffered for the post-tool drain or
     # the turn-end hand-back, so no row already sent or persisted is ever reordered.
     _deliver_pending_steer_at_tool_tail(agent, messages)
+    agent._deliver_pending_external(messages)
 
     # One-shot run-budget wrap-up notice at 80% of agent.run_budget_seconds, appended to the
     # newest tool result; off with no budget.

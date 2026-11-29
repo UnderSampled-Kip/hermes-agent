@@ -662,6 +662,10 @@ def _settle_leftover_steer(agent, result) -> None:
     leftover = settle_turn_end_steer(agent)
     if leftover:
         result["pending_steer"] = leftover
+    # External text comes back under its own key: it must never become a user turn.
+    external = "\n\n".join((getattr(agent, "_drain_pending_external", None) or list)())
+    if external:
+        result["pending_external"] = external
 
 
 def finalize_turn(

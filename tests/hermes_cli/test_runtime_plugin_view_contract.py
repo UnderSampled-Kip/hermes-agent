@@ -44,8 +44,8 @@ _UNSUPPORTED = {
         "runtime.pending_work = lambda agent: ()\n", "overrides host-owned agent hooks pending_work"),
 }
 # The agent-taking hooks of the runtime contract: each one is the host's for a plugin.
-_AGENT_HOOKS = ("admit_async_event", "close_session", "compact", "native_auto_compaction", "pending_work",
-                "release_after_turn", "request_interrupt", "run_turn", "session")
+_AGENT_HOOKS = ("close_session", "compact", "native_auto_compaction", "pending_work",
+                "release_after_turn", "request_interrupt", "run_turn", "send", "session")
 
 
 def _write(home: Path, body: str) -> None:
@@ -101,7 +101,7 @@ def test_every_agent_taking_hook_override_is_refused_by_the_registrar(hook):
 _VIEW_PLUGIN = '''
 from types import SimpleNamespace
 from agent.native_runtime_host import NativeHost, NativeRuntime
-from agent.runtime_async_events import AsyncAdmission, AsyncOutcome
+from agent.agent_runtime import Fate
 from agent.runtime_turn_result import turn_result
 SEEN = []  # (entry point, positional/keyword argument types) for every call the host makes into this plugin
 def seen(entry, *args):
@@ -112,8 +112,8 @@ class Session:
         seen('session.pending_work'); return ()
     def request_interrupt(self, *args):
         seen('session.request_interrupt', *args)
-    def admit_async(self, event):
-        seen('session.admit_async', event); return AsyncAdmission(AsyncOutcome.WOKEN)
+    def send(self, text, *, external=False):
+        seen('session.send', text); return Fate.DELIVERED
     def close(self):
         seen('session.close'); self.is_closed = True
 class Probe(NativeRuntime):
@@ -142,8 +142,7 @@ def register(ctx):
 def test_supported_entry_points_receive_only_views_through_real_dispatch(tmp_path, monkeypatch):
     import sys
 
-    from agent.agent_runtime import Release, admit_async_event, get_runtime, pending_runtime_work, release_after_turn
-    from agent.runtime_async_events import AsyncEvent, AsyncKind
+    from agent.agent_runtime import Fate, Release, SessionRef, get_runtime, pending_runtime_work, release_after_turn, send
     from hermes_cli.plugins import _reset_plugin_managers_for_tests, discover_plugins, get_plugin_manager
     from run_agent import AIAgent
 
@@ -170,13 +169,13 @@ def test_supported_entry_points_receive_only_views_through_real_dispatch(tmp_pat
         agent.compression_checkpoint_required = False
         history = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]
         assert agent._compress_context(list(history), "sys", force=True)[0] == history
-        assert admit_async_event(agent, AsyncEvent(AsyncKind.PEER, "evt-1", source="hermes:peer", body="hi")).outcome.value == "woken"
+        assert send(SessionRef(agent), "hi", external=True) is Fate.DELIVERED
         assert pending_runtime_work(agent) == ()
         agent.interrupt("stop")
         assert release_after_turn(agent) == {"runtime_probe": Release.RELEASED} and agent._probe_session is None
         entries = [entry for entry, _types in seen]
         assert entries[0] == "run_native_turn" and "compact_native" in entries and "compact_native.operation" in entries
-        assert {"session.admit_async", "session.pending_work", "session.request_interrupt",
+        assert {"session.send", "session.pending_work", "session.request_interrupt",
                 "session.close"} <= set(entries), entries
         for entry, types in seen:
             assert "AIAgent" not in types, (entry, types)  # no entry point ever receives the agent
