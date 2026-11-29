@@ -112,9 +112,12 @@ def test_the_voice_recalls_with_remember_instead_of_guessing_or_asking():
     from agent.prompt_builder import PLATFORM_HINTS
     hint = PLATFORM_HINTS["voice"]
     assert "fuzzy" not in hint and "something like" not in hint.split("brief: missing")[1][:200]  # no scripted line
-    assert "own it lightly and playfully, in your own words, and call remember at once to catch up" in hint
+    assert "own it lightly and playfully, in your own words, and call remember (or dig in) at once to catch up" in hint
     assert "rather than asking the caller" in hint
     assert "use it whenever you would otherwise guess" in hint and "use remember (or dig in)" in hint
+    # GPT-Live has no tools (its delegation is native, which the hint calls dig_in): remember falls back to it, as
+    # hang_up does (live 2026-11-28: with "call remember at once", an unbriefed GPT-Live never caught up).
+    assert "If you have no remember tool, dig in instead." in hint and "If you have no hang_up tool, dig in" in hint
 
 
 async def _takes_ring_slowly(svc, room_id):
