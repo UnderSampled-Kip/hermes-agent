@@ -559,12 +559,14 @@ The parent agent orchestrates its own workers with the same `delegate_task` tool
 {"action": "message", "subagent_id": "sa-0-1a2b3c4d", "message": "focus on pricing instead"}
 {"action": "stop",    "subagent_id": "sa-0-1a2b3c4d"}
 {"action": "close",   "subagent_id": "sa-0-1a2b3c4d"}
+{"action": "routes"}
 ```
 
 - **`list`** returns the conversation's live children (`subagent_id`, goal, status, `running_seconds`, `accepting_steer`, live transcript path) and its workers, each with its state, last message fates and transcript. Ids also come back in the spawn dispatch response as `subagent_ids`.
 - **`message`** steers a running worker without stopping it (delivery semantics below), or starts a finished one's next turn, and reports the fate: `delivered`, `queued` or `missed`. `redirect=true` also cuts the model request in flight. `steer` and `continue` are other names for it.
 - **`stop`** ends a worker's turn at its next iteration boundary, or a draining worker's background work, and the workers it controls; it stays resumable. The partial result still re-enters the conversation as a normal completion message.
 - **`close`** does the same and retires the worker for good.
+- **`routes`** lists the routes configured right now. The schema carries no route enum: a route added after a session started works at once, and an unknown one is refused with the live list.
 
 Control actions run synchronously in-turn (never backgrounded), are scoped to the caller's own spawn tree — a conversation can never see or control another session's children — and never consume the per-turn subagent spawn cap, so `stop` keeps working even after the cap is hit.
 

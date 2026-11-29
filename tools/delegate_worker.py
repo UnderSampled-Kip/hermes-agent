@@ -722,10 +722,19 @@ def _close(worker_id: str, parent_agent: Any) -> str:
     return json.dumps({"subagent_id": worker_id, "state": "closed"})
 
 
+def _routes(parent_agent: Any) -> str:
+    from tools.delegate_tool import _load_config
+    from tools.delegate_tool_routes import live_routes
+    routes, note = live_routes(_load_config(), parent_agent)
+    return json.dumps({"action": "routes", "routes": routes, **({"note": note} if note else {})}, ensure_ascii=False)
+
+
 def worker_action(action: str, subagent_id: Optional[str], message: Optional[str], parent_agent: Any, *,
                   background: bool = False, redirect: bool = False) -> str:
     """The conversation-level verbs of ``delegate_task``: every one takes a worker by id, whatever state it is in."""
     sid = (subagent_id or "").strip()
+    if action == "routes":
+        return _routes(parent_agent)
     if not sid:
         return tool_error(f"action='{action}' requires subagent_id (from the spawn response or action='list').")
     if action == "close":

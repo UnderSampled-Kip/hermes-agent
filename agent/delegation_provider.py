@@ -97,8 +97,10 @@ class DelegationProvider(ProviderBase):
         Called when the tool definitions are built for a session, never mid-conversation, and the
         result must be deterministic for a given ``config`` (same input, same bytes): the schema
         is part of the cached prompt prefix. Names in :data:`RESERVED_TASK_PARAMETERS` are
-        refused. An ``enum`` here is enforced by core before :meth:`route_task` runs, and a task
-        carrying a parameter this method did not declare is refused before it reaches you.
+        refused. An ``enum`` here is enforced by core, against live config at each call, before
+        :meth:`route_task` runs, and never sent to the model: a session's schema outlives config.
+        ``action='routes'`` lists the enum's live values. A task carrying a parameter this method
+        did not declare is refused before it reaches you.
         """
         return {}
 

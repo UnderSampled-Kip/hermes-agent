@@ -4,13 +4,14 @@
   "parameters": {
     "properties": {
       "action": {
-        "description": "Default 'spawn'. 'list' = your workers (running and idle), each message's fate, pending approvals; 'message' = reply to a worker (subagent_id + message): steers a running one, starts the next turn of an idle one, and reports the fate: delivered, queued or missed; 'stop' = end its current turn (it stays resumable); 'close' = retire it for good. These return immediately; goal/tasks are ignored unless spawning.",
+        "description": "Default 'spawn'. 'list' = your workers (running and idle), each message's fate, pending approvals; 'message' = reply to a worker (subagent_id + message): steers a running one, starts the next turn of an idle one, and reports the fate: delivered, queued or missed; 'stop' = end its current turn (it stays resumable); 'close' = retire it for good; 'routes' = the model routes configured right now. These return immediately; goal/tasks are ignored unless spawning.",
         "enum": [
           "spawn",
           "list",
           "message",
           "stop",
-          "close"
+          "close",
+          "routes"
         ],
         "type": "string"
       },

@@ -117,7 +117,7 @@ def test_selected_plugin_backend_extends_schema_and_routes_each_task(tmp_path, m
         assert get_active_provider(_load_config()).name == "probe-options"
         definition = _definition()
         option = _task_props(definition)["option"]
-        assert option["enum"] == ["fast", "deep", "refused"]
+        assert "enum" not in option and "action='routes'" in option["description"]  # checked live, at each call
         assert "deep: slow and careful" in option["description"]
         assert definition["description"].endswith("Pick an `option` per task.")
         # Byte-stable for a session: the same config yields the same definition.
@@ -365,7 +365,8 @@ def test_backend_settings_come_from_its_own_backends_block(tmp_path, monkeypatch
     _, manager = _home(tmp_path, monkeypatch, {"backend": "probe-options", "options": OPTIONS,
                                                "backends": {"model_map": {"options": OPTIONS}}})
     try:
-        assert _task_props(_definition())["option"]["enum"] == []
+        option = _task_props(_definition())["option"]
+        assert "fast" not in option["description"] and "enum" not in option
     finally:
         manager.unload()
 

@@ -848,6 +848,63 @@ def test_text_a_turn_never_read_wakes_the_worker_again(one):
     assert one.finals(2) == ["done", "read it"] and _state(one, sid, "idle") == "idle"
 
 
+# -- routes --------------------------------------------------------------------------------------------------------
+
+class Provider:
+    name = "fake_routes"
+    options = {"haiku": {"model": "claude-haiku-5-5", "provider": "anthropic"}}
+
+    def is_available(self):
+        return True
+
+    def task_parameters(self, config):
+        return {"option": {"type": "string", "enum": list(self.options), "description": "Which route."}}
+
+    def description(self, config):
+        return ""
+
+    def route_task(self, task, config):
+        return dict(self.options[task["option"]]) if task.get("option") else {}
+
+
+@pytest.fixture
+def routes(one):
+    provider = Provider()
+    provider.options = dict(Provider.options)
+    with patch("tools.delegate_tool_routes._active_provider", return_value=provider), \
+            patch("agent.delegation_registry.configured_backend", return_value=provider.name), \
+            patch("agent.delegation_backends.session_delegation_config", side_effect=lambda c, _p: c):
+        yield provider
+
+
+def test_the_schema_never_freezes_the_route_menu(routes):
+    from tools.delegate_tool import _build_dynamic_schema_overrides
+    option = _build_dynamic_schema_overrides()["parameters"]["properties"]["tasks"]["items"]["properties"]["option"]
+    assert "enum" not in option and "routes" in option["description"]
+
+
+def test_a_route_configured_after_the_session_started_works(routes, one):
+    routes.options["fable"] = {"model": "claude-fable-5-1", "provider": "anthropic"}
+    listed = one.act("routes")
+    assert [r["name"] for r in listed["routes"]] == ["haiku", "fable"] and listed["note"] == "Which route."
+    one.spawn("done", option="fable")
+    assert one.result()["model"] == "claude-fable-5-1"
+
+
+def test_an_unknown_route_names_the_live_ones(routes, one):
+    refused = one.spawn(option="opus")
+    assert "haiku" in json.dumps(refused)
+    assert not one.built
+
+
+def test_a_worker_keeps_its_route_across_turns(routes, one):
+    sid = one.spawn("first", option="haiku")["subagent_ids"][0]
+    one.result()
+    one.message(sid, "more", "second")
+    one.result()
+    assert one.turns[-1].child.model == "claude-haiku-5-5"
+
+
 def test_the_durable_table_exists_on_a_fresh_database(tmp_path):
     from hermes_state import SessionDB
     db = SessionDB(tmp_path / "state.db")

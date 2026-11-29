@@ -644,7 +644,7 @@ def delegate_task(
     if normalized_action in _CONTROL_ACTIONS:
         return _handle_control_action(normalized_action, subagent_id, message, parent_agent)
     if normalized_action and normalized_action != "spawn":
-        return tool_error(f"Unknown action '{action}'. Use spawn (default), list, message, stop or close.")
+        return tool_error(f"Unknown action '{action}'. Use spawn (default), list, message, stop, close or routes.")
 
     # Operator kill switch (TUI / delegation.pause RPC): blocks NEW spawns only.
     if is_spawn_paused():
@@ -930,9 +930,10 @@ DELEGATE_TASK_SCHEMA = {
                 "Default 'spawn'. 'list' = your workers (running and idle), each message's fate, pending approvals; "
                 "'message' = reply to a worker (subagent_id + message): steers a running one, starts the next turn of an "
                 "idle one, and reports the fate: delivered, queued or missed; "
-                "'stop' = end its current turn (it stays resumable); 'close' = retire it for good. "
+                "'stop' = end its current turn (it stays resumable); 'close' = retire it for good; 'routes' = the model "
+                "routes configured right now. "
                 "These return immediately; goal/tasks are ignored unless spawning.",
-                enum=["spawn", "list", "message", "stop", "close"],
+                enum=["spawn", "list", "message", "stop", "close", "routes"],
             ),
             "subagent_id": _p("string", "The worker to address (ids from the spawn response or action='list')."),
             "message": _p(

@@ -259,7 +259,7 @@ def _is_descendant_of(child_agent: Any, parent_agent: Any, max_hops: int = 8) ->
 # "spawn" (or omitted) keeps the historical spawn semantics.
 _CONTROL_ACTIONS = frozenset({"list", "steer", "stop"})
 # Addressed to a worker whatever its state, or to the conversation's workers as a whole (tools/delegate_worker.py).
-_WORKER_ACTIONS = frozenset({"message", "stop", "close"})
+_WORKER_ACTIONS = frozenset({"message", "stop", "close", "routes"})
 # Older names of ``message``: ``steer`` from before workers, ``continue`` from upstream #145331.
 _MESSAGE_ALIASES = frozenset({"steer", "continue"})
 

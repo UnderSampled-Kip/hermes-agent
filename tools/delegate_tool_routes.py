@@ -94,7 +94,37 @@ def schema_extension(config: Mapping[str, Any]) -> tuple[dict[str, dict[str, Any
     except Exception:  # plugin boundary: a broken provider costs its guidance, never the delegate_task tool
         logger.warning("delegation provider %s.description() raised", provider.name, exc_info=True)
         addendum = ""
-    return _declared_parameters(provider, config), addendum.strip() if isinstance(addendum, str) else ""
+    return {name: _unfrozen(schema) for name, schema in _declared_parameters(provider, config).items()}, (
+        addendum.strip() if isinstance(addendum, str) else "")
+
+
+def _unfrozen(schema: dict[str, Any]) -> dict[str, Any]:
+    """The schema is fixed for a session (cached prompt; a native thread holds it for its whole life), while routes
+    follow config: an enum here would reject a route added since. Core checks the live enum at each call instead."""
+    if "enum" not in schema:
+        return schema
+    live = {k: v for k, v in schema.items() if k != "enum"}
+    note = "Names listed here date from the session's start; action='routes' gives the live ones."
+    return {**live, "description": f"{live.get('description') or ''}\n{note}".strip()}
+
+
+_ROUTES_ABOUT_CHARS = 4_000
+
+
+def live_routes(config: Mapping[str, Any], parent_agent: Any) -> tuple[list[dict[str, Any]], str]:
+    """``(routes, about)`` of the session's backend, read now: the names a task may take, each with the parameter that
+    takes it, and the backend's own words on them (bounded)."""
+    from agent.delegation_backends import session_delegation_config
+    config = session_delegation_config(config, parent_agent)
+    try:
+        provider = _active_provider(config)
+    except DelegationRouteError as exc:
+        return [], str(exc)
+    declared = {param: schema for param, schema in _declared_parameters(provider, config).items()
+                if isinstance(schema.get("enum"), list)}
+    named = [{"name": value, "parameter": param} for param, schema in declared.items() for value in schema["enum"]]
+    about = "\n".join(str(schema.get("description") or "") for schema in declared.values())[:_ROUTES_ABOUT_CHARS]
+    return named, about or "This backend has no named routes: workers take the default subagent route."
 
 
 def _param_error(index: int, name: str, value: Any, schema: Mapping[str, Any]) -> Optional[str]:
