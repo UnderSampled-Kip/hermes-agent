@@ -56,18 +56,21 @@ _DESCRIPTION_DELIVERY = (
     "Otherwise runs in the background: dispatch returns live transcript paths and results re-enter "
     "as a new message when subagents finish{delivery}. Background results are delivered only "
     "BETWEEN your turns: finish whatever does not depend on them, then give a one-line status and END YOUR TURN. Never "
-    "wait or poll on transcripts, artifact files, or CI for a child.\n\n"
+    "wait or poll on transcripts, artifact files, or CI for a child. "
+    "A question from a worker is simply its final: reply with action='message'. See `action` for what you can do to one.\n\n"
 )
 _ONESHOT_DESCRIPTION_DELIVERY = "Parallel children are joined and their results return in this tool call.\n\n"
 _DESCRIPTION_HEAD = (
-    "Spawn isolated subagents. Each gets its own conversation, terminal session, and toolset, and only its final "
-    "summary returns to you.\n\n"
+    "Spawn workers: subagents in isolated contexts, each with its own conversation, terminal session, and toolset. "
+    "Only a worker's summary returns to you, but it stays resumable: action='message' with its subagent_id continues the "
+    "same conversation at any time, even after a restart; a worker you never message simply stays idle at no cost. Pass "
+    "every task in `tasks` — one entry spawns one worker, several run in parallel (limit in the tasks description).\n\n"
     + _DESCRIPTION_DELIVERY +
     "USE FOR: reasoning-heavy subtasks, work that would flood your context, or independent parallel workstreams.\n"
     "DO NOT USE FOR (use these instead):\n"
     "- Mechanical multi-step work with no reasoning needed -> execute_code\n"
     "- A single tool call -> call the tool directly\n"
-    "- Tasks needing user interaction -> subagents cannot ask questions\n"
+    "- Tasks needing user interaction -> a worker's question comes to YOU, never the user\n"
     "- Durable work that must survive this session -> cronjob or terminal(background=True, notify=True, "
     "persist_on_release=True); /stop, /new, or process exit halts running subagents (whole tree); each returns an "
     "'interrupted' completion with partial output.\n\n"
@@ -185,20 +188,21 @@ DELEGATE_TASK_SCHEMA: dict[str, Any] = {
             # delegations always run in the background. Unadvertised; do not re-add.
             "action": _p(
                 "string",
-                "Live control of running children: "
-                "'list' = ids/goals/status/transcripts; 'steer' = queue "
-                "course-correction text into one child without stopping it; 'stop' = end one child "
-                "early (partial result still returns); 'continue' = give a FINISHED child a follow-up: "
-                "it resumes its own conversation and returns like a spawn. "
-                "Control actions return immediately; tasks are ignored unless spawning.",
-                enum=["spawn", "list", "steer", "stop", "continue"], default="spawn",
+                "'list' = your workers (running and idle), each message's fate, pending approvals; "
+                "'message' = reply to a worker (subagent_id + message): steers a running one, starts the next turn of an "
+                "idle one, and reports the fate: delivered, queued or missed; "
+                "'stop' = end its current turn (it stays resumable); 'close' = retire it for good. "
+                "These return immediately; goal/tasks are ignored unless spawning.",
+                enum=["spawn", "list", "message", "stop", "close"], default="spawn",
             ),
-            "subagent_id": _p("string", "Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list')."),
+            "subagent_id": _p("string", "The worker to address (ids from the spawn response or action='list')."),
             "message": _p(
                 "string",
-                "Required for action='steer': the course correction, delivered to the child as a user "
-                "message after its current tool calls. Be directive and specific. "
-                "For 'continue': the child's next instruction.",
+                "For action='message': your reply or course correction. Be directive and specific.",
+            ),
+            "redirect": _p(
+                "boolean", "For action='message' to a running worker: cut the model request it is waiting on, instead of "
+                "waiting for its next boundary. A running tool is never cut.",
             ),
         },
         "required": [],
@@ -277,7 +281,7 @@ registry.register(
         max_iterations=args.get("max_iterations"), role=args.get("role"),
         background=_model_background_value(args, kw.get("parent_agent")), output_schema=args.get("output_schema"),
         images=args.get("images"), action=args.get("action"), subagent_id=args.get("subagent_id"), message=args.get("message"),
-        parent_agent=kw.get("parent_agent"),
+        redirect=args.get("redirect"), parent_agent=kw.get("parent_agent"),
     ),
     check_fn=check_delegate_requirements,
     emoji="🔀",

@@ -43,7 +43,7 @@ from agent.subagents.progress import (
     _safe_progress, format_batch_tag, format_subagent_failure_line,
 )
 from agent.subagents.registry import (
-    _CONTROL_ACTIONS, _active_subagents, _active_subagents_lock, _capture_gateway_steer_authority,
+    _CONTROL_ACTIONS, _MESSAGE_ALIASES, _WORKER_ACTIONS, _active_subagents, _active_subagents_lock, _capture_gateway_steer_authority,
     _handle_control_action, _is_descendant_of, _owns_subagent_record, _register_subagent, _unregister_subagent,
     get_subagent_attribution, interrupt_subagent, is_spawn_paused, list_active_subagents, set_spawn_paused,
     steer_subagent,
@@ -230,10 +230,11 @@ def _build_child_agent(
     override_reasoning_effort: Any = None,
     profile_home: Optional[Path] = None,
     override_service_tier: Optional[str] = None,  # a route's checked speed tier (agent/subagents/tuning.py)
-    # action='continue' rebuilds a finished child under its own id and session (agent/subagents/continuation.py).
+    # A worker's next turn, or action='continue', rebuilds a child under its own id and session
+    # (tools/delegate_worker.py, agent/subagents/continuation.py).
     subagent_id: Optional[str] = None,
     session_id: Optional[str] = None,
-    expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one refuses
+    expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one refuses the turn
 ):
     """Build (don't run) a child AIAgent on the main thread. override_* (from delegation config) replace parent
     inheritance so children can run on a different provider:model pair. ``profile_home`` builds (and later runs,
@@ -283,13 +284,13 @@ def _build_child_agent(
             override_acp_args=override_acp_args,
             routing_cfg=routing_cfg, override_reasoning_effort=override_reasoning_effort,
         )
-        # An inherited route re-resolves from the parent, which may have switched provider since: its transcript
-        # must not continue on another backend (or send another provider's key to its endpoint).
-        if expect_endpoint is not None and endpoint_identity(rt["provider"], rt["base_url"]) != tuple(expect_endpoint):
+        # A conversation cannot move: its transcript must not continue on another backend, nor another provider's key
+        # reach its endpoint. A worker row written before the digest carries the raw (provider, base_url).
+        if expect_endpoint is not None and tuple(expect_endpoint) not in (
+                endpoint_identity(rt["provider"], rt["base_url"]), (rt["provider"], rt["base_url"])):
             raise ValueError(
-                f"Subagent '{subagent_id}' ran on provider '{expect_endpoint[0]}', and its route now resolves to "
-                f"provider '{rt['provider']}' or a different endpoint (the parent switched since), so its "
-                "conversation cannot continue on the same backend. Spawn a new task instead."
+                f"Worker '{subagent_id}' ran on provider '{expect_endpoint[0]}', and its route now resolves to provider "
+                f"'{rt['provider']}' or a different endpoint, so its conversation cannot continue. Spawn a new worker."
             )
         if override_service_tier:
             rt["service_tier"] = override_service_tier
@@ -378,9 +379,11 @@ def _build_child_agent(
         child._session_init_model_config["_delegate_from"] = parent_sid
         child._session_init_model_config[SUBAGENT_ID_KEY] = subagent_id
     child._delegate_profile_home = profile_home  # _ChildRun.await_child runs the conversation in this scope
-    child._delegate_resume = {  # for action='continue'
-        "goal": goal, "context": context, "toolsets": list(child_toolsets),
-        "endpoint": endpoint_identity(rt["provider"], rt["base_url"]),  # a digest: the URL may carry a key
+    child._delegate_owner_home = _parent_live_home(parent_agent)  # where this worker's wakes go, whatever scope it runs in
+    child._delegate_resume = {  # what a worker's next turn / action='continue' rebuilds from: never a credential
+        "goal": goal, "context": context, "toolsets": list(child_toolsets), "role": effective_role,
+        "model": getattr(child, "model", None) or model,
+        "endpoint": list(endpoint_identity(rt["provider"], rt["base_url"])),  # a digest: the URL may carry a key
     }
     if child_pool is not None:
         child._credential_pool = child_pool
@@ -507,8 +510,9 @@ def _build_children(
     rebuild: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[list[tuple], Optional[str]]:
     """Build every child on the main thread (construction is not thread-safe), each on its task's route;
-    ``(children, None)`` or ``([], error)`` on an explicit-pin preflight failure. ``rebuild`` (action='continue')
-    gives per-task builder kwargs (toolsets, model, subagent_id, session_id) that replace the spawn defaults."""
+    ``(children, None)`` or ``([], error)`` on an explicit-pin preflight failure. ``rebuild`` (a worker's next turn,
+    action='continue') gives per-task builder kwargs (toolsets, model, subagent_id, session_id) over the spawn defaults."""
+    from agent.delegation_provider import RESERVED_TASK_PARAMETERS
     from agent.subagents.live_log import wrap_progress_callback
     from agent.subagents.output_schema import append_output_contract
     children = []
@@ -525,7 +529,7 @@ def _build_children(
                 task_index=i, goal=t["goal"], context=_child_context, max_iterations=max_iterations,
                 task_count=len(task_list), parent_agent=parent_agent, role=_normalize_role(t.get("role") or top_role),
                 **_route_overrides(route),
-                # A spawn always inherits the parent's toolsets; a continued child keeps its own.
+                # A spawn always inherits the parent's toolsets; a worker's next turn keeps its own.
                 **{"toolsets": None, "model": route.creds["model"], **(rebuild[i] if rebuild else {})},
             )
         except ValueError as exc:
@@ -537,6 +541,7 @@ def _build_children(
         pin_child_service_tier(child, route.creds)
         if isinstance(getattr(child, "_delegate_resume", None), dict):
             child._delegate_resume["route"] = route
+            child._delegate_resume["route_params"] = {k: v for k, v in t.items() if k not in RESERVED_TASK_PARAMETERS}
         if _task_schema is not None:
             with _quiet("Could not attach output schema to child %d", i):
                 child._delegate_output_schema = _task_schema
@@ -612,12 +617,12 @@ def delegate_task(
     max_iterations: Optional[int] = None, role: Optional[str] = None, background: Optional[bool] = None,
     output_schema: Optional[dict[str, Any]] = None, images: Optional[list[str]] = None, action: Optional[str] = None,
     subagent_id: Optional[str] = None, message: Optional[str] = None, parent_agent=None,
-    credentials_cfg: Optional[dict[str, Any]] = None,
+    credentials_cfg: Optional[dict[str, Any]] = None, redirect: Optional[bool] = None,
 ) -> str:
-    """Spawn child agents (single ``goal`` or ``tasks=[...]`` batch) or control running ones. ``action``
-    list/steer/stop run synchronously and bypass the pause gate, depth limit and async dispatch. ``role`` is legacy
-    (per-task beats top-level; capability is depth-derived). Returns JSON with one results entry per task, or a
-    dispatch handle when running in the background."""
+    """Spawn workers (single ``goal`` or ``tasks=[...]`` batch) or address existing ones by ``action``: those run
+    synchronously and bypass the depth limit and async dispatch; only a ``message`` that starts a worker's next turn
+    dispatches like a spawn. ``role`` is legacy (per-task beats top-level; capability is depth-derived). Returns JSON
+    with one results entry per task, or a dispatch handle when running in the background."""
     if parent_agent is None:
         return tool_error("delegate_task requires a parent agent context.")
     from tools.context import host_feature_refusal
@@ -625,13 +630,17 @@ def delegate_task(
         return tool_error(refusal)
 
     normalized_action = (action or "").strip().lower()
-    if normalized_action == "continue":
-        from agent.subagents.continuation import continue_subagent
-        return continue_subagent(subagent_id, message, parent_agent, background=is_truthy_value(background, default=False))
+    if normalized_action in _MESSAGE_ALIASES or normalized_action in _WORKER_ACTIONS:
+        from tools.delegate_worker import worker_action
+        return worker_action(
+            "message" if normalized_action in _MESSAGE_ALIASES else normalized_action, subagent_id, message, parent_agent,
+            redirect=is_truthy_value(redirect, default=False),
+            background=is_truthy_value(background, default=False) if background is not None else False,
+        )
     if normalized_action in _CONTROL_ACTIONS:
         return _handle_control_action(normalized_action, subagent_id, message, parent_agent)
     if normalized_action and normalized_action != "spawn":
-        return tool_error(f"Unknown action '{action}'. Use spawn (default), list, steer, stop, or continue.")
+        return tool_error(f"Unknown action '{action}'. Use spawn (default), list, message, stop or close.")
 
     # Operator kill switch (TUI / delegation.pause RPC): blocks NEW spawns only.
     if is_spawn_paused():
@@ -723,6 +732,9 @@ def delegate_task(
     )
     if err:
         return tool_error(err)
+    if credentials_cfg is None:  # an internal caller's explicit route (/review) cannot be resolved again
+        from tools.delegate_worker import open_workers
+        open_workers(children, parent_agent)
     batch = _Batch(
         task_list, children, parent_agent, creds, context, top_role, max_children,
         live_deleg_id, live_writers, live_paths, *origin, overall_start,
