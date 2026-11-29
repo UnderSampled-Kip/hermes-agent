@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 
 from html import escape as _html_escape
 from pathlib import Path
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Optional, Sequence, Set
 
 from agent.i18n import t
 from agent.secret_scope import get_secret
@@ -375,6 +375,7 @@ def _merge_sticky_events(sync_data: dict[str, Any]) -> None:
             timeline.get("events") or ())
 
 
+_RTC_REQUEST_PREFIX = "rtc-"  # message id of a handed-off voice request; its turn's answer replies to it
 _CALL_COMMAND = re.compile(r"^[!/]call(?:\s+(accept|answer|hangup|end|decline|start|status))?$", re.I)
 _E2EE_INSTALL_HINT = "Install with: pip install 'mautrix[encryption]' asyncpg aiosqlite  (requires libolm C library)"
 
@@ -736,6 +737,7 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         self._reset_clock_skew_detector()
         self._last_sync_ts: float = 0.0
         self._dm_rooms: dict[str, bool] = {}
+        self._rtc_answer_events: dict[str, str] = {}  # Matrix event of a voice answer -> its request id
         self._room_identities: dict[str, MatrixRoomIdentity] = {}
         self._room_identity_cached_at: dict[str, float] = {}
         self._room_identity_ttl_seconds = _env_number("MATRIX_ROOM_IDENTITY_TTL_SECONDS", 60.0, float)
@@ -1292,8 +1294,11 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
         if not content:
             return SendResult(success=True)
-        if self._rtc is not None:
-            self._rtc.note_outbound(chat_id, content)
+        voice_request = reply_to if isinstance(reply_to, str) and reply_to.startswith(_RTC_REQUEST_PREFIX) else None
+        if voice_request:
+            reply_to = None  # the anchor is a handed-off voice request, not a Matrix event to reply to
+            if self._rtc is not None:
+                self._rtc.note_reply(voice_request, content)
         last_event_id = None
         for chunk in self.truncate_message(
                 self.format_message(content), self.max_message_length, len_fn=self.message_len_fn):
@@ -1314,6 +1319,11 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
                     logger.error("Matrix: failed to send to %s after retry: %s", chat_id, retry_exc)
                     return SendResult(success=False, error=str(retry_exc))
         self._note_message(chat_id, last_event_id, (metadata or {}).get("thread_id"), content, self._user_id)
+        if voice_request and last_event_id:
+            answers = self.__dict__.setdefault("_rtc_answer_events", {})
+            answers[last_event_id] = voice_request  # a streamed answer is finished by edits of this event
+            while len(answers) > 256:
+                answers.pop(next(iter(answers)))
         return SendResult(success=True, message_id=last_event_id)
 
     async def _send_room_message(self, chat_id: str, msg_content: dict[str, Any]) -> str:
@@ -1381,6 +1391,9 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         await self._set_typing(chat_id, 0)
 
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
+        voice_request = getattr(self, "_rtc_answer_events", {}).get(message_id)
+        if voice_request and self._rtc is not None:
+            self._rtc.note_reply(voice_request, content)
         formatted = self.format_message(content)
         new_content = self._build_text_message_content(formatted)
         msg_content: dict[str, Any] = {"msgtype": "m.text", "body": f"* {formatted}", "m.new_content": new_content}
@@ -2297,26 +2310,58 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
     def _is_ignored_sender(self, sender: str) -> bool:
         return any(pattern.search(sender) for pattern in self._ignored_user_patterns)
 
-    async def _rtc_deliver_voice_request(self, room_id: str, user_id: str, text: str, context: str) -> None:
-        """A spoken request from a live call becomes an ordinary turn of the caller's DM session.
+    async def _rtc_handoff_room(self, user_id: str, call_room: str) -> Optional[str]:
+        """The controller's existing 1:1 DM with Kip: the call room itself when it is one, else an ``m.direct``
+        room for them. Exactly Kip and the controller must be joined (checked fresh), so a "DM" someone else
+        joined never receives call work."""
+        me = str(getattr(self._client, "mxid", "") or "")
 
-        Same source as a typed DM message, so the same session, persona, tools and approvals answer.
-        The spoken-turn note rides as a one-shot sidecar, never the persisted user row.
+        async def one_to_one(room_id: str) -> bool:
+            try:
+                return set(await self._rtc_room_members(room_id)) == {me, user_id}
+            except Exception:
+                return False
+
+        if await one_to_one(call_room):
+            return call_room
+        direct = await self._fetch_m_direct() or {}
+        rooms = direct.get(user_id) if isinstance(direct, dict) else None
+        for room_id in rooms if isinstance(rooms, list) else []:
+            if isinstance(room_id, str) and room_id in self._joined_rooms and await one_to_one(room_id):
+                return room_id
+        return None
+
+    async def _rtc_deliver_voice_request(self, room_id: str, user_id: str, text: str, context: str, *,
+                                         call_room: str = "", participants: Sequence[str] = (),
+                                         request_id: str = "") -> None:
+        """Delegated voice work becomes a turn of the controller's existing DM text session.
+
+        Same session, persona, dispatch, tools and approval cards as typed DM messages, but never gateway
+        control. When others were on the call the persisted row says so: the request is attributed to the
+        call, not presented as something the controller typed. The spoken-turn note rides as a one-shot
+        sidecar, never the persisted user row.
         """
         import uuid
         identity = await self._resolve_room_identity(room_id)
         display_name = await self._get_display_name(room_id, user_id)
-        message_id = f"rtc-{uuid.uuid4().hex}"
+        message_id = request_id or f"{_RTC_REQUEST_PREFIX}{uuid.uuid4().hex}"
         source = self.build_source(
             chat_id=room_id, chat_name=identity.display_name, chat_type="dm", user_id=user_id,
             user_name=display_name, thread_id=None, chat_topic=identity.room_topic,
             guild_id=identity.server_name, parent_chat_id=None, message_id=message_id)
+        people = [str(u) for u in participants][:64]
+        voice: dict[str, Any] = {"context": context[:6000]}
+        if call_room:
+            voice.update(call_room=call_room, participants=people)
+        others = [u for u in people if u != user_id]
+        if others:
+            text = f"🎙 Relayed from the call in {call_room} (participants: {', '.join(people)}):\n{text}"
         # Speech is never gateway control: no slash command and no plain "yes"/"always" approval from a call.
         # Approvals stay on the typed command or the reaction card.
         await self.handle_message(MessageEvent(
             text=text, source=source, message_type=MessageType.TEXT, message_id=message_id, user_id=user_id,
             user_name=display_name, allow_gateway_control=False,
-            metadata={"matrix_rtc_voice": {"context": context[:6000]}}))
+            metadata={"matrix_rtc_voice": voice}))
 
     async def _on_invite(self, event: Any) -> None:
         """Auto-join rooms when invited, recording DM rooms in m.direct."""
@@ -2489,8 +2534,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         msg_id, room_id = event.message_id, event.source.chat_id
         if event.metadata.get("matrix_rtc_voice"):
-            if self._rtc is not None:
-                self._rtc.note_turn_complete(room_id, outcome == ProcessingOutcome.SUCCESS)
+            if self._rtc is not None and msg_id:
+                self._rtc.note_turn_complete(msg_id, outcome == ProcessingOutcome.SUCCESS)
             return
         if (not self._reactions_enabled or not msg_id or not room_id or outcome == ProcessingOutcome.CANCELLED
                 or event.metadata.get("matrix_reaction")):
