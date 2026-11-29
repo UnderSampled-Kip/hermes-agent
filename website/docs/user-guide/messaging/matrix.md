@@ -102,6 +102,7 @@ matrix:
   session_scope: room             # auto|room|thread; room is recommended for project rooms
   auto_thread: true               # Auto-create threads for responses (default: true)
   dm_mention_threads: false       # Create thread when @mentioned in DM (default: false)
+  reply_to_messages: false        # Post answers as Matrix replies to the message they answer (default: false)
   max_message_length: 15000       # Outbound chunk size in UTF-8 bytes (default and max: 15000)
 ```
 
@@ -117,12 +118,17 @@ MATRIX_PROCESS_NOTICES=false
 MATRIX_SESSION_SCOPE=room       # recommended for stable project-room context
 MATRIX_AUTO_THREAD=true
 MATRIX_DM_MENTION_THREADS=false
+MATRIX_REPLY_TO_MESSAGES=false  # default: false — answers post as plain messages
 MATRIX_REACTIONS=true          # default: true — emoji reactions during processing
 MATRIX_ALLOW_ROOM_MENTIONS=false
 ```
 
 :::tip Disabling reactions
 `MATRIX_REACTIONS=false` turns off the processing-lifecycle emoji reactions (👀/✅/❌) the bot posts on inbound messages. Useful for rooms where reaction events are noisy or aren't supported by all participating clients.
+:::
+
+:::tip Reply relations
+With `reply_to_messages: false` (the default) Hermes's answers, progress/commentary messages and busy notices post as plain room messages (inside the session's thread when it has one) instead of `m.in_reply_to` replies to the message being answered. Set it to `true` to restore reply quoting. Approval/picker confirmations always answer their prompt.
 :::
 
 :::tip Edited messages

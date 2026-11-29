@@ -9,7 +9,8 @@ Env vars (config.yaml ``matrix:`` keys alias several — env wins):
   MATRIX_ALLOWED_USERS, MATRIX_ALLOWED_ROOMS (whitelist; DMs exempt), MATRIX_IGNORE_USER_PATTERNS
   (regexes for bridge ghosts), MATRIX_HOME_ROOM (cron delivery), MATRIX_REACTIONS (default true);
   MATRIX_REQUIRE_MENTION (default true), MATRIX_THREAD_REQUIRE_MENTION, MATRIX_FREE_RESPONSE_ROOMS,
-  MATRIX_PROCESS_NOTICES, MATRIX_ALLOW_ROOM_MENTIONS, MATRIX_ALLOW_PUBLIC_ROOMS (all default false);
+  MATRIX_PROCESS_NOTICES, MATRIX_ALLOW_ROOM_MENTIONS, MATRIX_ALLOW_PUBLIC_ROOMS, MATRIX_REPLY_TO_MESSAGES
+  (all default false);
   MATRIX_AUTO_THREAD (default true), MATRIX_DM_AUTO_THREAD, MATRIX_DM_MENTION_THREADS,
   MATRIX_SESSION_SCOPE auto|room|thread; MATRIX_MAX_MESSAGE_LENGTH (UTF-8 bytes, default/max 15000),
   MATRIX_MAX_MEDIA_BYTES, MATRIX_ROOM_IDENTITY_TTL_SECONDS; MATRIX_APPROVAL_REQUIRE_SENDER (default
@@ -660,6 +661,10 @@ def ensure_matrix_deps() -> bool:
     return True
 
 
+# The adapter's own picker/approval feedback answers its prompt in place, whatever ``reply_to_messages`` says.
+_PICKER_REPLY = {"matrix_explicit_reply": True}
+
+
 class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixin, BasePlatformAdapter):
     """Gateway adapter for Matrix (any homeserver)."""
     serial_receive_loop = True  # _sync_loop reads the next sync only after this sync's handlers return
@@ -739,6 +744,9 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         raw_session_scope = str(_extra_or_secret(config.extra, "session_scope", "MATRIX_SESSION_SCOPE", "auto")).strip().lower()
         self._matrix_session_scope = raw_session_scope if raw_session_scope in {"auto", "room", "thread"} else "auto"
         self._process_notices: bool = self._extra_truthy(config, "process_notices", "MATRIX_PROCESS_NOTICES", "false")
+        # Off: the gateway's reply anchors (finals, interim/commentary, busy notices) post as plain messages; an
+        # explicit reply (``matrix_explicit_reply`` metadata, the matrix_messages ``reply_to``) always relates.
+        self._reply_to_messages: bool = self._extra_truthy(config, "reply_to_messages", "MATRIX_REPLY_TO_MESSAGES", "false")
         self._reactions_enabled: bool = str(_extra_or_secret(config.extra, "reactions", "MATRIX_REACTIONS", "true")).lower() not in {"false", "0", "no"}
         self._pending_reactions: dict[tuple[str, str], str] = {}
         # Let the final message land before redacting reactions ("missing event" in some
@@ -2489,11 +2497,11 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             if redact_bot_reactions:
                 await self._redact_bot_model_picker_reactions(room_id, prompt)
             if confirmation:
-                await self.send(room_id, confirmation, reply_to=reacts_to)
+                await self.send(room_id, confirmation, reply_to=reacts_to, metadata=_PICKER_REPLY)
         except Exception as exc:
             logger.error("Failed to %s from Matrix reaction: %s", verbs[0], exc)
             await self.send(room_id, t("platform.matrix.picker.failed", action=t(verbs[1]), error=str(exc)),
-                            reply_to=reacts_to)
+                            reply_to=reacts_to, metadata=_PICKER_REPLY)
         return True
 
     def _matrix_prompt_expired(self, prompt: Any) -> bool:
@@ -2524,7 +2532,7 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
 
     async def _send_invalid_reaction_feedback(self, room_id: str, target_event_id: str, text: str) -> None:
         try:
-            await self.send(room_id, text, reply_to=target_event_id)
+            await self.send(room_id, text, reply_to=target_event_id, metadata=_PICKER_REPLY)
         except Exception as exc:
             logger.debug("Matrix: failed to send invalid reaction feedback: %s", exc)
 
@@ -2793,6 +2801,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         metadata: Optional[dict[str, Any]] = None) -> None:
         """Apply Matrix reply/thread relation metadata to an outbound payload."""
         thread_id = str((metadata or {}).get("thread_id") or "")
+        if not (getattr(self, "_reply_to_messages", False) or (metadata or {}).get("matrix_explicit_reply")):
+            reply_to = None
         if reply_to:
             msg_content["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
         if thread_id:
@@ -3131,7 +3141,7 @@ def interactive_setup() -> None:
 _YAML_BRIDGE = (  # (yaml key, env var, kind) for apply_yaml_bridge
     ("require_mention", "MATRIX_REQUIRE_MENTION", "lower"), ("process_notices", "MATRIX_PROCESS_NOTICES", "lower"),
     ("session_scope", "MATRIX_SESSION_SCOPE", "lower"), ("auto_thread", "MATRIX_AUTO_THREAD", "lower"),
-    ("dm_mention_threads", "MATRIX_DM_MENTION_THREADS", "lower"),
+    ("dm_mention_threads", "MATRIX_DM_MENTION_THREADS", "lower"), ("reply_to_messages", "MATRIX_REPLY_TO_MESSAGES", "lower"),
     ("allowed_users", "MATRIX_ALLOWED_USERS", "csv"), ("free_response_rooms", "MATRIX_FREE_RESPONSE_ROOMS", "csv"),
     ("allowed_rooms", "MATRIX_ALLOWED_ROOMS", "csv"), ("ignore_user_patterns", "MATRIX_IGNORE_USER_PATTERNS", "csv"),
     ("max_message_length", "MATRIX_MAX_MESSAGE_LENGTH", "str"),
