@@ -678,11 +678,16 @@ def _parse_context(data: dict[str, Any]) -> Optional[dict[str, Any]]:
 
 
 def _parse_pre_llm_call(data: dict[str, Any]) -> Optional[dict[str, Any]]:
-    # A turn veto before any inference request, in either dialect (as for pre_tool_call); else context.
+    # A turn veto before any inference request, in either dialect (as for pre_tool_call); else context,
+    # plus an optional turn-start compaction request (``"compact": true | {"reason", "min_tokens"}``).
     for verb, primary, secondary, _ in _PRE_TOOL_DIALECTS:
         if data.get(verb) == "block":
             return {"action": "block", "message": _block_message(data.get(primary), data.get(secondary))}
-    return _parse_context(data)
+    parsed = _parse_context(data)
+    compact = data.get("compact")
+    if compact is True or isinstance(compact, dict):
+        return {**(parsed or {}), "compact": compact}
+    return parsed
 
 
 _RESPONSE_PARSERS: dict[str, Callable[[dict[str, Any]], Optional[dict[str, Any]]]] = {

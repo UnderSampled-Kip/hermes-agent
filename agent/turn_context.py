@@ -946,15 +946,33 @@ def _turn_route(agent: Any) -> dict[str, Any]:
     )
 
 
+def _compaction_request(value: Any) -> Optional[dict[str, Any]]:
+    """A ``pre_llm_call`` ``compact`` directive in its normalized form (``{"reason", "min_tokens"}``), or None."""
+    if value is True:
+        return {"reason": "", "min_tokens": None}
+    if not isinstance(value, dict):
+        return None
+    reason = value.get("reason")
+    min_tokens = value.get("min_tokens")
+    return {
+        "reason": reason.strip() if isinstance(reason, str) else "",
+        "min_tokens": min_tokens if isinstance(min_tokens, int) and not isinstance(min_tokens, bool)
+        and min_tokens > 0 else None,
+    }
+
+
 def _collect_pre_llm_call_context(
     agent: Any, *, effective_task_id: str, turn_id: str, original_user_message: Any,
     messages: list[Any], conversation_history: Optional[list[Any]], blocks: Optional[list[str]] = None,
+    compactions: Optional[list[dict[str, Any]]] = None,
 ) -> str:
     """Run ``pre_llm_call`` plugins; their context is injected into the user message
     (never the system prompt). Oversized per-hook context is spilled to disk so a
     runaway plugin can't inflate every subsequent turn's prompt. Each
     ``{"action": "block", "message": ...}`` veto is appended to ``blocks`` (#57364); one
-    without a message is ignored, as for ``pre_tool_call``."""
+    without a message is ignored, as for ``pre_tool_call``. A ``"compact"`` key
+    (``True`` or ``{"reason", "min_tokens"}``) on any result asks for turn-start compaction
+    and is appended to ``compactions``; it may ride alongside ``context``."""
     if getattr(agent, "_persist_disabled", False):
         return ""
     try:
@@ -990,6 +1008,10 @@ def _collect_pre_llm_call_context(
                 if blocks is not None and isinstance(_msg, str) and _msg.strip():
                     blocks.append(_msg.strip())
                 continue
+            if isinstance(r, dict) and "compact" in r and compactions is not None:
+                _request = _compaction_request(r.get("compact"))
+                if _request is not None:
+                    compactions.append(_request)
             if isinstance(r, dict) and r.get("context"):
                 _piece = str(r["context"])
             elif isinstance(r, str) and r.strip():
@@ -1397,10 +1419,11 @@ def build_turn_context(
     # Before turn-start compaction: its summary request quotes recent user turns, this one included,
     # so a vetoed prompt skips it (the turn makes no model call at all).
     _blocks: list[str] = []
+    _compactions: list[dict[str, Any]] = []
     plugin_user_context = _collect_pre_llm_call_context(
         agent, effective_task_id=effective_task_id, turn_id=turn_id,
         original_user_message=original_user_message, messages=messages,
-        conversation_history=conversation_history, blocks=_blocks,
+        conversation_history=conversation_history, blocks=_blocks, compactions=_compactions,
     )
     plugin_block_message = _blocks[0] if _blocks else ""  # first veto wins
     compaction = CompactionOutcome(
@@ -1411,6 +1434,7 @@ def build_turn_context(
         active_system_prompt=active_system_prompt, conversation_history=conversation_history,
         current_turn_user_idx=current_turn_user_idx, user_message=user_message,
         effective_task_id=effective_task_id,
+        requested=_compactions[0] if _compactions else None,  # first request wins, like a veto
     )
     messages = compaction.messages
     active_system_prompt = compaction.active_system_prompt
