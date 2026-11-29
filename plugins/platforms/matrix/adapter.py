@@ -2314,6 +2314,10 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
     def _is_ignored_sender(self, sender: str) -> bool:
         return any(pattern.search(sender) for pattern in self._ignored_user_patterns)
 
+    async def _rtc_room_encrypted(self, room_id: str) -> bool:
+        """Whether the room has end-to-end encryption enabled (``m.room.encryption`` state)."""
+        return bool(await self._get_room_state_value(room_id, "m.room.encryption", "algorithm"))
+
     async def reauthorize_native_roles(self, source: Any) -> bool:
         """Adapter-vouched grant (core ``reauthorize_roles``): a group call's synthetic principal is authorized in
         its own room only while that room's live call may dispatch (every eligible participant authorized)."""
