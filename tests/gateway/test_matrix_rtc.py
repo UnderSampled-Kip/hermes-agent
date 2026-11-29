@@ -162,7 +162,7 @@ async def test_media_key_requires_member_and_matching_olm_device():
     svc.joined[ROOM] = {ME, PEER}
     gateway, (reader, _writer) = await in_process_pair()
     call = svc.calls[ROOM] = __import__("plugins.platforms.matrix.rtc.service", fromlist=["Call"]).Call(
-        room_id=ROOM, controller=PEER, direction="incoming", state="active", consumer=gateway)
+        room_id=ROOM, controller=PEER, direction="incoming", state="active", consumer=gateway, voice="on")
     key = p.keys_content(room_id=ROOM, user_id=PEER, device_id=PEER_DEV, index=0, key=b"k" * 32)
     evt = lambda sk: SimpleNamespace(sender=PEER, sender_key=sk, content=key)
     await svc.on_keys(evt("curve-good"))  # not yet a call member
