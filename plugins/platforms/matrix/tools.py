@@ -78,6 +78,58 @@ def matrix_react(args, **kw) -> str:
     return _handle_react({"target": f"matrix:{room_id}", "emoji": emoji, "message_id": message_id}, remove=remove)
 
 
+MATRIX_MESSAGES_SCHEMA = {
+    "name": "matrix_messages",
+    "description": (
+        "Post a text message in this conversation's own Matrix room (its thread, if it has one). Use it when "
+        "something should be in writing: a link, an address, a list, or anything the person asks you to text "
+        "them, including while you are talking with them on a call, where your answers are spoken and never "
+        "posted. Never posts anywhere else."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["send"], "description": "Default: send."},
+            "text": {"type": "string", "description": "The message to post."},
+        },
+        "required": ["text"],
+    },
+}
+_MAX_SEND_CHARS = 20_000
+
+
+def matrix_messages(args, **kw) -> str:
+    """The model never names a room: the post goes to the session's own room and thread, through the live adapter's
+    ordinary send (no reply relation, so a spoken request's answer path is never involved)."""
+    import json
+    action = (args.get("action") or "send").strip().lower()
+    if action != "send":
+        return tool_error("action must be 'send'")
+    if get_session_env("HERMES_SESSION_PLATFORM", "") != "matrix":
+        return tool_error("matrix_messages only works in a Matrix conversation.")
+    room_id = get_session_env("HERMES_SESSION_CHAT_ID", "")
+    if not room_id.startswith("!"):
+        return tool_error("No Matrix room is bound to this session.")
+    text = str(args.get("text") or "").strip()
+    if not text:
+        return tool_error("'send' needs the text to post.")
+    if len(text) > _MAX_SEND_CHARS:
+        return tool_error(f"The text is longer than {_MAX_SEND_CHARS} characters.")
+    from gateway.config import Platform
+    from model_tools import _run_async
+    from tools.send_message_tool import _dispatch_on_gateway_loop, _live_adapter
+    runner, adapter = _live_adapter(Platform.MATRIX)
+    if adapter is None:
+        return tool_error("Posting needs the live gateway Matrix adapter (not available from cron/standalone).")
+    thread_id = get_session_env("HERMES_SESSION_THREAD_ID", "") or None
+    metadata = {"thread_id": thread_id} if thread_id else None
+    result = _run_async(_dispatch_on_gateway_loop(
+        runner, lambda: adapter.send(room_id, text, metadata=metadata), "matrix_messages: could not schedule on the gateway loop"))
+    if not getattr(result, "success", False):
+        return tool_error(f"Not sent: {getattr(result, 'error', None) or 'the Matrix send failed'}")
+    return json.dumps({"sent": True, "event_id": getattr(result, "message_id", None)})
+
+
 MATRIX_CALL_SCHEMA = {
     "name": "matrix_call",
     "description": (
@@ -146,6 +198,9 @@ def register_tools(ctx) -> None:
     ctx.register_tool(
         name="matrix_react", toolset="matrix_reactions", schema=MATRIX_REACT_SCHEMA, handler=matrix_react,
         check_fn=_matrix_enabled, emoji="\U0001f44d")
+    ctx.register_tool(
+        name="matrix_messages", toolset="matrix_messages", schema=MATRIX_MESSAGES_SCHEMA, handler=matrix_messages,
+        check_fn=_matrix_enabled, emoji="\U0001f4ac")
     ctx.register_tool(
         name="matrix_call", toolset="matrix_calls", schema=MATRIX_CALL_SCHEMA, handler=matrix_call,
         check_fn=_matrix_enabled, emoji="\U0001f4de")
