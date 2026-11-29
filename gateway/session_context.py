@@ -104,13 +104,11 @@ def set_current_session_id(session_id: str) -> None:
 def scoped_current_session_id(session_id: str | None = None) -> Iterator[None]:
     """Bind a task-local session id and restore the prior value on exit; never touches
     ``os.environ``.  ``session_id=None`` is a pure save/restore boundary."""
-    previous = _SESSION_ID.get()
-    if session_id is not None:
-        _SESSION_ID.set(session_id)
+    token = _SESSION_ID.set(_SESSION_ID.get() if session_id is None else session_id)
     try:
         yield
     finally:
-        _SESSION_ID.set(previous)
+        _SESSION_ID.reset(token)
 
 
 @contextmanager
