@@ -2,11 +2,58 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
+import time
 from contextlib import suppress
-from typing import Any
+from pathlib import Path
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
+
+# Long enough for a one-shot sender to finish; short enough that a send refused by a live gateway
+# fails promptly.
+_STORE_CLAIM_WAIT_SECONDS = 10.0
+_STORE_CLAIM_POLL_SECONDS = 0.25
+
+
+async def claim_crypto_store(db_path: "str | os.PathLike[str]", *, wait: Optional[float] = None) -> Optional[Any]:
+    """Claim one crypto.db for this client, or None when another client holds it (or it can't be locked).
+
+    An OlmMachine keeps Olm sessions in memory and ratchets them there, so a second machine on the same
+    store re-uses message keys the peer has already consumed. The peer rejects that to-device message
+    (BAD_MESSAGE_MAC); when it carried a room key, every event in that Megolm session stays
+    undecryptable. A connect also rotates outbound sessions (the full-state sync reads as membership
+    changes), so the gateway's next send is exactly such a room key.
+
+    The returned handle holds the claim until :func:`release_crypto_store` or process death. flock
+    rather than a scoped PID lock: a sandboxed sender can't see the gateway's PID and would call it
+    stale. Resolved so a store symlinked between profiles has one lock.
+    """
+    from gateway.status import _try_acquire_file_lock
+
+    lock_path = Path(db_path).resolve()
+    lock_path = lock_path.with_name(f"{lock_path.name}.owner.lock")
+    deadline = time.monotonic() + (_STORE_CLAIM_WAIT_SECONDS if wait is None else wait)
+    try:
+        handle = open(lock_path, "a+", encoding="utf-8")
+    except OSError as exc:
+        logger.warning("Matrix: cannot open crypto store lock %s: %s", lock_path, exc)
+        return None
+    while not _try_acquire_file_lock(handle):
+        if time.monotonic() >= deadline:
+            handle.close()
+            return None
+        await asyncio.sleep(_STORE_CLAIM_POLL_SECONDS)
+    return handle
+
+
+def release_crypto_store(claim: Any) -> None:
+    from gateway.status import _release_file_lock
+
+    _release_file_lock(claim)
+    claim.close()
 
 
 class _CryptoStateStore:

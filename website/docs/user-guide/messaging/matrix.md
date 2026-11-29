@@ -639,6 +639,12 @@ Or with Hermes extras:
 cd ~/.hermes/hermes-agent && python -c "import pm; pm.sync_venv(['matrix'], explicit=True)"
 ```
 
+### Messages show "Waiting for this message" after using `hermes send`
+
+Matrix allows one client per device. `hermes send` hands the message to a running gateway, and refuses with "crypto store is in use" rather than opening a second client beside one. A second client on the same device would re-use Olm message keys, so recipients lose the room key for the gateway's next messages.
+
+Versions without this protection could lose a room key that way. Restarting the gateway starts a new Megolm session, so new messages decrypt again; the ones already sent stay unreadable in clients that never received the key.
+
 ### Encryption errors / "could not decrypt event"
 
 **Cause**: Missing encryption keys, `libolm` not installed, or the bot's device isn't trusted.

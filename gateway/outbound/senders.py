@@ -1,6 +1,7 @@
 """Standalone per-platform senders and error helpers for send_message."""
 
 from pm import install_hint
+import asyncio
 import contextlib
 import inspect
 import logging
@@ -223,7 +224,7 @@ async def _send_matrix_via_adapter(pconfig, chat_id, message, media_files=None, 
     metadata = {"thread_id": thread_id} if thread_id else None
     from gateway.config import Platform
     try:
-        _, live_adapter = _live_adapter(Platform.MATRIX, chat_id, thread_id, lookup_failed_warning=(
+        runner, live_adapter = _live_adapter(Platform.MATRIX, chat_id, thread_id, lookup_failed_warning=(
             "Matrix: live gateway adapter lookup failed; falling back to an "
             "ephemeral connect (may re-init E2EE per send)"))
     except SharedBotTargetRefused as e:
@@ -231,6 +232,10 @@ async def _send_matrix_via_adapter(pconfig, chat_id, message, media_files=None, 
     if live_adapter is not None:
         # Owned by the gateway — must NOT be disconnected (return before the ephemeral ``finally``).
         return await _matrix_send_core(live_adapter, chat_id, message, media_files, metadata)
+    if runner is None:
+        forwarded = await asyncio.to_thread(_matrix_send_via_gateway, chat_id, message, media_files, thread_id)
+        if forwarded is not None:
+            return forwarded
     try:
         from plugins.platforms.matrix.adapter import MatrixAdapter
     except ImportError:
@@ -239,13 +244,30 @@ async def _send_matrix_via_adapter(pconfig, chat_id, message, media_files=None, 
     adapter = MatrixAdapter(pconfig)
     try:
         if not await adapter.connect():
-            return _error("Matrix connect failed")
+            return _error(getattr(adapter, "fatal_error_message", None) or "Matrix connect failed")
         return await _matrix_send_core(adapter, chat_id, message, media_files, metadata)
     except Exception as e:
         return _error(f"Matrix send failed: {e}")
     finally:
         with contextlib.suppress(Exception):
             await adapter.disconnect()
+
+
+def _matrix_send_via_gateway(chat_id, message, media_files, thread_id):
+    """The result of sending through a gateway in another process, or None when none took the send.
+    A second Matrix client on the gateway's device would fork its Olm sessions (``claim_crypto_store``),
+    so this comes first even though an ephemeral client could connect; the claim refuses one that tries."""
+    from gateway.control_socket import request_platform_send
+    from hermes_cli.profiles import get_active_profile_name
+    from hermes_constants import get_default_hermes_root, get_hermes_home
+    params = {"platform": "matrix", "profile": get_active_profile_name(), "chat_id": chat_id, "message": message,
+              "thread_id": thread_id, "media_files": [[str(path), bool(voice)] for path, voice in media_files]}
+    # A profile's shell has its own home; a multiplexing gateway answers at the root.
+    for home in dict.fromkeys((get_hermes_home(), get_default_hermes_root())):
+        answer = request_platform_send(home, params)
+        if answer and answer.get("handled"):
+            return answer.get("result") or _error("Matrix send failed: empty gateway answer")
+    return None
 
 
 async def _matrix_send_core(adapter, chat_id, message, media_files, metadata):

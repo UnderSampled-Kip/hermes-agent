@@ -732,6 +732,7 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         self._device_id_unverified: bool = False
         self._client: Any = None  # mautrix.client.Client
         self._crypto_db: Any = None  # mautrix.util.async_db.Database
+        self._crypto_store_claim: Any = None  # held from before the store opens until disconnect
         self._store_dir: Optional[Path] = None  # pinned per profile in connect()
         self._sync_task: Optional[asyncio.Task] = None
         self._invite_join_tasks: dict[str, asyncio.Task] = {}
@@ -1091,6 +1092,10 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
                 return await self._abort_connect(api)
         if not self._encryption:
             return True
+        # In optional mode too: a client that lost the claim must not fall back to sending plaintext
+        # into encrypted rooms.
+        if not await self._claim_crypto_store():
+            return await self._abort_connect(api)
         phase = "import"
         try:
             from mautrix.crypto import OlmMachine
@@ -1146,8 +1151,29 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             return await self._e2ee_setup_failed(phase, exc, api)
         return True
 
+    async def _claim_crypto_store(self) -> bool:
+        """Become the store's only Olm machine; a held claim survives a retried connect."""
+        if self._crypto_store_claim is None:
+            from plugins.platforms.matrix.adapter_crypto import claim_crypto_store
+            self._crypto_store_claim = await claim_crypto_store(self._crypto_db_path)
+        if self._crypto_store_claim is not None:
+            return True
+        message = (
+            f"Matrix crypto store {self._crypto_db_path} is in use by another process. Two clients on "
+            "one device corrupt its encryption sessions; send through the running gateway instead.")
+        logger.error(message)
+        self._set_fatal_error("matrix_crypto_store_lock", message, retryable=True)
+        return False
+
+    def _release_crypto_store(self) -> None:
+        claim, self._crypto_store_claim = self._crypto_store_claim, None
+        if claim is not None:
+            from plugins.platforms.matrix.adapter_crypto import release_crypto_store
+            release_crypto_store(claim)
+
     async def _e2ee_setup_failed(self, what: str, exc: Exception, api: Any) -> bool:
         """Optional mode: log + disable E2EE and return True; required mode: close + return False."""
+        self._release_crypto_store()
         if self._e2ee_mode == "optional":
             logger.warning(
                 "Matrix: failed to %s optional E2EE client; continuing without encrypted-room "
@@ -1235,6 +1261,7 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         if not await self._connect_authenticate(client, api):
             return False
         if self._encryption and not await self._connect_setup_e2ee(client, api, state_store):
+            self._release_crypto_store()
             return False
         from mautrix.client import InternalEventType as IntEvt
         from mautrix.client.dispatcher import MembershipEventDispatcher
@@ -1286,6 +1313,7 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
                 await self._crypto_db.stop()
             except Exception as exc:
                 logger.debug("Matrix: could not close crypto DB on disconnect: %s", exc)
+        self._release_crypto_store()
         if self._client:
             with suppress(Exception):
                 await self._client.api.session.close()
