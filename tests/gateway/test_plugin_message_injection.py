@@ -482,3 +482,103 @@ async def test_under_a_session_authority_injection_enters_the_durable_fifo(monke
     assert await runner._dispatch_plugin_message_injection(
         session_key=entry.session_key, content="again", plugin_id="notify-plugin") is False
     adapter.handle_message.assert_not_awaited()
+
+
+class _Turns:
+    """The session's live agent and what its running turn answers ``send``; ``agent`` None is a session with no process."""
+
+    def __init__(self, monkeypatch, entry, fate):
+        import gateway.run_native_async as native
+        self.agent = SimpleNamespace(session_id=entry.session_id)
+        self.sent = []
+
+        def send(ref, text, *, external=False):
+            self.sent.append((ref.agent, text, external))
+            return fate
+
+        monkeypatch.setattr(native, "send", send)
+        monkeypatch.setattr(native, "live_session_agent", lambda _runner, _key: self.agent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fate", ["delivered", "queued"])
+async def test_external_text_joins_the_running_turn_and_no_turn_follows(monkeypatch, fate):
+    from agent.agent_runtime import Fate
+    adapter = SimpleNamespace(handle_message=AsyncMock())
+    entry = _entry()
+    turns = _Turns(monkeypatch, entry, Fate(fate))
+
+    assert await _runner(entry, adapter)._dispatch_plugin_message_injection(
+        session_key=entry.session_key, content="a request", plugin_id="p", external=True) is True
+    assert turns.sent == [(turns.agent, "a request", True)]
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_external_text_no_turn_could_take_keeps_the_durable_fifo_row(monkeypatch):
+    """An idle session, and a turn that lost the race to its end, wake exactly as before: committed to the FIFO."""
+    import gateway.session_authorities as authorities
+    from agent.agent_runtime import Fate
+    entry = _entry()
+    turns = _Turns(monkeypatch, entry, Fate.MISSED)
+    authority = SimpleNamespace(admit_automation=AsyncMock())
+    monkeypatch.setattr(authorities, "active_authority", lambda _runner: authority)
+
+    assert await _runner(entry, SimpleNamespace(handle_message=AsyncMock()))._dispatch_plugin_message_injection(
+        session_key=entry.session_key, content="a request", plugin_id="p", external=True) is True
+    assert len(turns.sent) == 1
+    assert authority.admit_automation.await_args.args[1].text == "a request"
+
+
+@pytest.mark.asyncio
+async def test_ordinary_injection_never_joins_a_running_turn(monkeypatch):
+    from agent.agent_runtime import Fate
+    adapter = SimpleNamespace(handle_message=AsyncMock())
+    entry = _entry()
+    turns = _Turns(monkeypatch, entry, Fate.QUEUED)
+
+    assert await _runner(entry, adapter)._dispatch_plugin_message_injection(
+        session_key=entry.session_key, content="check the deployment", plugin_id="p") is True
+    assert turns.sent == []
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_external_text_refused_by_authorization_reaches_no_turn(monkeypatch):
+    from agent.agent_runtime import Fate
+    entry = _entry()
+    turns = _Turns(monkeypatch, entry, Fate.QUEUED)
+    runner = _runner(entry, SimpleNamespace(handle_message=AsyncMock()))
+    runner._is_user_authorized.return_value = False
+
+    assert await runner._dispatch_plugin_message_injection(
+        session_key=entry.session_key, content="a request", plugin_id="p", external=True) is False
+    assert turns.sent == []
+
+
+@pytest.mark.asyncio
+async def test_external_text_never_joins_a_turn_of_another_conversation(monkeypatch):
+    """The key can outlive its conversation (/new): the live agent must be the session the entry names."""
+    from agent.agent_runtime import Fate
+    adapter = SimpleNamespace(handle_message=AsyncMock())
+    entry = _entry()
+    turns = _Turns(monkeypatch, entry, Fate.QUEUED)
+    turns.agent.session_id = "the-next-conversation"
+
+    assert await _runner(entry, adapter)._dispatch_plugin_message_injection(
+        session_key=entry.session_key, content="a request", plugin_id="p", external=True) is True
+    assert turns.sent == []
+    adapter.handle_message.assert_awaited_once()
+
+
+def test_plugin_context_passes_external_only_to_the_keyed_gateway_path(tmp_path):
+    manager = PluginManager()
+    manager._home_path = tmp_path
+    ctx = PluginContext(PluginManifest(name="p"), manager)
+    calls = []
+    manager.set_gateway_message_injector(object(), lambda **kw: calls.append(kw) or True)
+    ctx._gateway_injection_allowed = lambda: True
+
+    assert ctx.inject_message("a request", session_key="key", external=True) is True
+    assert ctx.inject_message("plain", session_key="key") is True
+    assert calls[0]["external"] is True and "external" not in calls[1]

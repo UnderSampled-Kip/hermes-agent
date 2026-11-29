@@ -146,6 +146,16 @@ async def test_external_text_a_turn_hands_back_wakes_the_session_as_an_internal_
     assert host.events[0].internal is True
 
 
+@pytest.mark.asyncio
+async def test_handed_back_text_names_the_conversation_the_session_authority_will_admit_it_to(native_agent):
+    """The durable FIFO refuses an automation row with no ``gateway_session_id``, and the text was then dropped."""
+    host = Host(native_agent(Fate.QUEUED))
+    host._inject_watch_notification = host.inject
+    wake = types.MethodType(GatewayBusySessionMixin._wake_for_leftover_external, host)
+    await wake({"pending_external": "job finished", "session_id": "sess-1"}, KEY)
+    assert host.events[0].metadata["gateway_session_id"] == "sess-1"
+
+
 def test_each_handed_back_text_is_its_own_producer_to_the_session_authority():
     identity = GatewayNotificationsMixin._completion_delivery_identity
     first, second = ({"type": "pending_external", "external_id": key} for key in "ab")

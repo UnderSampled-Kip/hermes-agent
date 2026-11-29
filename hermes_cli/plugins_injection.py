@@ -1,5 +1,8 @@
 """Host routing for ``PluginContext.inject_message``: classic CLI REPL, Ink TUI / desktop, messaging
-gateway (existing ``session_key`` or a new session at ``origin``)."""
+gateway (existing ``session_key`` or a new session at ``origin``).
+
+``external`` marks text that is not from the user and must not wait for the turn to end: on a gateway
+``session_key`` a running turn takes it as non-user input, otherwise it is the usual queued turn."""
 from __future__ import annotations
 
 import logging
@@ -11,7 +14,7 @@ logger = logging.getLogger("hermes_cli.plugins")
 
 def inject_plugin_message(
     ctx: Any, content: str, role: str, *, session_key: Optional[str],
-    origin: Optional[Mapping[str, Any]],
+    origin: Optional[Mapping[str, Any]], external: bool = False,
 ) -> bool:
     manager = ctx._manager
     msg = content if role == "user" else f"[{role}] {content}"
@@ -60,7 +63,7 @@ def inject_plugin_message(
         target: dict[str, Any] = {"keyless": True, "calling_session_key": bound_session_key(),
                                   "plugin_home": manager.home_path}
     elif origin is None:
-        target = {"session_key": session_key, "plugin_home": manager.home_path}
+        target = {"session_key": session_key, "plugin_home": manager.home_path, **({"external": True} if external else {})}
     else:
         target = {"origin": dict(origin), "plugin_home": manager.home_path}
     try:
