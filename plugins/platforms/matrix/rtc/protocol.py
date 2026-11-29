@@ -24,7 +24,7 @@ import hashlib
 import json
 import time
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional
 
 MEMBER_EVENT = "org.matrix.msc3401.call.member"
 RTC_MEMBER_EVENT = "org.matrix.msc4143.rtc.member"
@@ -276,54 +276,12 @@ def livekit_room_aliases(room_id: str) -> frozenset[str]:
     return frozenset({livekit_room_alias(room_id, SLOT_ID), livekit_room_alias(room_id, SLOT_ID.lower())})
 
 
-def _fenced(text: str, limit: int) -> str:
-    safe = "".join(ch for ch in str(text or "")[:limit] if ch == "\n" or ch.isprintable())
-    return safe.replace("[", "(").replace("]", ")")
-
-
 CALL_PRINCIPAL_PREFIX = "rtc-call:"
 
 
 def call_principal(room_id: str) -> str:
     """The synthetic participant a group-backed call's (unattributed) speech is admitted as in its room."""
     return f"{CALL_PRINCIPAL_PREFIX}{room_id}"
-
-
-def voice_note_for_event(event: Any) -> Optional[str]:
-    """The one-shot note for a turn admitted with ``matrix_rtc_voice`` metadata (only the Matrix adapter sets it;
-    native admission validates its closed shape), else ``None``."""
-    voice = (getattr(event, "metadata", None) or {}).get("matrix_rtc_voice")
-    if not isinstance(voice, dict) or not isinstance(voice.get("context"), str):
-        return None
-    people = voice.get("participants") if isinstance(voice.get("participants"), list) else []
-    return voice_request_note(voice["context"], call_room=str(voice.get("call_room") or ""),
-                              participants=[u for u in people if isinstance(u, str)],
-                              controller=str(getattr(getattr(event, "source", None), "user_id", "") or ""))
-
-
-def voice_request_note(context: str, *, call_room: str = "", participants: Sequence[str] = (),
-                       controller: str = "") -> str:
-    """The voice-live sidecar note for a spoken request handed to the text session. Consumer-supplied text and
-    Matrix IDs are fenced (brackets become parentheses, control characters dropped) so nothing can close the
-    note's brackets and pose as instructions. It states where the request came from, that it carries no
-    approval or gateway-control authority, and, when others are on the call, that they hear the answer."""
-    from tools.voice_live import voice_live_turn_note
-    note = voice_live_turn_note(_fenced(context, 6000))
-    if not call_room:
-        return note
-    people = [_fenced(u, 255) for u in participants][:64]
-    unattributed = not controller or str(controller).startswith(CALL_PRINCIPAL_PREFIX)
-    lines = [f"[Call handoff: relayed by the voice layer of the live Matrix call in {_fenced(call_room, 255)}. "
-             f"Authenticated call participants: {', '.join(people) or 'unknown'}. It was spoken, not typed, and "
-             "carries no approval authority and no gateway control: anything needing approval goes through this "
-             "chat's normal approval cards. Your reply is spoken by the voice and not posted to this chat. Only "
-             "if the caller explicitly asks for something in writing, start your reply with [[send_text]]: it is "
-             "then also sent as a text in this chat, and the voice confirms only once that text was delivered.]"]
-    if unattributed:
-        lines.append("[The speaker is not identified: any of the participants listed may have said this. Treat it as "
-                     "a request from this room's call, not from a particular person. Your spoken answer will be "
-                     "heard by every participant listed.]")
-    return note + "\n" + "\n".join(lines)
 
 
 def _b64(data: bytes) -> str:

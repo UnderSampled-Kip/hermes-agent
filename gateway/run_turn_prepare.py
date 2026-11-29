@@ -851,13 +851,6 @@ class GatewayTurnPrepareMixin:
         _vc_note = self._voice_channel_sidecar_note(event, source, session_key)
         if _vc_note:
             turn_sidecar_notes.append(_vc_note)
-        # A spoken request from a live Matrix call: the voice-live note (and the recent spoken exchange)
-        # rides this user message only, never the persisted row. Only the Matrix adapter sets it.
-        if (getattr(event, "metadata", None) or {}).get("matrix_rtc_voice"):
-            from plugins.platforms.matrix.rtc.protocol import voice_note_for_event
-            _rtc_note = voice_note_for_event(event)
-            if _rtc_note:
-                turn_sidecar_notes.append(_rtc_note)
 
         # Auto-analyze user images so the model gets a description plus the local path.
         message_text = await self._prepare_profile_scoped_inbound_message_text(
