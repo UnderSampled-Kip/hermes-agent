@@ -25,11 +25,15 @@ So:
                 one developer-role message in ``initial_items``.
   commentary    ``delegation.context.append`` on ``speakable``: Kip's answer, which the voice tells the caller.
   thinking      ``session.context.append`` / ``delegation.context.append`` on ``commentary``: quiet.
-  notify        ``session.context.append`` on ``speakable``: the voice responds now (a text that arrived).
+  notify        ``session.context.append`` on ``speakable`` (Codex's own ``appendSpeech`` on V3): a text that arrived,
+                as context the voice can bring up. It does not wake the voice (``NOTIFY_WAKES``): see below.
   voice         optional per session: ``session.audio.output.voice``, the field Codex sent on this same call until
                 e2c31f625a (#63810, 2026-11-25) moved its own voice choice to the ChatGPT account preference. Unset,
                 the account's voice applies; this backend never writes the account setting.
-V3 has no response request: the model opens the call on its own, guided by its instructions and startup data.
+V3 has no response request with client delegation. Live 2026-11-28 (fixture calls, real GPT-Live): ``response.create``
+is refused ("response.create requires a session with Responses delegation."), and the voice spoke only after caller
+audio or a delegation's result: never first on a quiet line (no opening, even with a suggested one) and never about a
+speakable text by itself. So a text is not counted as handled when it is given (``NOTIFY_WAKES = False``).
 """
 
 from __future__ import annotations
@@ -47,6 +51,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_MODEL = "gpt-live-1.1-codex"
 SIDEBAND_URL = "wss://api.openai.com/v1/live/{call_id}"
 CONTEXT_CHUNK_BYTES = 500
+OPEN_TIMEOUT_S = 20.0  # creating the call and joining its sideband; the consumer's media waits on it
 
 
 class DirectLiveError(RuntimeError):
@@ -72,11 +77,14 @@ def _content(text: str) -> list[dict]:
     return [{"type": "input_text", "text": text}]
 
 
-# Codex's built-in V3 voice list (openai/codex e8fb104cd6, codex-rs/protocol/src/protocol.rs:377-403): hardcoded, used
-# only when the account's list (``voice_catalog``) cannot be read and nothing is cached.
-V3_VOICES = ("juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol", "cove", "marin", "aube", "bubbie",
-             "haetsal", "hanul", "himari", "leher", "miko", "neer", "porto", "rindo", "rio", "rivage", "selva", "sonna",
-             "tinta", "viola")
+# The ChatGPT account's voice list as read on 2026-11-28 (``GET backend-api/settings/voices?voice_mode=wingman``, the
+# order it gives): used only when that list (``voice_catalog``) cannot be read and nothing is cached. It replaced
+# Codex's hardcoded V3 list (openai/codex e8fb104cd6, codex-rs/protocol/src/protocol.rs:377-403), which had drifted from
+# the account's: spruce, arbor, sol, marin, porto and selva were gone; orbit, glimmer, faro, tonada, fathom and arrullo
+# were new.
+V3_VOICES = ("juniper", "maple", "ember", "bubbie", "breeze", "cove", "orbit", "glimmer", "faro", "tonada", "rio",
+             "viola", "vale", "fathom", "rivage", "aube", "sonna", "miko", "neer", "leher", "himari", "rindo", "haetsal",
+             "hanul", "arrullo", "tinta")
 
 
 def session_json(instructions: str, startup: str = "", model: str = DEFAULT_MODEL, voice: str = "",
@@ -150,7 +158,9 @@ def normalize(event: dict) -> Optional[dict]:
             return None
         text = "".join(c.get("text", "") for c in item.get("content") or () if isinstance(c, dict)
                        and c.get("type") == "input_text" and isinstance(c.get("text"), str))
-        return {"type": "delegation", "id": str(item["id"]), "text": text}
+        # The item's input_text is the caller's own turn (Codex reads it as ``input_transcript``), and it can come
+        # before that turn's ``turn.done``: ``spoken`` tells the call service these are the caller's words.
+        return {"type": "delegation", "id": str(item["id"]), "text": text, "spoken": True}
     if kind == "error":
         error = event.get("error") if isinstance(event.get("error"), dict) else {}
         return {"type": "error", "message": str(error.get("message") or error.get("type") or "error")[:300]}
@@ -165,6 +175,7 @@ class DirectGptLive:
     session's voice; empty means the account's."""
 
     MEDIA = "webrtc"
+    NOTIFY_WAKES = False  # ``notify`` gives context only; nothing makes the voice respond to it (module docstring)
 
     def __init__(self, *, http_factory: Optional[Callable[[], Any]] = None,
                  credentials: Callable[[], dict] = _hermes_codex_credentials, model: str = DEFAULT_MODEL,
@@ -188,9 +199,15 @@ class DirectGptLive:
                    welcome: bool = False, resume: Optional[str] = None) -> str:
         """Create the call for the consumer's WebRTC ``offer_sdp`` and connect its sideband; the SDP answer. V3 has no
         welcome control: with ``welcome`` (no brief) the voice opens on its own, as its instructions say."""
-        answer = await self._create_call(offer_sdp, instructions, startup_text(memory, opening, missing=welcome, resume=resume))
-        await self._connect_sideband()
-        return answer
+        async def steps() -> str:
+            answer = await self._create_call(offer_sdp, instructions,
+                                             startup_text(memory, opening, missing=welcome, resume=resume))
+            await self._connect_sideband()
+            return answer
+        try:  # bounded: a hung step (live: a sideband connect that never returned) fails the open, which closes us
+            return await asyncio.wait_for(steps(), OPEN_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            raise DirectLiveError(f"the call did not open within {OPEN_TIMEOUT_S:.0f} s") from None
 
     async def _create_call(self, offer_sdp: str, instructions: str, startup: str) -> str:
         from agent.codex_headers import codex_cloudflare_headers
@@ -250,8 +267,8 @@ class DirectGptLive:
                 await self._send({"type": "session.context.append", "channel": "commentary", "content": _content(chunk)})
 
     async def notify(self, text: str) -> None:
-        """A text that arrived: on ``speakable``, so the voice responds now, as its instructions say (respond to the
-        text, never recite it). The moment is the model's; V3 has no separate response request."""
+        """A text that arrived: on ``speakable``, as Codex's ``appendSpeech``, so the voice may bring it up (respond to
+        the text, never recite it). Nothing makes it respond now: V3 has no response request with client delegation."""
         for chunk in _chunks(text):
             await self._send({"type": "session.context.append", "channel": "speakable", "content": _content(chunk)})
 

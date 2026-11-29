@@ -69,6 +69,13 @@ class _Room:
     exchange: list[Utterance] = field(default_factory=list)  # the current caller/voice exchange, not yet recorded
     unrecorded: list[Utterance] = field(default_factory=list)  # closed exchanges waiting for the session's lease
     held: list[Held] = field(default_factory=list)
+    # The caller's words a delegation took before their own transcript arrived (``take_request(current=...)``): that
+    # late transcript is already the delegated turn's message, so it is neither taken nor recorded again.
+    taken_ahead: list[str] = field(default_factory=list)
+
+
+def _words_key(text: str) -> str:
+    return " ".join("".join(ch for ch in text.lower() if ch.isalnum() or ch.isspace()).split())
 
 
 def preview(event: Any) -> dict[str, Any]:
@@ -131,6 +138,10 @@ class CallRooms:
     # ── what was said ───────────────────────────────────────────────────────────────────────────────
     async def record(self, room_id: str, call_id: str, role: str, text: str, utterance_id: str) -> None:
         room = self._room(room_id)
+        if role == "user" and room.taken_ahead:
+            ahead, room.taken_ahead = room.taken_ahead, []  # only the very next caller utterance can be the late one
+            if _words_key(text) == ahead[0]:
+                return
         if role == "user" and room.exchange and room.exchange[-1].role == "assistant":
             room.unrecorded.extend(room.exchange)  # the voice answered: that exchange is closed
             room.exchange = []
@@ -138,11 +149,18 @@ class CallRooms:
         room.exchange.append(Utterance(role, text, uid, call_id))
         await self.flush(room_id)
 
-    def take_request(self, room_id: str) -> str:
-        """The caller's words of the current exchange, taken as a delegated turn's user message (not recorded again)."""
+    def take_request(self, room_id: str, current: str = "") -> str:
+        """The caller's words of the current exchange, taken as a delegated turn's user message (not recorded again).
+        ``current``: the delegation's own copy of the caller's words, when the voice's delegation carries them (GPT-Live
+        V3: the delegation item's ``input_text`` is the caller's turn). It can arrive before that utterance's
+        transcript; then it ends the message, and the late transcript is not taken or recorded again."""
         room = self._room(room_id)
         words = [u.text for u in room.exchange if u.role == "user"]
         room.exchange = [u for u in room.exchange if u.role != "user"]
+        key = _words_key(current)
+        if key and (not words or _words_key(words[-1]) != key):
+            words.append(current.strip())
+            room.taken_ahead = [key]
         return "\n".join(words)
 
     async def flush(self, room_id: str, *, everything: bool = False) -> None:
@@ -187,9 +205,10 @@ class CallRooms:
 
     async def open_for_kip(self, room_id: str, call_id: str, group: bool = False) -> list[Any]:
         """The voice handed over to Kip (``dig_in``): the messages it only had notifications for are opened for him,
-        in full, on this turn. A long text becomes a row of the call (the sender's words, ``origin: text``) before the
-        turn; media rides on the turn's own event (the caller returns their events). All of them are read now."""
-        opened = [h for h in self._room(room_id).held if not h.read and not h.whole]
+        in full, on this turn, and so are whole texts still unread (a voice that cannot be woken by a text had it only
+        as context). A text becomes a row of the call (the sender's words, ``origin: text``) before the turn; media
+        rides on the turn's own event (the caller returns their events). All of them are read now."""
+        opened = [h for h in self._room(room_id).held if not h.read]
         for h in opened:
             h.read = True
             event = h.event

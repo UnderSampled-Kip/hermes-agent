@@ -2458,7 +2458,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             user_name=source.user_name, allow_gateway_control=False))
 
     async def _rtc_deliver_voice_request(self, room_id: str, user_id: str, text: str, *,
-                                         request_id: str = "", attributed: bool = True, quick: bool = False) -> None:
+                                         request_id: str = "", attributed: bool = True, quick: bool = False,
+                                         spoken: bool = False) -> None:
         """Delegated voice work becomes a turn of the call's backing room's normal text session: the caller's
         words as the user message, ``MessageType.VOICE`` as its origin, and nothing else.
 
@@ -2474,7 +2475,9 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         chat_type = "dm" if identity.chat_type == "dm" else "group"
         message_id = request_id or f"{_RTC_REQUEST_PREFIX}{uuid.uuid4().hex}"
         question = text
-        text = self._rtc_rooms.take_request(room_id) or text  # the caller's latest words are this turn's message
+        # The caller's latest words are this turn's message. ``spoken``: the voice's delegation text is itself the
+        # caller's words (GPT-Live), possibly ahead of their transcript; otherwise it is the voice's own request.
+        text = self._rtc_rooms.take_request(room_id, current=question if spoken else "") or text
         if not text.strip():
             raise ValueError("a spoken request without words")
         if quick:  # the voice's ``remember``: Kip is told to answer in a sentence or two, without long tool runs

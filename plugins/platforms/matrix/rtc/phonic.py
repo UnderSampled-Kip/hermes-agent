@@ -231,6 +231,7 @@ class PhonicVoice:
     key. Both are injectable for tests."""
 
     MEDIA = "pcm"
+    NOTIFY_WAKES = True  # ``notify`` ends in a reply request (``generate_reply``) at the next gap
 
     def __init__(self, *, model: str = "phonic-1.1", voice: str = "", speed: Optional[float] = None,
                  extra_session: Optional[dict] = None, opener: str = "welcome", poke_s: Optional[int] = None,
