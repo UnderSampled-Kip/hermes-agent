@@ -110,3 +110,15 @@ def test_the_real_urllib_stack_raises_the_signatures_the_branch_relies_on(monkey
         assert "accepted the message but its turn is still running" in err and "Do NOT resend" in err
     else:
         assert "Could not reach peer" in err and "still running" not in err
+
+
+@pytest.mark.parametrize(("profile", "hinted"), [(None, True), ("kip-zephyr", False)], ids=["bare-target", "agent-target"])
+def test_a_refused_key_on_a_bare_target_points_at_the_agent(monkeypatch, capsys, profile, hinted):
+    """A multiplexed peer keeps a key per agent and a bare target is its root gateway, so the agent's key gets 401 there."""
+    def _request(url, key, **kwargs):
+        raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+
+    monkeypatch.setattr(peer_mod, "_request", _request)
+    args = SimpleNamespace(json=False, run_id="run_1")
+    assert peer_mod._peer_run_ctl(args, "status", "zephyrus", profile, "http://peer", "key") == 1
+    assert ("zephyrus/<agent>" in capsys.readouterr().err) is hinted
