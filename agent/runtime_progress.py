@@ -13,7 +13,8 @@ map onto these calls stays adapter-specific.
 Tool lifecycle is also host activity state, whatever sinks are wired: the native calls started and not yet completed
 in this turn are the agent's ``current_tool`` (``native_current_tool``) for the gateway and delegation stale monitors,
 so a quiet native tool gets the same busy-tool ceiling as a Hermes one. Calls are tracked by id, so overlapping calls,
-duplicate or unmatched completions never end another call's busy state.
+duplicate or unmatched completions never end another call's busy state. What the tool sinks see is display-safe
+(``native_display_args``, and a string preview force-redacted); the runtime's own record of the call stays raw.
 
 Lifetime: a publisher is bound to the callbacks wired when the host created it, and the host ends it (``close()``) when
 ``run_turn`` settles, even on error, so a retained handle can never stream into a later turn, and the calls it still
@@ -26,6 +27,24 @@ import threading
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
+
+# Native shell tools (Codex ``exec_command``, Claude Code ``Bash``): their command text gets the terminal tool's forced
+# display redaction.
+_NATIVE_SHELL_TOOLS = frozenset({"exec_command", "Bash"})
+
+
+def native_display_args(name: str, args: Optional[dict]) -> Optional[dict]:
+    """Display-safe copy of a native tool call's args for progress previews and tool cards; the executed args stay raw.
+
+    Native shell command text is force-redacted as the terminal tool's display path does; Hermes tools reached through
+    the hermes-tools MCP server carry the bare Hermes tool name, so the shared display redactor applies."""
+    if not isinstance(args, dict):
+        return args
+    if name in _NATIVE_SHELL_TOOLS and isinstance(args.get("command"), str):
+        from agent.redact import redact_sensitive_text
+        return {**args, "command": redact_sensitive_text(args["command"], force=True)}
+    from agent.display import redact_tool_args_for_display
+    return redact_tool_args_for_display(name, args) or args
 
 
 _FOREGROUND = ("_fire_stream_delta", "_fire_reasoning_delta", "_emit_interim_assistant_message", "tool_progress_callback",
@@ -95,7 +114,10 @@ class RuntimeProgress:
         self._call("_emit_interim_assistant_message", {"role": "assistant", "content": text})
 
     def tool_started(self, call_id: str, name: str, args: Optional[dict] = None, *, preview: Any = None) -> None:
-        args = args if args is not None else {}
+        args = native_display_args(name, args if args is not None else {})
+        if isinstance(preview, str):
+            from agent.redact import redact_sensitive_text
+            preview = redact_sensitive_text(preview, force=True)
         with self._tools_lock:
             if not self._closed:
                 self._open_tools[call_id] = name
@@ -104,7 +126,7 @@ class RuntimeProgress:
 
     def tool_completed(self, call_id: str, name: str, args: Optional[dict] = None, *, result: Any = None,
                        is_error: bool = False, duration: Optional[float] = None) -> None:
-        args = args if args is not None else {}
+        args = native_display_args(name, args if args is not None else {})
         with self._tools_lock:
             self._open_tools.pop(call_id, None)
         self._call("tool_progress_callback", "tool.completed", name, None, None,
