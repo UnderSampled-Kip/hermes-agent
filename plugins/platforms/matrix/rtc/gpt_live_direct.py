@@ -18,8 +18,9 @@ The interface concepts map onto V3 events (openai/codex main e8fb104cd6):
                 channels (``protocol.rs:29-35``, ``speakable`` and ``commentary``) and an omitted one defaults to
                 speakable; Codex sends its own quiet ``[STATUS]`` lines on ``commentary``
                 (``core/src/realtime_conversation.rs:3319-3327``), so quiet context never goes without a channel.
-  voice         not a per-call field: V3 calls carry no voice (Codex asserts ``/session/audio/output/voice`` is absent,
-                ``codex-api/src/endpoint/realtime_call.rs:735``); it is the ChatGPT account's voice setting.
+  voice         optional per session: ``session.audio.output.voice``, the field Codex sent on this same call until
+                e2c31f625a (#63810, 2026-11-25) moved its own voice choice to the ChatGPT account preference. Unset,
+                the account's voice applies; this backend never writes the account setting.
 V3 has no response request: the model opens the call on its own, guided by its instructions and startup data.
 """
 
@@ -63,9 +64,19 @@ def _content(text: str) -> list[dict]:
     return [{"type": "input_text", "text": text}]
 
 
-def session_json(instructions: str, startup: str = "", model: str = DEFAULT_MODEL) -> dict:
-    """The V3 session: instructions, client delegation, and Kip's brief as a developer-role startup item."""
+# Codex's built-in V3 voice list (openai/codex e8fb104cd6, codex-rs/protocol/src/protocol.rs:377-403), used when the
+# account's own list (``account_voices``) cannot be read.
+V3_VOICES = ("juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol", "cove", "marin", "aube", "bubbie",
+             "haetsal", "hanul", "himari", "leher", "miko", "neer", "porto", "rindo", "rio", "rivage", "selva", "sonna",
+             "tinta", "viola")
+
+
+def session_json(instructions: str, startup: str = "", model: str = DEFAULT_MODEL, voice: str = "") -> dict:
+    """The V3 session: instructions, client delegation, Kip's brief as a developer-role startup item, and a voice when
+    one was chosen (else the account's)."""
     session: dict[str, Any] = {"model": model, "instructions": instructions, "delegation": {"type": "client"}}
+    if voice:
+        session["audio"] = {"output": {"voice": voice}}
     if startup:
         session["initial_items"] = [{"type": "message", "role": "developer", "content": _content(startup)}]
     return session
@@ -81,6 +92,28 @@ def _call_id(location: str) -> str:
 def _hermes_codex_credentials() -> dict:
     from hermes_cli.auth_codex import resolve_codex_runtime_credentials
     return resolve_codex_runtime_credentials()
+
+
+def account_voices() -> dict:
+    """The ChatGPT account's voices, read-only, as Codex reads them (``GET backend-api/settings/voices``,
+    ``codex-rs/backend-client/src/client.rs:564``): {"selected", "voices": [{id, label}]}. Falls back to ``V3_VOICES``."""
+    import urllib.request
+    fallback = {"selected": "", "voices": [{"id": v, "label": v} for v in V3_VOICES]}
+    try:
+        from agent.codex_headers import codex_cloudflare_headers
+        creds = _hermes_codex_credentials()
+        token, base = str(creds.get("api_key") or ""), str(creds.get("base_url") or "").rstrip("/")
+        root = base[: base.index("/backend-api")] if "/backend-api" in base else base
+        request = urllib.request.Request(f"{root}/backend-api/settings/voices?voice_mode=wingman", headers={
+            **codex_cloudflare_headers(token, base_url=base), "Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(request, timeout=15) as response:
+            data = json.load(response)
+        voices = [{"id": str(v["voice"]), "label": str(v.get("name") or v["voice"])}
+                  for v in data.get("voices") or () if isinstance(v, dict) and v.get("voice")]
+        return {"selected": str(data.get("selected") or ""), "voices": voices} if voices else fallback
+    except Exception as exc:
+        logger.info("GPT-Live account voices not read (%s); using Codex's built-in list", type(exc).__name__)
+        return fallback
 
 
 def normalize(event: dict) -> Optional[dict]:
@@ -111,8 +144,8 @@ def normalize(event: dict) -> Optional[dict]:
 
 class DirectGptLive:
     """One call. ``http_factory`` makes an aiohttp-style client session; ``credentials`` returns Hermes's openai-codex
-    runtime credential (``api_key``, ``base_url``). Both are injectable for tests. ``voice`` is accepted for the
-    interface and unused: the voice is the account's setting."""
+    runtime credential (``api_key``, ``base_url``). Both are injectable for tests. ``voice`` is the
+    session's voice; empty means the account's."""
 
     MEDIA = "webrtc"
 
@@ -120,6 +153,7 @@ class DirectGptLive:
                  credentials: Callable[[], dict] = _hermes_codex_credentials, model: str = DEFAULT_MODEL,
                  voice: str = ""):
         self._http_factory, self._credentials, self.model = http_factory, credentials, model or DEFAULT_MODEL
+        self.voice = voice
         self._http: Any = None
         self._ws: Any = None
         self._headers: dict[str, str] = {}
@@ -148,7 +182,7 @@ class DirectGptLive:
         self._headers = {**codex_cloudflare_headers(token, base_url=base), "Authorization": f"Bearer {token}",
                          "openai-alpha": "quicksilver=v2", "x-session-id": str(uuid.uuid4())}
         http = await self._client()
-        body = {"sdp": offer_sdp, "session": session_json(instructions, startup, self.model)}
+        body = {"sdp": offer_sdp, "session": session_json(instructions, startup, self.model, self.voice)}
         async with http.post(f"{base}/realtime/calls?intent=quicksilver&architecture=avas", json=body,
                              headers=self._headers) as resp:
             text = await resp.text()

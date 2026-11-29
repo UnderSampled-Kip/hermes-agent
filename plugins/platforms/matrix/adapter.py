@@ -3440,7 +3440,11 @@ def register(ctx) -> None:
     from .dashboard_card import DASHBOARD_CARD
     from . import gateway_env  # env -> GatewayConfig bridge (gateway.config_env)
     from .tools import register_tools
+    from plugins.platforms.matrix.rtc import voice_choice
     register_tools(ctx)
+    ctx.register_command(
+        "voice-model", voice_choice.command, args_hint="[<provider> [<model> [<voice> [<speed>]]]]",
+        description="Choose the call voice: provider, model and voice (applies from the next call)")
     ctx.register_platform(
         **SEND_ENTRY_KWARGS,  # send_message target syntax + routing
         name="matrix", label="Matrix", adapter_factory=MatrixAdapter, check_fn=matrix_deps_present,

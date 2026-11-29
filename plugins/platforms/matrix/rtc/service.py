@@ -34,6 +34,8 @@ BRIEF_TIMEOUT_S = 20.0
 # The voice's standing rule for the start of a call (session instructions; the brief itself is startup data).
 CALL_START_RULE = ("When a call starts: if your startup data has a suggested opening and the line is quiet, open the "
                    "call with it in your own words; if the caller speaks first, answer them naturally instead.")
+QUIET_RULE = ("When the line goes quiet, decide whether anything needs saying. If nothing does, staying quiet is the "
+              "right choice: say nothing and wait for the caller.")
 MAX_MEMORY_CHARS = 6000
 MAX_OPENING_CHARS = 1000
 JOINED = frozenset({"joining", "calling", "active"})
@@ -79,6 +81,7 @@ class RTCConfig:
     voice_backend: str = "phonic"
     voice_model: str = ""
     voice: str = ""
+    voice_speed: float = 0.0  # 0: the provider's default
 
     @classmethod
     def from_env(cls, extra: Optional[dict] = None) -> "RTCConfig":
@@ -112,7 +115,8 @@ class RTCConfig:
                    voice_backend=str(get("MATRIX_RTC_VOICE_BACKEND", "rtc_voice_backend", "phonic")
                                      or "phonic").strip().lower(),
                    voice_model=str(get("MATRIX_RTC_VOICE_MODEL", "rtc_voice_model", "") or "").strip(),
-                   voice=str(get("MATRIX_RTC_VOICE", "rtc_voice", "") or "").strip())
+                   voice=str(get("MATRIX_RTC_VOICE", "rtc_voice", "") or "").strip(),
+                   voice_speed=float(get("MATRIX_RTC_VOICE_SPEED", "rtc_voice_speed", 0) or 0))
 
 
 @dataclass
@@ -771,15 +775,19 @@ class MatrixRTCService:
         self._spawn(call, self._direct_events(call, direct))
 
     def _voice_backend(self) -> Any:
+        """The voice chosen now (``/voice-model`` saves it to config; read fresh at each call)."""
         from . import voice_backend
-        return voice_backend.create(self.config.voice_backend, model=self.config.voice_model, voice=self.config.voice)
+        from .voice_choice import settings
+        now = settings(self.config)
+        return voice_backend.create(now["provider"], model=now["model"], voice=now["voice"], speed=now["speed"])
 
     def _voice_media(self) -> str:
         if self._direct_factory is not None:
             return str(getattr(self._direct_factory, "MEDIA", "webrtc"))
         from . import voice_backend
+        from .voice_choice import settings
         try:
-            return voice_backend.media(self.config.voice_backend)
+            return voice_backend.media(settings(self.config)["provider"])
         except KeyError:  # an unknown provider: the voice session refuses to open, and the call says so
             return "webrtc"
 
@@ -1148,12 +1156,12 @@ class MatrixRTCService:
         call-start rule says how to use a suggested opening in the startup data; the voice keeps the turn-taking."""
         override = os.environ.get("MATRIX_RTC_VOICE_INSTRUCTIONS", "").strip()
         if override:
-            return f"{override[:8000]}\n\n{CALL_START_RULE}"
+            return f"{override[:8000]}\n\n{CALL_START_RULE}\n\n{QUIET_RULE}"
         persona = "You are a voice front end for a Hermes agent. Delegate every real request to the backend."
         with contextlib.suppress(Exception):
             from tools.voice_live import live_instructions
             persona = live_instructions()
-        return f"{persona}\n\n{CALL_START_RULE}"
+        return f"{persona}\n\n{CALL_START_RULE}\n\n{QUIET_RULE}"
 
     async def _launch_consumer(self, call: Call) -> ConsumerSession:
         if self._consumer_factory is not None:

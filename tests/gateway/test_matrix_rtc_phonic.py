@@ -67,16 +67,19 @@ def _voice(ws, **kw):
 @pytest.mark.asyncio
 async def test_the_conversation_starts_with_the_brief_and_kip_as_a_tool():
     ws = _WS([{"type": "ready_to_start_conversation"}])
-    voice, headers = _voice(ws, model="phonic-1.1", voice="stella")
+    voice, headers = _voice(ws, model="phonic-1.1", voice="stella", speed=1.2)
     assert await voice.open("Persona.", memory="Disk is 212 GB free.", opening="Hi, about the disk.") == ""
     assert headers == {"Authorization": f"Bearer {KEY}", "url": "wss://api.phonic.ai/v1/sts/ws"}
     config = ws.sent[0]
     assert config["type"] == "config" and (config["model"], config["voice_id"]) == ("phonic-1.1", "stella")
     assert config["system_prompt"] == "Persona.\n\nDisk is 212 GB free.\n\nsuggested opening: Hi, about the disk."
     assert (config["input_format"], config["output_format"]) == ("pcm_24000", "pcm_24000")
-    assert config["generate_welcome_message"] is False and config["max_conversation_duration_sec"] == 7200
-    assert config["no_input_poke_sec"] == P.OPENING_POKE_S and config["generate_no_input_poke_text"] is True
-    (tool,) = config["tools"]
+    assert config["audio_speed"] == 1.2 and config["max_conversation_duration_sec"] == 7200
+    # With a suggested opening the model writes its own welcome; mid-call silence gets one long, model-written poke.
+    assert config["generate_welcome_message"] is True
+    assert config["no_input_poke_sec"] == P.MIDCALL_POKE_S == 45 and config["generate_no_input_poke_text"] is True
+    tool, quiet = config["tools"]
+    assert quiet == {"type": "built_in", "name": "choose_not_to_respond", "tool_config": {"respond_after_sec": None}}
     assert tool["type"] == "custom_websocket" and tool["tool_schema"]["function"]["name"] == "ask_kip"
     assert tool["tool_schema"]["function"]["strict"] is True and tool["allow_tool_chaining"] is False
     assert (tool["execution_mode"], tool["wait_for_response"], tool["tool_call_output_timeout_ms"]) == ("async", True, 180000)
@@ -90,7 +93,8 @@ async def test_without_an_opening_the_voice_just_waits_for_the_caller():
     voice, _ = _voice(ws)
     await voice.open("Persona.")
     config = ws.sent[0]
-    assert config["system_prompt"] == "Persona." and "no_input_poke_sec" not in config
+    assert config["system_prompt"] == "Persona." and config["generate_welcome_message"] is False
+    assert config["no_input_poke_sec"] == P.MIDCALL_POKE_S
     await voice.close()
 
 
@@ -114,7 +118,8 @@ async def test_events_transcripts_delegation_and_audio():
     for m in [{"type": "conversation_created", "conversation_id": "conv_1"},
               {"type": "user_started_speaking"}, {"type": "input_text", "text": "Hello?"},
               {"type": "input_text", "text": "Ask"},
-              {"type": "user_finished_speaking"}, {"type": "input_text", "text": "Kip."},  # a word can trail the end
+              {"type": "user_finished_speaking"}, {"type": "audio_chunk", "text": "", "audio": ""},
+              {"type": "input_text", "text": "Kip."},  # a word can trail the end, after idle audio
               {"type": "assistant_started_speaking"},
               {"type": "audio_chunk", "text": "Hi Alex, ", "audio": base64.b64encode(b"\1\0" * 480).decode()},
               {"type": "audio_chunk", "text": "", "audio": base64.b64encode(bytes(960)).decode()},

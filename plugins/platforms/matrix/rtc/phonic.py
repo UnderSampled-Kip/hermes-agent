@@ -45,7 +45,7 @@ KIP_TOOL = "ask_kip"
 TOOL_TIMEOUT_MS = 180_000  # Phonic's ceiling
 MAX_CALL_S = 7200
 CLOSE_DURATION_CAP = 4505
-OPENING_POKE_S = 2
+MIDCALL_POKE_S = 45  # Phonic allows 1-120 s, one value for the whole call
 SILENCE = bytes(FRAME_BYTES)
 
 
@@ -76,18 +76,25 @@ def kip_tool() -> dict:
     }
 
 
-def config_message(*, model: str, voice: str, instructions: str, startup: str, opening: str) -> dict:
+# Phonic's own way to stay quiet: the model calls it instead of speaking (``assistant_chose_not_to_respond``);
+# ``respond_after_sec`` None means it then stays silent until the caller speaks.
+STAY_QUIET_TOOL = {"type": "built_in", "name": "choose_not_to_respond", "tool_config": {"respond_after_sec": None}}
+
+
+def config_message(*, model: str, voice: str, speed: float, instructions: str, startup: str, opening: str,
+                   poke_s: Optional[int] = None) -> dict:
     """The conversation's ``config``: everything Phonic needs at the start (no prose of ours beyond the instructions)."""
     message: dict[str, Any] = {
-        "type": "config", "model": model, "voice_id": voice,
+        "type": "config", "model": model, "voice_id": voice, "audio_speed": speed,
         "system_prompt": f"{instructions}\n\n{startup}" if startup else instructions,
         "input_format": "pcm_24000", "output_format": "pcm_24000",
         "generate_welcome_message": opening == "welcome",
+        # Mid-call silence: Phonic's poke always speaks (measured: it never ended in choose_not_to_respond), so it is
+        # long; the model writes it from the conversation so far.
+        "no_input_poke_sec": poke_s or MIDCALL_POKE_S, "generate_no_input_poke_text": True,
         "max_conversation_duration_sec": MAX_CALL_S,
-        "tools": [kip_tool()],
+        "tools": [kip_tool(), STAY_QUIET_TOOL],
     }
-    if opening == "poke":
-        message.update(no_input_poke_sec=OPENING_POKE_S, generate_no_input_poke_text=True)
     return message
 
 
@@ -109,10 +116,11 @@ class PhonicVoice:
 
     MEDIA = "pcm"
 
-    def __init__(self, *, model: str = "phonic-1.1", voice: str = "stella", opener: str = "poke",
+    def __init__(self, *, model: str = "phonic-1.1", voice: str = "stella", speed: float = 1.2, opener: str = "welcome",
+                 poke_s: Optional[int] = None,
                  connect: Callable[[str, dict], Awaitable[Any]] = _aiohttp_connect,
                  api_key: Callable[[], str] = _api_key):
-        self.model, self.voice, self.opener = model, voice, opener
+        self.model, self.voice, self.speed, self.opener, self.poke_s = model, voice, float(speed), opener, poke_s
         self._connect, self._api_key = connect, api_key
         self._ws: Any = None
         self._events: asyncio.Queue = asyncio.Queue()
@@ -132,7 +140,8 @@ class PhonicVoice:
             self._ws = await self._connect(STS_URL, {"Authorization": f"Bearer {key}"})
         except Exception as exc:
             raise PhonicError(f"STS socket not opened ({type(exc).__name__})") from None
-        await self._send(config_message(model=self.model, voice=self.voice, instructions=instructions,
+        await self._send(config_message(model=self.model, voice=self.voice, speed=self.speed, poke_s=self.poke_s,
+                                        instructions=instructions,
                                         startup=startup_text(memory, opening),
                                         opening=self.opener if opening else "none"))
         while True:  # the first answer is readiness or a refusal
@@ -191,7 +200,7 @@ class PhonicVoice:
 
     def _on_message(self, message: dict) -> str:  # noqa: C901 - one dispatch over Phonic's event types
         kind = message.get("type")
-        if self._heard_done and kind != "input_text":  # the caller's last words can trail user_finished_speaking
+        if self._heard_done and kind not in {"input_text", "audio_chunk"}:  # last words can trail the finish
             self._heard_done = False
             self._transcript("user", self._heard)
         if kind == "audio_chunk":
