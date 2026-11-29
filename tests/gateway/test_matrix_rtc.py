@@ -516,7 +516,7 @@ def test_matrix_call_start_is_rate_limited(monkeypatch):
     starts = []
 
     class FakeRTC:
-        async def start_call(self, room_id, requested_by):
+        async def start_call(self, room_id, requested_by, **brief):
             starts.append(room_id)
             return {"state": "calling"}
 

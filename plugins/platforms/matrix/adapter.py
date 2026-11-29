@@ -40,6 +40,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from dataclasses import dataclass, field
 
@@ -377,6 +378,7 @@ def _merge_sticky_events(sync_data: dict[str, Any]) -> None:
 
 _RTC_REQUEST_PREFIX = "rtc-"  # message id of a handed-off voice request; its turn's answer replies to it
 _RTC_SPOKEN_PREFIX = "rtc-spoken:"  # synthetic id of a voice answer that was spoken, not posted
+_RTC_RING_PREFIX = "rtc-ring-"  # message id of a ring's wake turn; like a spoken request's, its answer is never posted
 _CALL_COMMAND = re.compile(r"^[!/]call(?:\s+(accept|answer|hangup|end|decline|start|status))?$", re.I)
 _E2EE_INSTALL_HINT = "Install with: pip install 'mautrix[encryption]' asyncpg aiosqlite  (requires libolm C library)"
 
@@ -2387,6 +2389,21 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             message_id=last.message_id if last is not None else None, user_id=source.user_id,
             user_name=source.user_name, allow_gateway_control=False))
 
+    async def _rtc_ring_wake(self, room_id: str, user_id: str) -> None:
+        """An authorized caller is ringing: one turn of the room's session for the ring itself, in which Kip may brief
+        the voice (``matrix_call`` answer). The call service answers when he does, or without a brief after it.
+
+        Each ring is its own input, under its own id: the session's admission store keeps request ids across
+        restarts and refuses one admitted again with another payload (``admission_conflict``). A ring that arrives
+        as the caller's call membership has no call yet, and its id used to fall back to the room's, the same for
+        every such ring in the room (2026-11-25 19:19: the second one was refused and Kip never got the ring)."""
+        from plugins.platforms.matrix.rtc.call_room import CALL_RINGING_TEXT
+        source = await self._rtc_room_source(room_id, user_id)
+        await self.handle_message(MessageEvent(
+            text=CALL_RINGING_TEXT, source=source, message_type=MessageType.TEXT,
+            message_id=f"{_RTC_RING_PREFIX}{uuid.uuid4().hex}", user_id=user_id,
+            user_name=source.user_name, allow_gateway_control=False))
+
     async def _rtc_deliver_voice_request(self, room_id: str, user_id: str, text: str, *,
                                          request_id: str = "", attributed: bool = True) -> None:
         """Delegated voice work becomes a turn of the call's backing room's normal text session: the caller's
@@ -2593,8 +2610,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
 
     async def on_processing_start(self, event: MessageEvent) -> None:
         msg_id, room_id = event.message_id, event.source.chat_id
-        if self._is_spoken_request(event):
-            return  # a spoken call request has no Matrix event to react to
+        if str(msg_id or "").startswith(_RTC_REQUEST_PREFIX):
+            return  # a spoken call request or a ring has no Matrix event to react to
         if self._reactions_enabled and msg_id and room_id and not event.metadata.get("matrix_reaction"):
             reaction_event_id = await self._send_reaction(room_id, msg_id, "\U0001f440")
             if reaction_event_id:
@@ -2618,6 +2635,10 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             if self._rtc is not None and msg_id:
                 self._rtc.note_turn_complete(msg_id, outcome == ProcessingOutcome.SUCCESS)
             await self._rtc_rooms.flush(room_id)  # what was said while the turn held the session
+            return
+        if str(msg_id or "").startswith(_RTC_RING_PREFIX):
+            if self._rtc is not None:
+                self._rtc.ring_turn_done(room_id, outcome == ProcessingOutcome.SUCCESS)
             return
         if (not self._reactions_enabled or not msg_id or not room_id or outcome == ProcessingOutcome.CANCELLED
                 or event.metadata.get("matrix_reaction")):

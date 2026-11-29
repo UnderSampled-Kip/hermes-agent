@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 SPOKEN_ORIGIN = "spoken"
 CALL_ENDED_TEXT = "call:ended"  # the call-end event in a turn's text, as a reaction is "reaction:added:<emoji>"
+CALL_RINGING_TEXT = "call:ringing"  # the ring event, the wake of the turn in which Kip may brief the voice
 PREVIEW_CHARS = 120
 MAX_HELD = 200
 
