@@ -2399,15 +2399,18 @@ def _resolve_gateway_model_context(
         context_length=context_length, context_source=context_source)
 
 
-def _resolve_runtime_agent_kwargs_for_provider(provider: str, target_model: Optional[str] = None) -> dict:
+def _resolve_runtime_agent_kwargs_for_provider(provider: str, target_model: Optional[str] = None,
+                                               runtime_selection: Optional[str] = None) -> dict:
     """Resolve runtime credentials for a specific provider (e.g. from channel override).
 
     ``target_model`` is the model the override will actually send: the ladder's model-keyed rungs
     (Zen/Go relay + api_mode) must see it rather than config's ``default``, or a Go-only override
-    resolves an api_mode/base_url the sent model cannot use (#112600)."""
+    resolves an api_mode/base_url the sent model cannot use (#112600). ``runtime_selection`` is a session's
+    explicitly chosen runtime (top precedence); None lets config decide."""
     from hermes_cli.runtime_provider import resolve_runtime_provider, format_runtime_provider_error
     try:
-        runtime = resolve_runtime_provider(requested=provider, target_model=target_model or None)
+        runtime = resolve_runtime_provider(requested=provider, target_model=target_model or None,
+                                           runtime_selection=runtime_selection or None)
     except Exception as exc:
         raise RuntimeError(format_runtime_provider_error(exc)) from exc
     return {

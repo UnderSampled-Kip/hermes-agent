@@ -251,6 +251,7 @@ class CLIInitMixin:
         self._explicit_api_key = api_key or _startup_api_key_override or None
         self._typed_api_key = api_key or None  # a startup resume it cannot bind is refused; an alias's falls back
         self._explicit_base_url = base_url or _startup_base_url_override or None
+        self._explicit_runtime = ""  # an explicit runtime chosen in-session with /model --runtime (never a derived one)
 
         # Resolved lazily at use-time via _ensure_runtime_credentials().
         self.requested_provider = (

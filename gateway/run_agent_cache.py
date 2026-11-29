@@ -184,6 +184,10 @@ class GatewayAgentCacheMixin:
         if not persisted:
             return
         override: dict[str, Any] = {k: persisted.get(k) for k in ("model", "provider", "base_url")}
+        # An explicitly chosen runtime keeps its top precedence slot across the restart; a session without one
+        # re-resolves from config as before, so profile mapping changes still reach it.
+        chosen = {"runtime": persisted["runtime"]} if persisted.get("runtime") else {}
+        override.update(chosen)
         provider = persisted.get("provider")
         from hermes_cli.runtime_provider import is_foreign_provider_endpoint
         if is_foreign_provider_endpoint(provider, override.get("base_url")):
@@ -193,7 +197,9 @@ class GatewayAgentCacheMixin:
             # since the switch) keep the credential-less override — _resolve_session_agent_runtime
             # retries the resolution for that provider on each turn (default route + notice meanwhile).
             try:
-                runtime = _resolve_runtime_agent_kwargs_for_provider(provider, target_model=persisted.get("model") or None)
+                runtime = _resolve_runtime_agent_kwargs_for_provider(
+                    provider, target_model=persisted.get("model") or None,
+                    **({"runtime_selection": chosen["runtime"]} if "runtime" in chosen else {}))
                 for k in ("api_key", "api_mode", "credential_pool", "requested_provider", "max_tokens"):
                     override[k] = runtime.get(k)
                 override["request_overrides"] = dict(runtime.get("request_overrides") or {})

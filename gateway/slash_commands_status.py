@@ -345,6 +345,8 @@ class GatewayStatusCommandsMixin:
             lines.append(t("gateway.status.model_provider", model=fields["model"], provider=fields["provider"]) + fallback)
         elif fields["model"]:
             lines.append(t("gateway.status.model", model=fields["model"]) + fallback)
+        if active_override.get("runtime"):  # the session's explicit runtime, so status says what actually runs
+            lines.append(t("gateway.status.runtime", runtime=active_override["runtime"]))
         from agent.context_breakdown import context_display_source
         mark = "~" if context_display_source(getattr(status_agent, "context_compressor", None)) != "provider_usage" else ""
         if not context_used and _int_value(getattr(session_entry, "last_prompt_tokens", 0)) < 0:

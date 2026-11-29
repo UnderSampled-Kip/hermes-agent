@@ -12,6 +12,7 @@ def _persist(tmp_path, agent_persisted, redeliver=2):
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner
     from gateway.session import SessionSource, SessionStore
+    from persistence_assembly import close_stores_under
 
     async def check():
         store = SessionStore(tmp_path / "sessions", GatewayConfig())
@@ -26,7 +27,7 @@ def _persist(tmp_path, agent_persisted, redeliver=2):
         source = SessionSource(platform=Platform.TELEGRAM, chat_id="c", user_id="u")
         entry = store.get_or_create_session(source)
         sid = entry.session_id
-        db = store._db_for_session_id(sid)
+        db = store._persistence_for_key(entry.session_key)
         messages = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "ok"}]
         result = {"completed": True, "final_response": "ok", "messages": messages, "history_offset": 0,
                   "last_prompt_tokens": 0, "agent_persisted": agent_persisted}
@@ -36,8 +37,8 @@ def _persist(tmp_path, agent_persisted, redeliver=2):
                 session_key=entry.session_key, agent_result=result, agent_messages=messages,
                 prepared=runner._PreparedTurn([], "", "hello", None, None, None, sid, "o"), response="ok",
                 agent_failed_early=False, hidden_reasoning_incomplete=False, is_context_overflow_failure=False)
-        rows = [m["role"] for m in db.get_messages(sid) if m["role"] != "session_meta"]
-        db.close()
+        rows = [m.role for m in db.messages.read_transcript(sid) if m.role != "session_meta"]
+        close_stores_under(tmp_path)
         return rows
 
     return asyncio.run(check())

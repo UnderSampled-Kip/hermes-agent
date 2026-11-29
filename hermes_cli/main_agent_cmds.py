@@ -87,7 +87,8 @@ def cmd_acp(args):
             os.environ[name] = "1"
     # -m / --provider: the route a --safe-mode / --ignore-user-config session freezes (it reads no
     # profile default), carried like the TUI launcher's.
-    for attr, name in (("model", "HERMES_MODEL"), ("provider", "HERMES_INFERENCE_PROVIDER")):
+    for attr, name in (("model", "HERMES_MODEL"), ("provider", "HERMES_INFERENCE_PROVIDER"),
+                       ("runtime", "HERMES_INFERENCE_RUNTIME")):
         if getattr(args, attr, None):
             os.environ[name] = getattr(args, attr)
     try:

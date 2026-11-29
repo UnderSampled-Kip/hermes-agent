@@ -169,9 +169,13 @@ class GatewayModelCommandsMixin:
     # ----------------------------------------------------------------- /model
 
     async def _perform_model_switch(
-        self, ctx: _ModelSwitchContext, raw_input: str, explicit_provider, source
+        self, ctx: _ModelSwitchContext, raw_input: str, explicit_provider, source, runtime: str = ""
     ):
-        """Resolve a /model switch off-loop. Returns ``(result, None)`` or ``(None, error_text)``."""
+        """Resolve a /model switch off-loop. Returns ``(result, None)`` or ``(None, error_text)``.
+
+        ``runtime``: an explicit ``--runtime`` for this session (saved with it). Without one, the runtime the session
+        already holds explicitly rides along a model-only switch on the same provider, and a switch to another
+        provider clears it."""
         from gateway.run import _load_gateway_config
         from hermes_cli.model_switch import switch_model
 
@@ -179,12 +183,23 @@ class GatewayModelCommandsMixin:
         if skew_error:
             return None, skew_error
         # Off-loop: switch_model() can hit a synchronous models.dev fetch (15s) on a cold cache.
+        from gateway.session_setting_commands import local_authority_live
+        if runtime:
+            if local_authority_live(self, source)[1] is not None:
+                return None, t("gateway.model.error_prefix", error=t("gateway.model.err_runtime_local"))
+            if ctx.persist_global:
+                return None, t("gateway.model.error_prefix", error=t("gateway.model.err_runtime_global"))
+        saved = self._session_model_overrides.get(ctx.session_key) or {}
+        carry = (saved.get("runtime", "") if not (runtime or explicit_provider)
+                 and saved.get("provider") == ctx.current_provider else "")
+
         result = await asyncio.to_thread(
             switch_model, raw_input=raw_input, current_provider=ctx.current_provider,
             current_model=ctx.current_model, current_base_url=ctx.current_base_url,
             current_api_key=ctx.current_api_key, is_global=ctx.persist_global,
             explicit_provider=explicit_provider, user_providers=ctx.user_provs,
-            custom_providers=ctx.custom_provs,
+            custom_providers=ctx.custom_provs, **({"runtime": runtime} if runtime else {}),
+            **({"current_runtime": carry} if carry else {}),
         )
         if not result.success:
             return None, t("gateway.model.error_prefix", error=result.error_message)
@@ -269,6 +284,8 @@ class GatewayModelCommandsMixin:
             "owns_credentials": result.alias_endpoint_applied,
             "request_overrides": dict(result.request_overrides or {}),
             "capabilities": dict(result.runtime_capabilities or {}),
+            # Only an explicitly chosen runtime is recorded (and persisted): otherwise config keeps deciding.
+            **({"runtime": result.runtime} if getattr(result, "runtime", "") else {}),
         }
         if one_turn:
             # A repeated --once before the turn runs must keep the EARLIEST snapshot: the later
@@ -330,6 +347,8 @@ class GatewayModelCommandsMixin:
             t("gateway.model.switched", model=format_model_for_display(result.new_model)),
             t("gateway.model.provider_label", provider=result.provider_label or result.target_provider),
         ]
+        if getattr(result, "runtime", ""):  # honest about what runs: the explicitly chosen runtime
+            lines.append(t("gateway.model.runtime_label", runtime=result.runtime))
         # Provider-aware chain: Codex OAuth, Nous and profile live-catalog caps win over the raw models.dev entry.
         mi = result.model_info
         model_cfg: dict = {}
@@ -679,9 +698,12 @@ class GatewayModelCommandsMixin:
         if _ch_model:
             ctx.apply_override({"model": _ch_model, **(_ch_route or ({"provider": _ch_forced} if _ch_forced else {}))})
         ctx.apply_override(self._session_model_overrides.get(session_key, {}))
-        if not request.target and not request.explicit_provider:
+        if not request.target and not request.explicit_provider and not request.runtime:
             return await self._model_listing_reply(event, ctx, profile_home)
-        result, error = await self._perform_model_switch(ctx, request.target, request.explicit_provider, source)
+        # ``/model --runtime X``: the same model and provider, on that runtime.
+        target = request.target or (ctx.current_model if request.runtime else "")
+        result, error = await self._perform_model_switch(
+            ctx, target, request.explicit_provider, source, request.runtime)
         if error is not None:
             return error
         guard_fired, guard_reply = await self._model_selection_guard_reply(event, ctx, result)

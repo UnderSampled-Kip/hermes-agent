@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 # resolved per model: a failed swap or `/model X --reasoning high --once` must not leave the
 # new model's effort behind with the old route.
 _RUNTIME_FIELDS = (
-    "model", "provider", "requested_provider", "_explicit_api_key", "_explicit_base_url",
+    "model", "provider", "requested_provider", "_explicit_api_key", "_explicit_base_url", "_explicit_runtime",
     "api_key", "base_url", "api_mode", "reasoning_config")
 
 
@@ -204,14 +204,17 @@ def _print_switch_summary(cli, result, old_model, *, one_turn: bool, strict_cont
 
 
 def _switch_model_from(
-    cli, raw_input, *, is_global, explicit_provider, user_providers, custom_providers):
-    """``switch_model`` seeded with this CLI's live route."""
+    cli, raw_input, *, is_global, explicit_provider, user_providers, custom_providers, runtime=""):
+    """``switch_model`` seeded with this CLI's live route. ``runtime``: an explicit ``--runtime`` for this session; the
+    runtime the session already holds explicitly (``_explicit_runtime``) rides along a model-only pick."""
     from hermes_cli.model_switch import switch_model
+    held = str(getattr(cli, "_explicit_runtime", "") or "")
     return switch_model(
-        raw_input=raw_input, current_provider=cli.provider or "", current_model=cli.model or "",
-        current_base_url=cli.base_url or "", current_api_key=cli.api_key or "", is_global=is_global,
-        explicit_provider=explicit_provider, user_providers=user_providers,
-        custom_providers=custom_providers)
+        raw_input=raw_input or (cli.model or "" if runtime else ""), current_provider=cli.provider or "",
+        current_model=cli.model or "", current_base_url=cli.base_url or "", current_api_key=cli.api_key or "",
+        is_global=is_global, explicit_provider=explicit_provider, user_providers=user_providers,
+        custom_providers=custom_providers, **({"runtime": runtime} if runtime else {}),
+        **({"current_runtime": held} if held else {}))
 
 
 def _run_confirm_and_apply(cli, target, *args) -> None:
@@ -560,7 +563,9 @@ class CLIModelSwitchMixin:
             # shapes can never diverge — the asymmetry that caused the original stale-key bug (#85261
             # simplify-code review).
             "base_url": result.base_url or None,
-            "api_mode": result.api_mode or None}
+            "api_mode": result.api_mode or None,
+            # The explicitly chosen runtime (never a derived one), or-None like the rest so a stale one is deleted.
+            "runtime": str(getattr(result, "runtime", "") or "") or None}
         try:
             db.update_session_model(sid, result.new_model)
             db.patch_session_model_config(sid, {"gateway_runtime": {**route, "model": result.new_model or None}, **route})
@@ -579,6 +584,17 @@ class CLIModelSwitchMixin:
         if not (session_meta or {}).get("model") or getattr(self, "_explicit_model_override", False):
             return
         route = stored_session_route(session_meta, current_model=self.model, current_provider=self.provider)
+        # The session's EXPLICIT runtime (if it ever chose one) comes back with it; absent, config derives it as before.
+        import json
+        from persistence.gateway.routing import gateway_runtime
+        _raw_config = session_meta.get("model_config")
+        try:
+            _model_config = json.loads(_raw_config) if isinstance(_raw_config, str) else dict(_raw_config or {})
+        except (TypeError, ValueError):
+            _model_config = {}
+        self._explicit_runtime = str(gateway_runtime(
+            _model_config, billing_provider=session_meta.get("billing_provider"),
+            billing_base_url=session_meta.get("billing_base_url")).runtime or "")
         if route is None:
             return
         stored_model, stored_provider, stored_base_url, stored_api_mode, provider_changed = route
@@ -835,6 +851,8 @@ class CLIModelSwitchMixin:
         self.model = result.new_model
         self.provider = result.target_provider
         self.requested_provider = result.target_provider
+        # Only an EXPLICIT runtime is kept (and persisted); a derived one follows config on every refresh.
+        self._explicit_runtime = str(getattr(result, "runtime", "") or "")
         # Always overwrite explicit overrides so stale credentials from the previous provider
         # (e.g. Ollama api_key/base_url) don't leak into the next resolution.
         self._explicit_api_key = result.api_key
@@ -1044,12 +1062,16 @@ class CLIModelSwitchMixin:
         user_provs = ctx.user_providers if ctx is not None else None
         custom_provs = ctx.custom_providers if ctx is not None else None
 
-        if not request.target and not request.explicit_provider:
+        if request.runtime and getattr(self, "_gateway_session_open", False):
+            # This CLI's session is owned by a launch policy, which keeps only a provider: no runtime slot.
+            _cprint(f"  ✗ {t('gateway.model.err_runtime_local')}")
+            return
+        if not request.target and not request.explicit_provider and not request.runtime:
             return _show_model_picker(self, ctx, request.force_refresh)
 
         result = _switch_model_from(
             self, target, is_global=persist_global, explicit_provider=explicit_provider,
-            user_providers=user_provs, custom_providers=custom_provs)
+            user_providers=user_provs, custom_providers=custom_provs, runtime=request.runtime)
         if not result.success:
             _cprint(f"  ✗ {result.error_message}")
             return

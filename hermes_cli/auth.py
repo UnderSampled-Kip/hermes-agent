@@ -1459,9 +1459,14 @@ def _plugin_aliases() -> dict[str, str]:
     aliases = dict(_PROVIDER_ALIASES)
     try:
         from providers import list_providers as _lp
-        for _pp in _lp():
+        profiles = _lp()
+        names = {_pp.name for _pp in profiles}
+        for _pp in profiles:
             for _alias in _pp.aliases:
-                aliases.setdefault(_alias, _pp.name)
+                if _alias not in names:  # a registered provider name is not another provider's spelling
+                    aliases.setdefault(_alias, _pp.name)
+        for _name in names:  # ...nor a legacy spelling (``claude-code`` -> ``anthropic``)
+            aliases.pop(_name, None)
     except Exception:
         pass
     return aliases

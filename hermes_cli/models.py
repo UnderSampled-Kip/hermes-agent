@@ -1196,6 +1196,10 @@ def normalize_provider(provider: Optional[str]) -> str:
     """Normalize provider aliases to canonical ids. ``"auto"`` passes through — use
     ``hermes_cli.auth.resolve_provider()`` to resolve it from credentials."""
     normalized = (provider or "openrouter").strip().lower()
+    if normalized in _PROVIDER_ALIASES:
+        from providers import is_registered_name
+        if is_registered_name(normalized):  # a registered provider name outranks a legacy spelling
+            return normalized
     return _PROVIDER_ALIASES.get(normalized, normalized)
 
 

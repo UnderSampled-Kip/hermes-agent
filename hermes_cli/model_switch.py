@@ -472,6 +472,9 @@ class ModelSwitchResult:
     # provider's route. ``resolved_via_alias`` alone is also set by a built-in shortcut, an endpointless
     # entry or a process provider's declared id, which name a model like a plain pick.
     alias_endpoint_applied: bool = False
+    # The execution runtime this switch EXPLICITLY selected (``--runtime``, or one the session already held across a
+    # model-only pick); empty = none chosen, so provider ownership, ``runtime.provider_defaults`` etc. decide as usual.
+    runtime: str = ""
 
 
 @dataclass(frozen=True)
@@ -484,16 +487,17 @@ class ModelFlagParseResult:
     force_refresh: bool = False
     is_session: bool = False
     is_once: bool = False
+    runtime: str = ""
 
 
 # --- Flag parsing
 
 _BOOL_FLAGS = {"--global": "is_global", "--session": "is_session", "--refresh": "force_refresh", "--once": "is_once"}
-_VALUE_FLAGS = {"--provider": "explicit_provider", "--reasoning": "reasoning_effort"}
+_VALUE_FLAGS = {"--provider": "explicit_provider", "--reasoning": "reasoning_effort", "--runtime": "runtime"}
 
 
 def parse_model_flags_detailed(raw_args: str) -> ModelFlagParseResult:
-    """Parse /model flags: ``--provider X``, ``--reasoning <level>``, ``--global``, ``--session``,
+    """Parse /model flags: ``--provider X``, ``--runtime X``, ``--reasoning <level>``, ``--global``, ``--session``,
     ``--refresh``, ``--once``.
 
     ``--once`` is parsed here but interpreted by each caller (each frontend has its own
@@ -503,7 +507,7 @@ def parse_model_flags_detailed(raw_args: str) -> ModelFlagParseResult:
     time) so a model pick and its effort travel as ONE request on every surface."""
     # Telegram/iOS auto-convert ``--`` to an em/en dash: normalize a single Unicode dash before
     # a flag keyword.
-    raw_args = re.sub(r'[\u2012\u2013\u2014\u2015](provider|reasoning|global|session|refresh|once)', r'--\1', raw_args)
+    raw_args = re.sub(r'[\u2012\u2013\u2014\u2015](provider|reasoning|runtime|global|session|refresh|once)', r'--\1', raw_args)
 
     # Hand-rolled: model IDs may contain colons/slashes and the historical parser did not
     # require shell quoting.
@@ -566,6 +570,7 @@ MODEL_SWITCH_ERR_ONCE_WITH_GLOBAL = "once_with_global"
 MODEL_SWITCH_ERR_ONCE_REQUIRES_TARGET = "once_requires_target"
 MODEL_SWITCH_ERR_BAD_REASONING = "bad_reasoning"
 MODEL_SWITCH_ERR_RESET_WITH_FLAGS = "reset_with_flags"
+MODEL_SWITCH_ERR_RUNTIME_WITH_GLOBAL = "runtime_with_global"
 
 # Canonical (surface-neutral) error copy. Surfaces prepend their own decoration ("  ✗ " in the
 # CLI, "❌ " in the gateway) but MUST NOT change the core sentence — it is shared user-visible copy.
@@ -573,6 +578,9 @@ MODEL_SWITCH_ERROR_TEXT = {
     MODEL_SWITCH_ERR_ONCE_WITH_GLOBAL: "/model --once cannot be combined with --global",
     MODEL_SWITCH_ERR_ONCE_REQUIRES_TARGET: "/model --once requires a model or provider.",
     MODEL_SWITCH_ERR_BAD_REASONING: "/model --reasoning takes none, minimal, low, medium, high, xhigh, max or ultra.",
+    MODEL_SWITCH_ERR_RUNTIME_WITH_GLOBAL: (
+        "/model --runtime is saved with this session only: config selects the runtime for new sessions "
+        "(runtime.provider_defaults, or a runtime-owned provider such as codex or claude-code)."),
     MODEL_SWITCH_ERR_RESET_WITH_FLAGS: (
         "/model reset takes no flags — it clears this session's model override so the "
         "configured default applies again.")}
@@ -601,6 +609,7 @@ class ModelSwitchRequest:
     is_session: bool = False
     is_once: bool = False
     force_refresh: bool = False
+    runtime: str = ""
     scope: str = "default"
     errors: tuple = ()
 
@@ -634,12 +643,14 @@ def parse_model_switch_args(raw: str) -> ModelSwitchRequest:
         errors.append(MODEL_SWITCH_ERR_ONCE_WITH_GLOBAL)
     if parsed.is_once and not parsed.model_input and not parsed.explicit_provider:
         errors.append(MODEL_SWITCH_ERR_ONCE_REQUIRES_TARGET)
+    if parsed.runtime and parsed.is_global:
+        errors.append(MODEL_SWITCH_ERR_RUNTIME_WITH_GLOBAL)
     if parsed.reasoning_effort:
         from hermes_constants import parse_reasoning_effort
         if parse_reasoning_effort(parsed.reasoning_effort) is None:
             errors.append(MODEL_SWITCH_ERR_BAD_REASONING)
     if parsed.model_input.strip().lower() == MODEL_SWITCH_RESET_TOKEN and (
-            parsed.explicit_provider or parsed.reasoning_effort or parsed.is_global
+            parsed.explicit_provider or parsed.reasoning_effort or parsed.runtime or parsed.is_global
             or parsed.is_session or parsed.is_once):
         errors.append(MODEL_SWITCH_ERR_RESET_WITH_FLAGS)
     # First matching flag wins: once > session > global > default.
@@ -648,7 +659,8 @@ def parse_model_switch_args(raw: str) -> ModelSwitchRequest:
     return ModelSwitchRequest(
         raw=raw, target=parsed.model_input, scope=scope, errors=tuple(errors),
         **{f: getattr(parsed, f)
-           for f in ("explicit_provider", "reasoning_effort", "is_global", "is_session", "is_once", "force_refresh")})
+           for f in ("explicit_provider", "reasoning_effort", "runtime", "is_global", "is_session", "is_once",
+                     "force_refresh")})
 
 
 def _effective_model_candidate(value: Any) -> str:
@@ -1825,25 +1837,55 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
         usage_notice=usage_notice, provider_label=st.provider_label, resolved_via_alias=st.resolved_alias, capabilities=capabilities,
         runtime_capabilities={
             k: v for k, v in runtime_capabilities.items() if isinstance(k, str) and isinstance(v, bool)},
-        model_info=model_info, is_global=st.is_global, alias_endpoint_applied=st.alias_endpoint_applied)
+        model_info=model_info, is_global=st.is_global, alias_endpoint_applied=st.alias_endpoint_applied,
+        runtime=st.runtime)
+
+
+def _canonical_runtime(name: Any) -> str:
+    """An explicit runtime as the registry spells it (``codex`` -> ``codex_app_server``); '' when none was chosen."""
+    if not str(name or "").strip():
+        return ""
+    from hermes_cli.runtime_provider import canonical_runtime_name
+    return canonical_runtime_name(name)
 
 
 def switch_model(
     raw_input: str, current_provider: str, current_model: str, current_base_url: str = "",
     current_api_key: str = "", is_global: bool = False, explicit_provider: str = "",
     user_providers: dict | None = None, custom_providers: list | None = None,
-    runtime: str = "") -> ModelSwitchResult:
+    runtime: str = "", current_runtime: str = "") -> ModelSwitchResult:
     """Core model-switching pipeline shared between CLI and gateway.
 
     Route (PATH A with ``--provider``, else PATH B) -> credentials -> validation -> result; each
     step returns a failure :class:`ModelSwitchResult` to stop the chain, or ``None`` to continue.
     ``user_providers`` / ``custom_providers`` are the config.yaml ``providers:`` dict and
-    ``custom_providers:`` list."""
+    ``custom_providers:`` list.
+
+    ``runtime`` is an EXPLICIT runtime for this pick (``--runtime``). ``current_runtime`` is the explicit runtime the
+    session already holds: it rides along a model-only pick (no ``--provider``, no ``runtime``), and if that pick then
+    fails, a switch to another provider is returned instead of the error, i.e. leaving the provider clears it. Only an
+    explicitly chosen runtime is ever passed in or reported (``result.runtime``): derived ones follow config."""
+    carried = "" if (explicit_provider or runtime) else _canonical_runtime(current_runtime)
+
+    def once(chosen: str) -> ModelSwitchResult:
+        return _switch_model_once(raw_input, current_provider, current_model, current_base_url, current_api_key,
+                                  is_global, explicit_provider, user_providers, custom_providers, chosen)
+    result = once(carried or runtime)
+    if carried and not result.success:
+        moved = once("")
+        if moved.success and (moved.target_provider or "").strip().lower() != (current_provider or "").strip().lower():
+            return moved
+    return result
+
+
+def _switch_model_once(
+    raw_input, current_provider, current_model, current_base_url, current_api_key, is_global, explicit_provider,
+    user_providers, custom_providers, runtime) -> ModelSwitchResult:
     st = _Switch(
         raw_input=raw_input, current_provider=current_provider, current_model=current_model,
         current_base_url=current_base_url, current_api_key=current_api_key, is_global=is_global,
         explicit_provider=explicit_provider, user_providers=user_providers, custom_providers=custom_providers,
-        new_model=raw_input.strip(), target_provider=current_provider, runtime=(runtime or "").strip().lower())
+        new_model=raw_input.strip(), target_provider=current_provider, runtime=_canonical_runtime(runtime))
     route = _route_explicit_provider if explicit_provider else _route_from_model_input
     try:
         for step in (route, _resolve_switch_credentials, _validate_switch):

@@ -160,16 +160,24 @@ def register_provider(profile: ProviderProfile) -> None:
     if only is not None and profile.name not in only:
         return
     _REGISTRY_GENERATION += 1
+    if getattr(profile, "runtime", ""):
+        _RUNTIME_OWNED_NAMES.add(profile.name)
     layer = _REGISTRATION_TARGET.get()
     if layer is not None:
         layer.registry[profile.name] = profile
+        # A profile's own name is never another profile's alias: ``codex`` the runtime-owned provider outranks
+        # ``openai-codex``'s legacy ``codex`` spelling.
+        layer.aliases.pop(profile.name, None)
         for alias in profile.aliases:
-            layer.aliases[alias] = profile.name
+            if alias not in layer.registry and alias not in _REGISTRY:
+                layer.aliases[alias] = profile.name
     else:
         _REGISTRY[profile.name] = profile
         _SOURCES[profile.name] = _current_source or "runtime"
+        _ALIASES.pop(profile.name, None)
         for alias in profile.aliases:
-            _ALIASES[alias] = profile.name
+            if alias not in _REGISTRY:
+                _ALIASES[alias] = profile.name
         _PROVIDER_LIST_CACHE = None
     if _discovered and not _discovering:  # post-discovery registration: mirror it immediately
         _sync_auth_registry()
@@ -221,6 +229,17 @@ def _has_named_custom_provider(name: str, home: Path | None, hkey: str) -> bool:
     return memo[name]
 
 
+# Names of registered runtime-owned profiles (``ProviderProfile.runtime``): the only names that must outrank a legacy
+# spelling table. A plain set lookup so alias normalization (hot, and reached by provider discovery itself) never scans.
+_RUNTIME_OWNED_NAMES: set[str] = set()
+
+
+def is_registered_name(name: str) -> bool:
+    """True when *name* is a registered runtime-owned provider (``codex``, ``claude-code``): its own name outranks every
+    legacy spelling table, so ``claude-code`` is not ``anthropic``."""
+    return isinstance(name, str) and name in _RUNTIME_OWNED_NAMES
+
+
 def get_provider_profile(name: str) -> ProviderProfile | None:
     """Look up a provider profile by name or alias.
 
@@ -236,6 +255,8 @@ def get_provider_profile(name: str) -> ProviderProfile | None:
     checked = _refresh_home_layer(layer, home, key)
 
     def lookup(n: str) -> ProviderProfile | None:
+        if n in layer.registry or n in _REGISTRY:  # a registered NAME outranks any profile's alias spelling
+            return layer.registry.get(n) or _REGISTRY.get(n)
         canonical = layer.aliases.get(n) or _ALIASES.get(n, n)
         return layer.registry.get(canonical) or _REGISTRY.get(canonical)
 

@@ -21,7 +21,7 @@ PRE_ARGPARSE_INHERITED_FLAGS: list[tuple[str, bool]] = [("--profile", True), ("-
 # test_top_level_value_flags_parity.py fails CI if the parser grows a value-taking flag this
 # snapshot lacks AND derivation regresses.
 _VALUE_FLAGS_FALLBACK: frozenset[str] = frozenset({
-    "-z", "--oneshot", "-m", "--model", "--provider", "--reasoning", "-t", "--toolsets",
+    "-z", "--oneshot", "-m", "--model", "--provider", "--runtime", "--reasoning", "-t", "--toolsets",
     "-r", "--resume", "-s", "--skills", "--usage-file", "--in", "--cpu-profile",
 })
 _OPTIONAL_VALUE_FLAGS_FALLBACK: frozenset[str] = frozenset({"-c", "--continue"})
@@ -171,6 +171,10 @@ def _add_top_level_flags(parser: argparse.ArgumentParser) -> None:
         "Provider override for this invocation (e.g. openrouter, anthropic). "
         "Applies to -z/--oneshot and --tui. The persistent provider lives in config.yaml "
         "under model.provider — use `hermes setup` or edit the file to change it."))
+    inherited(parser, "--runtime", default=None, metavar="NAME", help=(
+        "Execution runtime for this invocation: default (Hermes's own loop), codex_app_server (codex) or claude_code "
+        "(claude-code). Optional: a runtime-owned provider (codex, claude-code) implies its runtime and "
+        "runtime.provider_defaults decide for the rest. Applies wherever --provider does."))
     inherited(parser, "--reasoning", default=None, metavar="LEVEL", help=(
         "Reasoning effort for this invocation: none, minimal, low, medium, "
         "high, xhigh, max, or ultra. Overrides agent.reasoning_effort in "
@@ -265,6 +269,8 @@ def _build_chat_parser(subparsers) -> argparse.ArgumentParser:
     # too; runtime resolution (resolve_runtime_provider) validates, same as the top-level flag.
     inherited(chat_parser, "--provider", default=SUPPRESS,
               help="Inference provider (default: auto). Built-in or a user-defined name from `providers:` in config.yaml.")
+    inherited(chat_parser, "--runtime", default=SUPPRESS, metavar="NAME",
+              help="Execution runtime (optional): default, codex_app_server (codex) or claude_code (claude-code).")
     # Explicit endpoint launches (custom provider, --safe-mode isolation) are frozen into the
     # session policy by the gateway; the key lives only in the authority's memory, never on disk.
     add("--base-url", dest="base_url", default=SUPPRESS, metavar="URL",

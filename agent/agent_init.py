@@ -705,6 +705,23 @@ def _init_moa_client(agent, api_key):
         print(f"🤖 AI Agent initialized with MoA preset: {agent.model}")
 
 
+def _is_runtime_owned_provider(provider) -> bool:
+    from hermes_cli.runtime_provider import runtime_owned_profile
+    return runtime_owned_profile(provider) is not None
+
+
+def _init_runtime_owned_client(agent):
+    """A runtime-owned provider (``codex``, ``claude-code``) has no Hermes credential: its runtime runs the turn on its
+    own login and the host's primary client stays deferred (``_install_primary_openai_client`` does the same for any
+    external runtime). Hermes-side calls (titles, summaries) go through the auxiliary client, which the provider's
+    ``aux_fallback_provider`` routes to ordinary Hermes credentials."""
+    agent._client_kwargs = {}
+    agent.client, agent._primary_client_deferred = None, True
+    agent.api_key = ""
+    if not agent.quiet_mode:
+        print(f"🤖 AI Agent initialized with model: {agent.model} ({agent.provider}: the runtime's own login)")
+
+
 def _init_bedrock_client(agent, base_url):
     """bedrock_converse: boto3 directly, no OpenAI client."""
     from agent.bedrock_adapter import bind_bedrock_runtime
@@ -937,6 +954,8 @@ def _build_client(agent, api_key, base_url, fallback_model):
         _init_anthropic_client(agent, api_key, base_url, _provider_timeout)
     elif agent.provider == "moa":
         _init_moa_client(agent, api_key)
+    elif _is_runtime_owned_provider(agent.provider):
+        _init_runtime_owned_client(agent)
     elif agent.api_mode == "bedrock_converse":
         _init_bedrock_client(agent, base_url)
     else:

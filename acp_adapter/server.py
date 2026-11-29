@@ -346,7 +346,7 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         return fallback_model_state(model, provider)
 
     def _switch_model(
-        self, state: SessionState, raw_model: str, *, keep_endpoint: bool = False
+        self, state: SessionState, raw_model: str, *, keep_endpoint: bool = False, runtime: str = ""
     ) -> tuple[str | None, str, str]:
         """Rebuild the session agent on a new model -> (old provider, new provider, model).
 
@@ -368,8 +368,10 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         current_model = str(state.model or "")
         explicit_provider, model_input = parse_model_input(raw_model, "")
         cfg = load_config()
+        held = str(getattr(state.agent, "_explicit_runtime", "") or "")  # the runtime this session chose explicitly
         result = switch_model(
             raw_input=model_input, explicit_provider=explicit_provider,
+            **({"runtime": runtime} if runtime else {}), **({"current_runtime": held} if held else {}),
             current_provider=current_provider or "openrouter", current_model=current_model,
             current_base_url=str(getattr(state.agent, "base_url", "") or ""),
             current_api_key=str(getattr(state.agent, "api_key", "") or ""),
@@ -391,6 +393,7 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         agent = self.session_manager._make_agent(
             session_id=state.session_id, cwd=state.cwd, model=new_model,
             requested_provider=target_provider, **endpoint,
+            **({"runtime_selection": result.runtime} if getattr(result, "runtime", "") else {}),
             enabled_toolsets=getattr(state.agent, "enabled_toolsets", None),
             disabled_toolsets=getattr(state.agent, "disabled_toolsets", None),
         )

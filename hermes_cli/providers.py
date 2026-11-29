@@ -215,7 +215,9 @@ def normalize_provider(name: str, overlay_profiles: Optional[list] = None) -> st
     profile list once instead of per name."""
     key = name.strip().lower()
     if key in ALIASES:
-        return ALIASES[key]
+        from providers import is_registered_name
+        if not is_registered_name(key):  # a registered provider name (``claude-code``) is not a legacy spelling
+            return ALIASES[key]
     prof = None if _is_static_canonical(key) else _overlay_profile(key, overlay_profiles)
     return _profile_overlay_key(prof) if prof is not None else key
 

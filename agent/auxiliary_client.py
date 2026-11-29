@@ -2413,6 +2413,18 @@ def _refresh_nous_recommended_model(*, vision: bool, stale_model: Optional[str])
     return _NOUS_MODEL if _NOUS_MODEL.strip().lower() != stale else None
 
 
+def _aux_main_provider(name: str) -> str:
+    """The provider Hermes-side calls use when ``name`` is the main one: a runtime-owned provider (``codex``,
+    ``claude-code``) has no Hermes credential, so its profile names the ordinary provider that serves them (today's
+    behaviour and billing for titles, summaries, vision...). Any other provider is itself."""
+    key = (name or "").strip().lower()
+    if not key:
+        return name
+    from hermes_cli.runtime_provider import runtime_owned_profile
+    owned = runtime_owned_profile(key)
+    return (owned.aux_fallback_provider or name) if owned is not None else name
+
+
 def _read_main_field(field: str, *, readonly: bool, lower: bool = False) -> str:
     """Main ``model.<field>``: runtime override (``set_runtime_main``) first, then config.yaml.
 
@@ -2440,7 +2452,12 @@ def _read_main_field(field: str, *, readonly: bool, lower: bool = False) -> str:
 # Module-level callables (tests patch them): model/provider (lowercased) read the readonly config;
 # api_key/base_url read the full config so ``custom`` aux tasks can inherit main creds.
 _read_main_model = functools.partial(_read_main_field, "model", readonly=True)
-_read_main_provider = functools.partial(_read_main_field, "provider", readonly=True, lower=True)
+_read_main_provider_raw = functools.partial(_read_main_field, "provider", readonly=True, lower=True)
+
+
+def _read_main_provider() -> str:
+    return _aux_main_provider(_read_main_provider_raw())
+
 _read_main_api_key = functools.partial(_read_main_field, "api_key", readonly=False)
 _read_main_base_url = functools.partial(_read_main_field, "base_url", readonly=False)
 
@@ -3085,7 +3102,7 @@ def _normalize_main_runtime(main_runtime: Optional[dict[str, Any]]) -> dict[str,
     for identity_field in ("provider", "requested_provider"):
         identity = normalized.get(identity_field)
         if isinstance(identity, str):
-            normalized[identity_field] = identity.lower()
+            normalized[identity_field] = _aux_main_provider(identity.lower())
     return normalized
 
 
