@@ -151,6 +151,22 @@ USER_INPUT = tagged("type", {
     "skill": obj({"name": STR, "path": STR}), "mention": obj({"name": STR, "path": STR}),
 })
 _ASK_FOR_APPROVAL = nullable(one_of(enum("untrusted", "on-request", "never"), obj({"granular": ANY})))
+# ``DynamicToolSpec`` as of 0.163.0: a function, or a namespace of them; the older untyped form is still accepted.
+_DYNAMIC_FUNCTION = obj({"name": STR, "description": STR, "inputSchema": ANY},
+                        {"type": enum("function"), "deferLoading": nullable(BOOL)})
+_DYNAMIC_NAMESPACE = obj({"type": enum("namespace"), "name": STR, "description": STR, "tools": array(_DYNAMIC_FUNCTION)})
+DYNAMIC_TOOL = Spec(lambda v, p, i: (_DYNAMIC_NAMESPACE if isinstance(v, dict) and v.get("type") == "namespace"
+                                     else _DYNAMIC_FUNCTION)(v, p, i))
+
+
+def dynamic_tools_error(tools: list[dict]) -> Optional[str]:
+    """What ``thread/start`` refuses beyond the shape (``normalize_dynamic_tool_specs``, ``validate_dynamic_tools``)."""
+    if len({"type" in tool for tool in tools}) > 1:
+        return "dynamic tools must use either canonical or legacy format consistently"
+    return next((f"deferred dynamic tool must include a namespace: {tool['name']}"
+                 for tool in tools if tool.get("deferLoading")), None)
+
+
 _THREAD_SETTINGS = {
     "approvalPolicy": _ASK_FOR_APPROVAL,
     "approvalsReviewer": nullable(enum("user", "auto_review", "guardian_subagent")),
@@ -173,12 +189,12 @@ REQUEST_PARAMS: dict[str, Spec] = {
             "optOutNotificationMethods": nullable(array(STR)), "requestAttestation": BOOL})),
     }),
     "thread/start": obj(optional={**_THREAD_SETTINGS, "ephemeral": nullable(BOOL), "serviceName": nullable(STR),
-                                  "dynamicTools": nullable(array(obj({"name": STR, "description": STR, "inputSchema": ANY},
-                                                                     {"deferLoading": nullable(BOOL)}))),
+                                  "dynamicTools": nullable(array(DYNAMIC_TOOL)),
                                   "sessionStartSource": nullable(enum("startup", "clear")),
                                   "threadSource": nullable(STR)}),
     "thread/resume": obj({"threadId": STR}, _THREAD_SETTINGS),
     "config/read": obj({"cwd": STR, "includeLayers": BOOL}),
+    "model/list": obj(optional={"cursor": nullable(STR), "limit": nullable(INT), "includeHidden": nullable(BOOL)}),
     "turn/start": obj({"threadId": STR, "input": array(USER_INPUT)}, {
         "approvalPolicy": _ASK_FOR_APPROVAL, "approvalsReviewer": _THREAD_SETTINGS["approvalsReviewer"],
         "clientUserMessageId": nullable(STR), "cwd": nullable(STR), "effort": nullable(STR), "model": nullable(STR),
@@ -379,6 +395,10 @@ class FakeAppServer:
                 "sandbox": {"type": "workspaceWrite"}, "instructionSources": []}
 
     def _thread_start(self, rid: Any, params: dict) -> None:
+        refused = dynamic_tools_error(params.get("dynamicTools") or [])
+        if refused:
+            self.error(rid, refused)
+            return
         data = self.store.load()
         thread_id = str(uuid.uuid4())
         data["threads"][thread_id] = {"createdAt": int(time.time()), "cwd": params.get("cwd") or os.getcwd(),
@@ -435,9 +455,13 @@ class FakeAppServer:
             daemon=True)
         self._turn_thread.start()
 
+    def _model_list(self, rid: Any, params: dict) -> None:
+        models = self.scenario.get("models") or []
+        self.send({"id": rid, "result": {"data": [{"id": m, "model": m} for m in models], "nextCursor": None}})
+
     _HANDLERS: dict[str, Callable[..., None]] = {
         "initialize": _initialize, "thread/start": _thread_start, "thread/resume": _thread_resume,
-        "config/read": _config_read,
+        "config/read": _config_read, "model/list": _model_list,
         "turn/start": _turn_start, "turn/interrupt": _turn_interrupt, "turn/steer": _turn_steer,
         "thread/compact/start": _compact_start,
     }
