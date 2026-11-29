@@ -128,7 +128,7 @@ MATRIX_ALLOW_ROOM_MENTIONS=false
 :::
 
 :::tip Reply relations
-With `reply_to_messages: false` (the default) Hermes's answers, progress/commentary messages and busy notices post as plain room messages (inside the session's thread when it has one) instead of `m.in_reply_to` replies to the message being answered. Set it to `true` to restore reply quoting. Approval/picker confirmations always answer their prompt.
+With `reply_to_messages: false` (the default) Hermes's answers, progress/commentary messages and busy notices post as plain room messages (inside the session's thread when it has one) instead of `m.in_reply_to` replies to the message being answered. Set it to `true` to restore reply quoting. The agent can still reply deliberately: the `matrix_messages` tool's `reply_to` takes the event id of an earlier message in the same room (the user's or its own), for pointing at something that has scrolled out of view. Approval/picker confirmations always answer their prompt.
 :::
 
 :::tip Edited messages

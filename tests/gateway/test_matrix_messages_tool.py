@@ -14,7 +14,14 @@ PEER = "@owner:example.org"
 
 class _Adapter:
     def __init__(self, ok=True):
-        self.ok, self.sent = ok, []
+        self.ok, self.sent, self.known = ok, [], {"$earlier": None, "$kip-said": None, "$in-thread": "$thread"}
+
+    async def check_reaction_target(self, chat_id, message_id, session_thread_id=""):
+        if chat_id != ROOM or message_id not in self.known:
+            return "That message was not found in this room."
+        if session_thread_id and self.known[message_id] != session_thread_id:
+            return "That message is outside this thread."
+        return None
 
     async def send(self, chat_id, content, reply_to=None, metadata=None):
         self.sent.append((chat_id, content, reply_to, metadata))
@@ -86,7 +93,36 @@ def test_send_refuses_outside_matrix_empty_text_and_unknown_actions(adapter):
 
 def test_the_schema_offers_no_destination():
     from plugins.platforms.matrix.tools import MATRIX_MESSAGES_SCHEMA
-    assert set(MATRIX_MESSAGES_SCHEMA["parameters"]["properties"]) == {"action", "text", "ids"}
+    assert set(MATRIX_MESSAGES_SCHEMA["parameters"]["properties"]) == {"action", "text", "ids", "reply_to"}
+
+
+@pytest.mark.parametrize("target", ["$earlier", "$kip-said"])  # Alex's message, or one of the bot's own
+def test_send_can_reply_to_an_earlier_message_of_the_same_room(adapter, target):
+    from plugins.platforms.matrix import tools
+    result = json.loads(_in_session(lambda: tools.matrix_messages({"text": "this is what you asked for", "reply_to": target})))
+    assert result == {"sent": True, "event_id": "$posted"}
+    assert adapter.sent == [(ROOM, "this is what you asked for", target, {"matrix_explicit_reply": True})]
+
+
+def test_a_reply_keeps_the_sessions_thread(adapter):
+    from plugins.platforms.matrix import tools
+    _in_session(lambda: tools.matrix_messages({"text": "hi", "reply_to": "$in-thread"}), thread_id="$thread")
+    assert adapter.sent == [(ROOM, "hi", "$in-thread", {"thread_id": "$thread", "matrix_explicit_reply": True})]
+
+
+@pytest.mark.parametrize("target,reason", [
+    ("$elsewhere", "not found in this room"), ("not-an-event", "must be a Matrix event id")])
+def test_a_reply_to_anything_outside_the_room_is_never_sent(adapter, target, reason):
+    from plugins.platforms.matrix import tools
+    out = _in_session(lambda: tools.matrix_messages({"text": "hi", "reply_to": target}))
+    assert reason in out and adapter.sent == []
+
+
+def test_the_reply_guidance_is_for_messages_out_of_view_not_the_one_being_answered():
+    from plugins.platforms.matrix.tools import MATRIX_MESSAGES_SCHEMA
+    guidance = MATRIX_MESSAGES_SCHEMA["parameters"]["properties"]["reply_to"]["description"]
+    assert "scrolled out of view" in guidance and "one of your own" in guidance
+    assert "For the message you're answering now, leave it out" in guidance
 
 
 def test_it_registers_as_its_own_plugin_toolset_beside_reactions_and_calls():

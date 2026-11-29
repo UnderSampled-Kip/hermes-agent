@@ -83,7 +83,8 @@ MATRIX_MESSAGES_SCHEMA = {
     "description": (
         "Messages in this conversation's own Matrix room (its thread, if it has one). 'send' posts a text: use it "
         "when something should be in writing (a link, an address, a list, anything the person asks you to text "
-        "them), including during a call, where your answers are spoken and never posted. During a call, texts "
+        "them), including during a call, where your answers are spoken and never posted. 'send' with 'reply_to' "
+        "replies to an earlier message that has scrolled out of view. During a call, texts "
         "typed in the room wait unread: 'list' shows their previews, 'read' returns their full text (all unread "
         "ones when no ids are given) and marks them read. Never reaches another room."
     ),
@@ -92,6 +93,13 @@ MATRIX_MESSAGES_SCHEMA = {
         "properties": {
             "action": {"type": "string", "enum": ["send", "list", "read"], "description": "Default: send."},
             "text": {"type": "string", "description": "For 'send': the message to post."},
+            "reply_to": {"type": "string", "description": (
+                "For 'send': the event id of an earlier message in this room to reply to (the person's or one of "
+                "your own). Use it whenever you're answering, following up on, or pointing back at something "
+                "that has scrolled out of view: something they asked or said earlier, a reminder that they "
+                "said it, 'this is the thing you asked for earlier', or something you said before. The reply "
+                "shows them exactly which message you mean. For the message you're answering now, leave it out "
+                "and just send normally.")},
             "ids": {"type": "array", "items": {"type": "string"},
                     "description": "For 'read': the event ids from 'list'; omit for every unread text."},
         },
@@ -103,7 +111,8 @@ _MAX_SEND_CHARS = 20_000
 
 def matrix_messages(args, **kw) -> str:
     """The model never names a room: the post goes to the session's own room and thread, through the live adapter's
-    ordinary send (no reply relation, so a spoken request's answer path is never involved)."""
+    ordinary send. Its only reply relation is an explicit ``reply_to`` event of that room, never a spoken request's
+    answer path."""
     import json
     action = (args.get("action") or "send").strip().lower()
     if action not in ("send", "list", "read"):
@@ -114,6 +123,9 @@ def matrix_messages(args, **kw) -> str:
     if not room_id.startswith("!"):
         return tool_error("No Matrix room is bound to this session.")
     text = str(args.get("text") or "").strip()
+    reply_to = str(args.get("reply_to") or "").strip()
+    if reply_to and not reply_to.startswith("$"):
+        return tool_error("reply_to must be a Matrix event id ($...).")
     if action == "send" and not text:
         return tool_error("'send' needs the text to post.")
     if len(text) > _MAX_SEND_CHARS:
@@ -133,8 +145,14 @@ def matrix_messages(args, **kw) -> str:
         return json.dumps({"messages": found})
     thread_id = get_session_env("HERMES_SESSION_THREAD_ID", "") or None
     metadata = {"thread_id": thread_id} if thread_id else None
+    if reply_to:  # same room (and thread) only; the adapter's own lookup fails closed
+        refusal = _run_async(adapter.check_reaction_target(room_id, reply_to, thread_id or ""))
+        if refusal:
+            return tool_error(f"Not sent: {refusal}")
+        metadata = {**(metadata or {}), "matrix_explicit_reply": True}
     result = _run_async(_dispatch_on_gateway_loop(
-        runner, lambda: adapter.send(room_id, text, metadata=metadata), "matrix_messages: could not schedule on the gateway loop"))
+        runner, lambda: adapter.send(room_id, text, reply_to=reply_to or None, metadata=metadata),
+        "matrix_messages: could not schedule on the gateway loop"))
     if not getattr(result, "success", False):
         return tool_error(f"Not sent: {getattr(result, 'error', None) or 'the Matrix send failed'}")
     return json.dumps({"sent": True, "event_id": getattr(result, "message_id", None)})
