@@ -20,6 +20,7 @@ from __future__ import annotations
 import enum
 import logging
 import threading
+from contextvars import ContextVar
 import weakref
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -539,6 +540,9 @@ def close_runtime_sessions(agent: Any) -> None:
 # cannot be invalidated by an admission racing the teardown it authorises. The lock is never held while plugin
 # ``on_unload`` callbacks run (the ledger retires first, then disposes).
 _lifecycle_lock = threading.RLock()
+# True while ``send`` carries the controller's own message, typed while its turn runs (the busy redirect), as opposed to a
+# coordinator's steer into its worker or outside news. A native session may deliver the former as a real user message.
+controller_input: ContextVar[bool] = ContextVar("controller_input", default=False)
 _owner_bound: dict[int, weakref.ref] = {}
 _in_flight: dict[int, tuple[AgentRuntime, str, int]] = {}  # agent id -> (runtime, work label, depth)
 _retired: weakref.WeakSet = weakref.WeakSet()

@@ -137,6 +137,13 @@ def undelivered_native_steers(agent) -> tuple[str, ...]:
     return tuple(held()) if held is not None else ()
 
 
+def native_turn_open(agent) -> Optional[bool]:
+    """Whether ``agent``'s native session has a running turn ``send`` can join; None when the runtime cannot say (a
+    Hermes loop, or a native session without the hook): the caller then goes by the agent alone."""
+    probe = _ic_runtime_session_method(agent, "turn_open")
+    return bool(probe()) if probe is not None else None
+
+
 def _ic_abort_active_request(agent, reason: str, failure_log: str) -> None:
     """Shut the registered in-flight request's sockets (cron turns register their client here)."""
     abort = getattr(agent, "_active_request_abort", None)
@@ -360,9 +367,13 @@ class InterruptControlMixin:
             return False
         cleaned = text.strip()
 
-        from agent.agent_runtime import Fate, SessionRef, live_native_session, send
+        from agent.agent_runtime import Fate, SessionRef, controller_input, live_native_session, send
         if live_native_session(self) is not None:
-            return send(SessionRef(self), cleaned) is not Fate.MISSED
+            token = controller_input.set(True)  # the controller's own correction: a real user message where supported
+            try:
+                return send(SessionRef(self), cleaned) is not Fate.MISSED
+            finally:
+                controller_input.reset(token)
 
         # Never kill a tool to deliver guidance; the steer drain puts it on the final tool result.
         # A foreground terminal command would park that delivery until it exits (a 5-minute

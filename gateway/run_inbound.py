@@ -790,7 +790,9 @@ class GatewayInboundMixin(
         """Steer mode: inject text mid-run via ``agent.steer()``, else fall back to queue semantics."""
         steer_text = (event.text or "").strip()
         steered = False
-        if self._hm_text_only(event) and steer_text and hasattr(running_agent, "steer"):
+        # Never ahead of an earlier message still queued for its own turn (``_earlier_input_waiting``).
+        _earlier = self._queue_depth(_quick_key, adapter=self._delivery_adapter_for(event.source))
+        if self._hm_text_only(event) and steer_text and hasattr(running_agent, "steer") and not _earlier:
             try:
                 steered = self._steer_running_agent(running_agent, self._steer_text_with_origin(steer_text, event))
             except Exception as exc:
@@ -809,6 +811,8 @@ class GatewayInboundMixin(
         # Text-only corrections redirect the live turn (preserving displayed context) when the
         # runtime supports it; media/voice and older runtimes use the interrupt path below.
         _can_redirect = getattr(running_agent, "_supports_active_turn_redirect", False) is True
+        # Never redirect ahead of an earlier message still queued for its own turn: interrupt instead.
+        _can_redirect = _can_redirect and not self._queue_depth(_quick_key, adapter=self._delivery_adapter_for(source))
         if self._hm_text_only(event) and _can_redirect and hasattr(running_agent, "redirect"):
             if self._redirect_active_turn(running_agent, (event.text or "").strip(), _quick_key, event):
                 logger.debug("PRIORITY redirect for session %s", _quick_key)
@@ -838,12 +842,20 @@ class GatewayInboundMixin(
                 and not event.get_command() and (self._hm_text_only(event) or event.message_type == MessageType.VOICE)
                 and self._hm_in_telegram_grace(event, source, _quick_key)):
             return False  # leave the just-started turn running; the caller admits this follow-up
-        state = self._peek_session_state(_quick_key)
-        running_agent = state.turn.agent if state else None
         adapter = self._delivery_adapter_for(source)
-        if (self._draining or adapter is None or running_agent is None or running_agent is _AGENT_PENDING_SENTINEL
+        if (self._draining or adapter is None
                 or (event.message_type == MessageType.TEXT and mode != "steer" and not superseded
                     and self._effective_busy_text_mode(source) == "queue")):
+            return False
+        # A message that arrives while the turn is still building its agent waits for it (bounded), so it joins that
+        # turn in the order it was sent rather than waiting behind it for the next one.
+        joins = self._hm_joins_turn(event, source)
+        if joins:
+            running_agent = await self._hm_turn_taking_messages(_quick_key)
+        state = self._peek_session_state(_quick_key)
+        if not joins:
+            running_agent = state.turn.agent if state else None
+        if running_agent is None or running_agent is _AGENT_PENDING_SENTINEL:
             return False
         outcome = await self._resolve_busy_steer_or_redirect(event, _quick_key, mode, running_agent)
         note_busy_outcome(event, outcome)
@@ -1333,25 +1345,88 @@ class GatewayInboundMixin(
         # A bare "yes"/"no" to a blocking dangerous-command approval answers it (#46866):
         # never an interrupt (read as deny) nor a queued turn (auto-deny deadlock).
         # A turn a slash command produced (``/queue yes``) is never live typing.
-        if busy and (await self._route_plaintext_approval_while_busy(event, _quick_key)
-                     or await self._hm_busy_preempt(event, source, _quick_key)):
+        if busy and await self._route_plaintext_approval_while_busy(event, _quick_key):
             return True, None
-        _consumed, _consumer_reply = await self._hm_post_admission_consume(event, source, _quick_key)
-        if _consumed:
-            return True, _consumer_reply
-        if getattr(event, "_fifo_only", False) and event._stop_epoch != self._route_stop_epoch(_quick_key):
-            return True, None  # a /stop or /new came after its command, as it clears the slot
-        # A failed admit stays the authority's answer (refusal notice or turn error), never a
-        # pending legacy turn: that would run unadmitted, outside the FIFO's order.
-        if busy and getattr(event, "_gateway_pending_stt_clips", None):
-            # The FIFO turn restores a fresh event: it reuses the transcript and echo paid above.
-            from gateway.run_inbound_transcription import hand_prepared_voice_to_turn
-            await asyncio.to_thread(hand_prepared_voice_to_turn, event)
-        note_busy_admitting(event)
-        notice = pending_setup_busy_notice(self, _quick_key, source) if busy else None
-        if notice is not None:  # sent now: the admission below waits until this follow-up has run
-            await self._send_busy_ack_reply(event, self._delivery_adapter_for(source), notice)
-        return True, await admit_message(authority, event)
+        # A chat's busy messages go one at a time, in arrival order, each until it is inside the running turn or its
+        # FIFO place is fixed: one waiting for the turn to take it is never overtaken by the next.
+        release = await self._hm_busy_order(_quick_key) if busy and self._hm_joins_turn(event, source) else None
+        try:
+            if busy and await self._hm_busy_preempt(event, source, _quick_key):
+                return True, None
+            _consumed, _consumer_reply = await self._hm_post_admission_consume(event, source, _quick_key)
+            if _consumed:
+                return True, _consumer_reply
+            if getattr(event, "_fifo_only", False) and event._stop_epoch != self._route_stop_epoch(_quick_key):
+                return True, None  # a /stop or /new came after its command, as it clears the slot
+            # A failed admit stays the authority's answer (refusal notice or turn error), never a
+            # pending legacy turn: that would run unadmitted, outside the FIFO's order.
+            if busy and getattr(event, "_gateway_pending_stt_clips", None):
+                # The FIFO turn restores a fresh event: it reuses the transcript and echo paid above.
+                from gateway.run_inbound_transcription import hand_prepared_voice_to_turn
+                await asyncio.to_thread(hand_prepared_voice_to_turn, event)
+            note_busy_admitting(event)
+            notice = pending_setup_busy_notice(self, _quick_key, source) if busy else None
+            if notice is not None:  # sent now: the admission below waits until this follow-up has run
+                await self._send_busy_ack_reply(event, self._delivery_adapter_for(source), notice)
+            if release is None:
+                return True, await admit_message(authority, event)
+            from gateway.session_ingress import busy_acceptance
+            outer, placed = busy_acceptance.get(), asyncio.get_running_loop().create_future()
+
+            def _placed(fut, release=release):
+                release()  # its FIFO place is fixed (or it never got one): the chat's next message may go
+                if not fut.cancelled() and outer is not None and not outer.done():
+                    outer.set_result(None)
+            placed.add_done_callback(_placed)
+            token = busy_acceptance.set(placed)
+            try:
+                return True, await admit_message(authority, event)
+            finally:
+                busy_acceptance.reset(token)
+                if not placed.done():
+                    placed.cancel()
+        finally:
+            if release is not None:
+                release()
+
+    def _hm_joins_turn(self, event: MessageEvent, source: SessionSource) -> bool:
+        """A busy message that may be delivered into the running turn (steer or redirect: plain text in steer or
+        interrupt mode, not queue-mode text): only such a one waits for the turn and holds the chat's order. Media,
+        bursts and queued text go to the FIFO as before."""
+        mode = self._effective_busy_input_mode(source)
+        return (mode in ("steer", "interrupt") and self._hm_text_only(event)
+                and not (mode != "steer" and self._effective_busy_text_mode(source) == "queue"))
+
+    async def _hm_busy_order(self, _quick_key: str):
+        """Take this chat's busy-order lock (FIFO); returns its idempotent release."""
+        lock = self.__dict__.setdefault("_hm_busy_order_locks", {}).setdefault(_quick_key, asyncio.Lock())
+        await lock.acquire()
+        held = [True]
+
+        def release():
+            if held[0]:
+                held[0] = False
+                lock.release()
+        return release
+
+    async def _hm_turn_taking_messages(self, _quick_key: str):
+        """The running agent once the turn can take a message, else what is there when the wait ends: the pending
+        sentinel while the turn builds its agent, and a native session before its turn is open (``turn_open``), take
+        nothing yet. The wait is the turn's start-up only (``_HM_BUSY_TURN_WAIT_S`` from its claim): a turn further in
+        is not building an agent. None: no turn is running (the message is the next turn)."""
+        from gateway.run import _AGENT_PENDING_SENTINEL
+        from agent.interrupt_control import native_turn_open
+        while True:
+            state = self._peek_session_state(_quick_key)
+            agent = state.turn.agent if state else None
+            if agent is None or (agent is not _AGENT_PENDING_SENTINEL and native_turn_open(agent) is not False):
+                return agent
+            started = state.turn.started_ts if state else 0.0
+            if self._draining or not started or time.time() >= started + self._HM_BUSY_TURN_WAIT_S:
+                return agent
+            await asyncio.sleep(0.05)
+
+    _HM_BUSY_TURN_WAIT_S = 5.0
 
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """Handle an incoming message from any platform: auth → command check → running-agent

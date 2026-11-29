@@ -293,6 +293,27 @@ class GatewayBusySessionMixin:
             depth += 1
         return depth
 
+    async def _earlier_input_waiting(self, session_key: str, adapter: Any = None) -> bool:
+        """True while an earlier message of this chat still waits for its own turn: in the in-process
+        queue, as a ``queued`` messaging row of the session authority's durable FIFO, or still
+        committing to it. A steer or redirect now would land inside the running turn ahead of that
+        message, so the chat's messages would be answered out of order."""
+        if self._queue_depth(session_key, adapter=adapter):
+            return True
+        from gateway.session_authorities import active_authority
+        authority = active_authority(self)
+        if authority is None:
+            return False
+        if session_key in getattr(authority, "_route_turns", {}):
+            return True  # an earlier input of this chat is capturing or committing (``_route_turn``)
+        session_id = self.session_store.peek_session_id(session_key)
+        if not session_id:
+            return False
+        from gateway.session_persistence import authority_persistence
+        rows = await asyncio.to_thread(
+            authority_persistence(authority).admissions.list, session_id=authority.logical_owner(session_id))
+        return any(row.status == "queued" and str(row.principal_id).startswith("messaging:") for row in rows)
+
     def _rescue_orphaned_overflow(self, session_key: str, adapter: Any) -> Optional[MessageEvent]:
         """Pop the oldest orphaned FIFO overflow event for an idle session (None if nothing to rescue).
 
@@ -604,6 +625,10 @@ class GatewayBusySessionMixin:
         text = label_shared_sender(
             event.source, text, group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
             thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False))
+        # Adapter busy callbacks can bypass the routed normal-message scope.
+        with self._profile_scope_for_source(event.source):
+            # The user text is stamped exactly as a turn's own message is (gateway.message_timestamps).
+            text = self._hmwa_apply_message_timestamp(event, text)[0]
         return self._message_origin_header(event) + text
 
     # Event metadata naming the message an edit changes (``MessageEvent.metadata``); format is display data, not an id.
@@ -631,7 +656,6 @@ class GatewayBusySessionMixin:
         from gateway.run import _load_gateway_config
         from gateway.session import _hash_chat_id, _hash_id, _hash_sender_id, _should_redact_pii
 
-        # Adapter busy callbacks can bypass the routed normal-message scope.
         with self._profile_scope_for_source(source):
             redact_pii = bool((_load_gateway_config().get("privacy") or {}).get("redact_pii", False))
         if _should_redact_pii(source.platform, redact_pii):
@@ -776,6 +800,18 @@ class GatewayBusySessionMixin:
         plain_text = (
             event.message_type == MessageType.TEXT and not event.media_urls and not event.media_types
         )
+        # A message queued while the turn's agent was still starting never entered the turn: a later
+        # one must not overtake it there. Steer falls back to queue; interrupt ends the turn without
+        # redirecting it, so the FIFO runs both in the order they were sent.
+        if (effective_mode == "steer" or effective_mode == "interrupt") and agent_live and \
+                await self._earlier_input_waiting(session_key, self._delivery_adapter_for(event.source)):
+            logger.info("Busy %s for session %s takes its turn: an earlier message is still waiting",
+                        effective_mode, session_key)
+            return self._BusySteerOutcome(
+                effective_mode="queue" if effective_mode == "steer" else effective_mode,
+                demoted_for_subagents=demoted_for_subagents, demoted_for_compression=demoted_for_compression,
+                steered=False, redirected=False,
+            )
         if effective_mode == "steer":
             steer_text = await self._prepare_busy_steer_text(event)
             # Steerable: plain text, OR every attachment is voice media folded into steer_text.
