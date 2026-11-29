@@ -23,7 +23,7 @@ class _Voice:
     def __init__(self):
         self.key = None
 
-    async def open(self, instructions, memory="", opening="", offer_sdp=""):
+    async def open(self, instructions, memory="", opening="", offer_sdp="", welcome=False):
         from agent.secret_scope import get_secret_str
         self.key = get_secret_str("FX_PROFILE_ONLY_KEY")
         return ""

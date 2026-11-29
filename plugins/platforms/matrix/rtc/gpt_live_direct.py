@@ -184,9 +184,11 @@ class DirectGptLive:
             self._http = self._http_factory()
         return self._http
 
-    async def open(self, instructions: str, memory: str = "", opening: str = "", offer_sdp: str = "") -> str:
-        """Create the call for the consumer's WebRTC ``offer_sdp`` and connect its sideband; the SDP answer."""
-        answer = await self._create_call(offer_sdp, instructions, startup_text(memory, opening))
+    async def open(self, instructions: str, memory: str = "", opening: str = "", offer_sdp: str = "",
+                   welcome: bool = False) -> str:
+        """Create the call for the consumer's WebRTC ``offer_sdp`` and connect its sideband; the SDP answer. V3 has no
+        welcome control: with ``welcome`` (no brief) the voice opens on its own, as its instructions say."""
+        answer = await self._create_call(offer_sdp, instructions, startup_text(memory, opening, missing=welcome))
         await self._connect_sideband()
         return answer
 

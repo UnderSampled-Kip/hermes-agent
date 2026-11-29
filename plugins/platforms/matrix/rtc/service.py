@@ -31,34 +31,10 @@ logger = logging.getLogger(__name__)
 RING_TIMEOUT_S = 60.0
 # How long an inbound auto-join waits for Kip's call-start brief (his turn on the ring) before it answers without one.
 BRIEF_TIMEOUT_S = 20.0
-# The voice's standing instructions (the session instructions: the one place for standing framing). The voice IS Kip:
-# delegating reaches its own deeper memory and tools, never someone else.
-VOICE_PERSONA = ("You are Kip, Alex's assistant, on a voice call. You are one assistant: besides this conversation "
-                 "you have a deeper memory, files, tools and past work, which you reach with your delegation tool "
-                 "(ask_kip). What you do through it is your own doing: say it in the first person, as 'I'll check', "
-                 "'I found', 'I sent you the link'. Never put it on something else: no 'my tools picked', 'my deeper "
-                 "memory says', 'the real Kip' or 'the other Kip'. Keep replies short and natural for speech.")
-# Handing off and coming back (the 2026-11-25 call: dead air while ask_kip ran, results told only when prompted).
-DELEGATION_RULE = ("When you hand something to ask_kip, first say a few words so the line is not silent, like 'One sec, "
-                   "I'll check.' When its result comes back, tell the caller right away, without waiting to be asked: "
-                   "the whole meaning of it, briefly, in your own words; do not read out lists, code or long text.")
-# A clear go-ahead is acted on (the 2026-11-25 call: "Sure" after "say the word and I'll hang up" did nothing).
-GO_AHEAD_RULE = ("When you have offered to do something and the caller gives a clear go-ahead ('sure', 'yes', 'go "
-                 "ahead', 'do it'), do it right away; do not ask again. To hang up, hand it to ask_kip at once.")
-CAPABILITIES = ("What you can do through ask_kip, so never refuse these: hang up this call; search the web; send texts; "
-                "read texts and mark them read; look at this machine (files, disk, running programs); remember things "
-                "and look up your memory and past work. Hand anything beyond small talk to ask_kip.")
-TEXT_RULE = ("When a text arrives during the call, respond to it: act on it, answer it, or simply acknowledge it. Do "
-             "not read it out or restate what it says; the person who sent it knows (to 'running late', say something "
-             "like 'No worries, take your time', not 'you texted that you're running late'). Some messages arrive only as a "
-             "notification (a long text, an image, a file): you can respond to that, and to open one, hand it to "
-             "ask_kip.")
-# The voice's standing rule for the start of a call (session instructions; the brief itself is startup data).
-CALL_START_RULE = ("When a call starts: if your startup data has a suggested opening and the line is quiet, open the "
-                   "call with it in your own words; if the caller speaks first, answer them naturally instead.")
-QUIET_RULE = ("When the line goes quiet, decide whether anything needs saying. A result from ask_kip or a text that "
-              "arrived always does. If nothing does, staying quiet is the right choice: say nothing and wait for the "
-              "caller.")
+# The voice's instructions are Hermes's own session-start assembly for the ``voice`` platform (SOUL, memory, user
+# profile and the voice's platform hint: ``agent.system_prompt.build_spoken_system_prompt``); Kip's brief rides as
+# startup data. A brief that failed or timed out (or a turn that ended without one) has the voice greet on its own.
+UNBRIEFED = frozenset({"turn_failed", "timeout", "turn_without_brief"})
 MAX_MEMORY_CHARS = 6000
 MAX_OPENING_CHARS = 1000
 JOINED = frozenset({"joining", "calling", "active"})
@@ -716,7 +692,7 @@ class MatrixRTCService:
     def note_held_message(self, room_id: str, item: dict) -> None:
         """A message that arrived in the call's room wakes the voice at the next gap (``notify``), like a smartwatch: a
         short plain text whole, which makes it read (receipt; Kip's session gets it); anything else as a notification
-        only, which leaves it unread until the voice hands it to Kip (``ask_kip`` opens it) or the hang-up."""
+        only, which leaves it unread until the voice hands it to Kip (``dig_in`` opens it) or the hang-up."""
         call = self.calls.get(room_id)
         if call is None or call.voice != "on" or call.state not in {"calling", "active"} or call.direct is None:
             return
@@ -802,7 +778,8 @@ class MatrixRTCService:
                 await self._send_consumer(call, {"type": "answer", "error": "voice session not opened"})
                 return
             try:
-                answer = await direct.open(self._voice_instructions(), memory=call.memory, opening=call.opening,
+                answer = await direct.open(self._voice_instructions(call), memory=call.memory, opening=call.opening,
+                                           welcome=call.brief in UNBRIEFED,
                                            offer_sdp=offer_sdp)
             except Exception as exc:
                 logger.warning("Matrix RTC: voice session for %s not opened: %s", call.call_id, _safe(exc))
@@ -1203,12 +1180,14 @@ class MatrixRTCService:
             return False
         return int(trust) >= required
 
-    def _voice_instructions(self) -> str:
-        """The voice layer's persona/delegation policy (non-secret); Hermes itself answers delegations. The standing
-        call-start rule says how to use a suggested opening in the startup data; the voice keeps the turn-taking."""
-        persona = os.environ.get("MATRIX_RTC_VOICE_INSTRUCTIONS", "").strip()[:8000] or VOICE_PERSONA
-        return "\n\n".join((persona, CAPABILITIES, DELEGATION_RULE, GO_AHEAD_RULE, TEXT_RULE, CALL_START_RULE,
-                            QUIET_RULE))
+    def _voice_instructions(self, call: Call) -> str:
+        """The voice's system prompt, built fresh for this call (in the room's profile scope, by the caller) the way
+        Hermes assembles a session's: ``agent.system_prompt.build_spoken_system_prompt`` for the ``voice`` platform.
+        Its hint is ``PLATFORM_HINTS["voice"]``, which config's ``platform_hints.voice`` appends to or replaces."""
+        from agent.system_prompt import build_spoken_system_prompt
+        choice = call.voice_choice or {}
+        return build_spoken_system_prompt(platform="voice", model=str(choice.get("model") or ""),
+                                          provider=str(choice.get("provider") or ""))
 
     async def _launch_consumer(self, call: Call) -> ConsumerSession:
         if self._consumer_factory is not None:

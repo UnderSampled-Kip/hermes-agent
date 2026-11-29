@@ -833,6 +833,41 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     return {"stable": _join_tier(stable_parts), "context": _join_tier(context_parts), "volatile": _join_tier(volatile_parts)}
 
 
+def build_spoken_system_prompt(*, platform: str, model: str = "", provider: str = "",
+                               config: Optional[dict] = None) -> str:
+    """The system prompt of a spoken surface (a realtime voice model on a call), from this module's own section
+    builders for ``platform``: identity (SOUL.md, else the default identity, ``_identity_parts``), the platform hint
+    (``PLATFORM_HINTS`` plus ``platform_hints.<platform>``, ``platform_hint``), built-in memory and user profile
+    (``_memory_parts``) and the date line (``_timestamp_line``), in ``build_system_prompt_parts``' tier order. Left
+    out, because a voice cannot use them: tool and skill listings and tool-use guidance (the voice has its own tool
+    schema), the Hermes help pointer, coding brief, project context files, workspace/environment/profile lines,
+    plugin sections, and an external memory provider's block (it describes the provider's tools). Reads the active
+    profile's home and config, so it runs in the owning profile's scope; built fresh on every call."""
+    from types import SimpleNamespace
+    from tools.memory_tool import MemoryStore, get_builtin_memory_config, get_builtin_memory_store_flags
+    if config is None:
+        from hermes_cli.config import load_config_readonly
+        config = load_config_readonly()
+    memory_enabled, user_enabled = get_builtin_memory_store_flags(config)
+    store = None
+    if memory_enabled or user_enabled:  # as ``agent_init._init_memory`` builds the built-in store
+        limits = get_builtin_memory_config(config)
+        store = MemoryStore(memory_char_limit=limits.get("memory_char_limit", 2200),
+                            user_char_limit=limits.get("user_char_limit", 1375),
+                            memory_enabled=memory_enabled, user_profile_enabled=user_enabled)
+        store.load_from_disk()
+    hints = config.get("platform_hints") if isinstance(config, dict) else None
+    speaker = SimpleNamespace(
+        platform=platform, model=model, provider=provider, load_soul_identity=True, skip_context_files=True,
+        _memory_store=store, _memory_enabled=memory_enabled, _user_profile_enabled=user_enabled, _memory_manager=None,
+        _platform_hint_overrides=hints if isinstance(hints, dict) else {}, session_id=None, pass_session_id=False,
+        _session_db=None)
+    identity, _soul_loaded = _identity_parts(speaker, None)
+    stable = _join_tier([*identity, platform_hint(speaker)])
+    volatile = _join_tier([*_memory_parts(speaker), _timestamp_line(speaker)])
+    return "\n\n".join(p for p in (stable, volatile) if p)
+
+
 def build_system_prompt(agent: Any, system_message: Optional[str] = None) -> str:
     """Assemble the full prompt; cached on ``agent._cached_system_prompt`` and
     only rebuilt after compression.  Tiers are ordered stable -> context ->

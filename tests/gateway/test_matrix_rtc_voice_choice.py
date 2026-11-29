@@ -193,17 +193,21 @@ def test_the_cli_runs_the_hyphenated_plugin_command(home, monkeypatch):
     assert printed and "voice sabrina" in printed[0] and _saved(home)["rtc_voice"] == "sabrina"
 
 
-def test_the_voice_is_kip_knows_what_it_can_do_and_responds_to_texts():
-    from plugins.platforms.matrix.rtc.service import MatrixRTCService, RTCConfig
-    text = MatrixRTCService(SimpleNamespace(), RTCConfig(enabled=True))._voice_instructions()
-    assert text.startswith("You are Kip") and "say it in the first person" in text and "'I'll check'" in text
-    assert "One sec, I'll check" in text and "tell the caller right away, without waiting to be asked" in text
-    assert "clear go-ahead ('sure'" in text and "To hang up, hand it to ask_kip at once" in text
-    assert "Never put it on something else: no 'my tools picked'" in text
-    for able in ("hang up this call", "search the web", "send texts", "mark them read", "look at this machine",
-                 "memory and past work"):
-        assert able in text, able
-    assert "Do not read it out or restate" in text
+def test_the_voices_instructions_are_hermess_assembly_for_the_voice_platform(tmp_path, monkeypatch):
+    """No hand-written persona: SOUL, memory and the voice hint, built per call (``build_spoken_system_prompt``)."""
+    from agent.prompt_builder import PLATFORM_HINTS
+    from plugins.platforms.matrix.rtc.service import Call, MatrixRTCService, RTCConfig
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    (tmp_path / "SOUL.md").write_text("You are Kip, a fox.", encoding="utf-8")
+    svc = MatrixRTCService(SimpleNamespace(), RTCConfig(enabled=True))
+    call = Call(room_id="!r", controller="@s:x", direction="incoming")
+    call.voice_choice = {"provider": "phonic", "model": "phonic-1.1"}
+    token = set_hermes_home_override(tmp_path)  # the room's profile scope, as ``_direct_open`` binds it
+    try:
+        text = svc._voice_instructions(call)
+    finally:
+        reset_hermes_home_override(token)
+    assert text.startswith("You are Kip, a fox.") and PLATFORM_HINTS["voice"] in text and "Platform: voice" in text
 
 
 def test_voice_lists_go_through_models_catalog_cache_with_refresh_and_offline_fallback(monkeypatch):

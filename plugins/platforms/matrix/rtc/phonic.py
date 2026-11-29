@@ -7,7 +7,7 @@ Measured behaviour: ``PHONIC-RESEARCH.md`` §10.
   open          ``config`` (model, voice, system prompt, tools), then ``ready_to_start_conversation``. Phonic has no
                 startup-items field and lets the prompt change once per call, so the session instructions and Kip's
                 brief (``voice_backend.startup_text``) are the initial system prompt.
-  delegation    the inline ``custom_websocket`` tool ``ask_kip``: async with ``wait_for_response`` (the voice keeps the
+  delegation    the inline ``custom_websocket`` tool ``dig_in``: async with ``wait_for_response`` (the voice keeps the
                 caller company and speaks the result when it lands), timeout at Phonic's 180 s ceiling, because a
                 result after the timeout is rejected.
   commentary    ``tool_call_output`` (read and paraphrased by the voice). Phonic voices it on its own (measured
@@ -54,7 +54,7 @@ MAX_BUFFER = FRAME_BYTES * 200  # 4 s of caller audio waiting to go up (said whi
 CATCH_UP = 3  # frames a tick while behind real time
 RESULT_GRACE_S = 1.5  # a delegation result Phonic has not started voicing by now is asked for (it normally takes <0.7 s)
 WORDS_RECENT_S = 0.8  # the caller said a word this recently: they are talking, and Phonic answers after them
-KIP_TOOL = "ask_kip"
+VOICE_TOOL = "dig_in"  # the voice's delegation: its own deeper mind, memory, tools and helpers
 TOOL_TIMEOUT_MS = 180_000  # Phonic's ceiling
 CLOSE_DURATION_CAP = 4505
 MIDCALL_POKE_S = 45  # Phonic allows 1-120 s, one value for the whole call
@@ -89,18 +89,19 @@ def voice_catalog() -> tuple[str, str, Callable[[], list[str]]]:
     return (VOICES_URL, key, fetch) if key else ("", "", lambda: [])
 
 
-def kip_tool() -> dict:
+def dig_in_tool() -> dict:
     return {
         "type": "custom_websocket",
         "tool_schema": {"type": "function", "function": {
-            "name": KIP_TOOL, "strict": True,
-            "description": "Do it yourself, beyond this conversation: hang up this call, search the web, send "
-                           "texts, read texts and mark them read, look at this machine, recall your memory and past "
-                           "work. Use it for anything beyond small talk. The result is what you did or found: tell it "
-                           "as your own, in the first person ('I sent you…').",
+            "name": VOICE_TOOL, "strict": True,
+            "description": "Reach your own deeper mind: your memory, files, tools and helpers. Use it to do things "
+                           "(hang up this call, search the web, send and read texts, look at this machine, recall "
+                           "memory and past work), to find out anything you don't know rather than guess, and to "
+                           "think something through. The result is what you did, found or worked out: tell it as "
+                           "your own, in the first person ('I sent you…', 'I worked out…').",
             "parameters": {"type": "object", "additionalProperties": False, "required": ["request"],
                            "properties": {"request": {"type": "string",
-                                                      "description": "What to do or find out, in the caller's words."}}}}},
+                                                      "description": "What to do, find out or think through."}}}}},
         "execution_mode": "async",
         "wait_for_response": True,
         "allow_tool_chaining": False,  # required with wait_for_response
@@ -127,7 +128,7 @@ def config_message(*, model: str, voice: str, instructions: str, startup: str, o
         # Mid-call silence: Phonic's poke always speaks (measured: it never ended in choose_not_to_respond), so it is
         # long; the model writes it from the conversation so far.
         "no_input_poke_sec": poke_s or MIDCALL_POKE_S, "generate_no_input_poke_text": True,
-        "tools": [kip_tool(), STAY_QUIET_TOOL],
+        "tools": [dig_in_tool(), STAY_QUIET_TOOL],
     }
     if speed is not None:
         message["audio_speed"] = speed
@@ -176,7 +177,8 @@ class PhonicVoice:
         self._n = 0
         self.conversation_id = ""
 
-    async def open(self, instructions: str, memory: str = "", opening: str = "", offer_sdp: str = "") -> str:
+    async def open(self, instructions: str, memory: str = "", opening: str = "", offer_sdp: str = "",
+                   welcome: bool = False) -> str:
         key = self._api_key()
         if not key:
             raise PhonicError("no PHONIC_API_KEY in Hermes's environment")
@@ -187,8 +189,8 @@ class PhonicVoice:
         await self._send(config_message(model=self.model, voice=self.voice, speed=self.speed, poke_s=self.poke_s,
                                         extra_session=self.extra_session,
                                         instructions=instructions,
-                                        startup=startup_text(memory, opening),
-                                        opening=self.opener if opening else "none"))
+                                        startup=startup_text(memory, opening, missing=welcome),
+                                        opening=self.opener if opening or welcome else "none"))
         while True:  # the first answer is readiness or a refusal
             message = await asyncio.wait_for(self._receive(), 15)
             if message is None:
@@ -281,7 +283,7 @@ class PhonicVoice:
         elif kind == "interrupted_response":
             self._said[:] = [str(message.get("text") or "")]  # what was actually spoken
             self._transcript("assistant", self._said)
-        elif kind == "tool_call" and message.get("tool_name") == KIP_TOOL:
+        elif kind == "tool_call" and message.get("tool_name") == VOICE_TOOL:
             params = message.get("parameters") if isinstance(message.get("parameters"), dict) else {}
             self._emit({"type": "delegation", "id": str(message.get("tool_call_id") or ""),
                         "text": str(params.get("request") or "")})

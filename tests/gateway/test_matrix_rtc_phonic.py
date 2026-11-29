@@ -1,6 +1,6 @@
 """Phonic behind the voice backend interface: a pcm backend whose STS socket the gateway holds.
 
-The conversation starts with one ``config`` (instructions plus Kip's brief as the system prompt, the ``ask_kip``
+The conversation starts with one ``config`` (instructions plus Kip's brief as the system prompt, the ``dig_in``
 delegation tool, no forced opener); caller audio goes up in real-time 20 ms frames (silence when there is none);
 Phonic's events become the interface's (word-by-word caller transcripts joined, the voice's spoken text, delegations);
 results are ``tool_call_output``, quiet context ``add_system_message``; the 2 h cap ends the call with a structured
@@ -86,7 +86,7 @@ async def test_the_conversation_starts_with_the_brief_and_kip_as_a_tool():
     assert config["no_input_poke_sec"] == P.MIDCALL_POKE_S == 45 and config["generate_no_input_poke_text"] is True
     tool, quiet = config["tools"]
     assert quiet == {"type": "built_in", "name": "choose_not_to_respond", "tool_config": {"respond_after_sec": None}}
-    assert tool["type"] == "custom_websocket" and tool["tool_schema"]["function"]["name"] == "ask_kip"
+    assert tool["type"] == "custom_websocket" and tool["tool_schema"]["function"]["name"] == "dig_in"
     assert tool["tool_schema"]["function"]["strict"] is True and tool["allow_tool_chaining"] is False
     assert (tool["execution_mode"], tool["wait_for_response"], tool["tool_call_output_timeout_ms"]) == ("async", True, 180000)
     assert not ws.of("say") and not ws.of("generate_reply")  # nothing forces speech at pickup
@@ -131,7 +131,7 @@ async def test_events_transcripts_delegation_and_audio():
               {"type": "audio_chunk", "text": "", "audio": base64.b64encode(bytes(960)).decode()},
               {"type": "audio_chunk", "text": "one moment.", "audio": ""},
               {"type": "assistant_finished_speaking"},
-              {"type": "tool_call", "tool_call_id": "tc_1", "tool_name": "ask_kip", "parameters": {"request": "check the disk"}},
+              {"type": "tool_call", "tool_call_id": "tc_1", "tool_name": "dig_in", "parameters": {"request": "check the disk"}},
               {"type": "assistant_started_speaking"}, {"type": "audio_chunk", "text": "So the disk", "audio": ""},
               {"type": "interrupted_response", "text": "So the"}]:
         ws.feed(m)
@@ -194,7 +194,7 @@ async def test_the_service_relays_pcm_and_ends_on_the_backends_reason():
         def __init__(self):
             self.q, self.audio = asyncio.Queue(), b""
 
-        async def open(self, instructions, memory="", opening="", offer_sdp=""):
+        async def open(self, instructions, memory="", opening="", offer_sdp="", welcome=False):
             self.offer = offer_sdp
             return ""
 
@@ -243,7 +243,7 @@ async def test_the_service_relays_pcm_and_ends_on_the_backends_reason():
 
 
 @pytest.mark.asyncio
-async def test_unset_settings_are_phonics_own_defaults_and_ask_kip_is_the_voices_own_doing():
+async def test_unset_settings_are_phonics_own_defaults_and_dig_in_is_the_voices_own_doing():
     from plugins.platforms.matrix.rtc import voice_backend
     ws = _WS([{"type": "ready_to_start_conversation"}])
     voice = voice_backend.create("phonic")  # nothing configured: only the model a session needs
@@ -254,7 +254,8 @@ async def test_unset_settings_are_phonics_own_defaults_and_ask_kip_is_the_voices
     assert not {"voice_id", "audio_speed", "turn_taking", "min_words_to_interrupt", "enable_assistant_backchannel",
                 "assistant_backchannel_aggressiveness", "max_conversation_duration_sec"} & set(config)
     description = config["tools"][0]["tool_schema"]["function"]["description"]
-    assert description.startswith("Do it yourself") and "in the first person" in description and "Kip" not in description
+    assert description.startswith("Reach your own deeper mind") and "think something through" in description
+    assert "rather than guess" in description and "in the first person" in description and "Kip" not in description
     await voice.close()
 
 
@@ -297,7 +298,7 @@ async def test_a_text_wakes_the_voice_at_the_next_gap_never_mid_utterance():
 
 @pytest.mark.asyncio
 async def test_a_result_phonic_does_not_voice_is_asked_for_and_one_it_voices_is_left_alone(monkeypatch):
-    """The 2026-11-25 call: three ``ask_kip`` results sat unspoken until the caller spoke. Phonic voices a result on
+    """The 2026-11-25 call: three ``ask_kip`` (now ``dig_in``) results sat unspoken until the caller spoke. Phonic voices a result on
     its own (measured 0.24-0.66 s); one it has not started voicing after ``RESULT_GRACE_S`` is asked for, once."""
     from tests.waiting import async_wait_until
     monkeypatch.setattr(P, "RESULT_GRACE_S", 0.3)
@@ -330,3 +331,16 @@ async def test_a_result_is_not_asked_for_while_the_caller_is_saying_words(monkey
     assert not ws.of("generate_reply")
     await async_wait_until(lambda: ws.of("generate_reply"), timeout=5)  # he stopped and nothing came: asked for
     await voice.close()
+
+
+@pytest.mark.asyncio
+async def test_a_call_without_a_brief_gets_phonics_own_welcome():
+    """2026-11-25 19:19: the brief failed, nothing opened the call and Alex heard silence. Without a brief (it failed or
+    timed out) Phonic writes its own welcome, guided by the voice hint; without one and without that flag it waits."""
+    for welcome, opening, expected in ((True, "", True), (False, "", False), (False, "Hi Alex.", True)):
+        ws = _WS([{"type": "ready_to_start_conversation"}])
+        voice, _ = _voice(ws)
+        await voice.open("Persona.", opening=opening, welcome=welcome)
+        assert ws.sent[0]["generate_welcome_message"] is expected, (welcome, opening)
+        assert ws.sent[0]["system_prompt"].endswith("brief: missing") is welcome
+        await voice.close()
