@@ -8,6 +8,8 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 from agent.interrupt_compat import request_hard_interrupt
+from agent.agent_runtime import Fate, SessionRef, live_native_session, send
+from agent.interrupt_control import undelivered_native_steers
 from tools.registry import tool_error
 
 logger = logging.getLogger("tools.delegate_tool")  # log-record parity with the origin module
@@ -111,10 +113,10 @@ def _resume_spec(record: dict[str, Any]) -> Optional[dict[str, Any]]:
     return {**build, "session_id": session_id, "model": record.get("model")}
 
 def _close_subagent_steering(subagent_id: str, agent: Any) -> Optional[str]:
-    """Atomically close steer acceptance and drain its final durable artifact. ``steer_subagent`` holds the same
-    registry lock through ``agent.steer``, so either acceptance wins and this drain sees its exact text, or closure
-    wins and the caller is rejected. Exact agent identity prevents a finishing child with a recycled public id from
-    closing its replacement."""
+    """Atomically close steer acceptance and drain its final durable artifact. ``_steer_fate`` holds the same registry
+    lock through ``agent.steer``, so either acceptance wins and this drain sees its exact text, or closure wins and
+    the caller is rejected. Exact agent identity prevents a finishing child with a recycled public id from closing
+    its replacement."""
     with _active_subagents_lock:
         record = _active_subagents.get(subagent_id)
         if record is None or record.get("agent") is not agent:
@@ -163,24 +165,20 @@ def _subagent_transport_matches(record, transport) -> bool:
     return bound is transport or (isinstance(bound, FanoutTransport) and bound.contains(transport))
 
 
-def steer_subagent(
+def _steer_fate(
     subagent_id: str, text: str, *, owner_session_id: Optional[str] = None, owner_transport: Any = None,
     owner_session_record: Any = None,
-) -> bool:
-    """Queue steering text into a running subagent without stopping it.
-
-    AIAgent.steer() queues the text; the child receives it as a user message after its current tool calls, which are
-    never cut. True iff the text was QUEUED while the child still accepted work; False for unknown/closed id,
-    ownership mismatch, no live agent, or empty text. ``owner_session_id=None`` keeps the in-process helper contract;
-    gateway callers must pass exact authority. Acceptance and completion are linearized by the registry lock: if
-    acceptance wins but no delivery boundary remains, the text lands in the entry as ``missed_steer``.
-    """
+) -> Optional[str]:
+    """Steer a running subagent without stopping it: "delivered" once its running turn took the text, "queued" while it
+    waits for a boundary, None when refused. A native child's turn is its runtime's, so only ``send`` reaches it;
+    ``AIAgent.steer`` fills a buffer only Hermes' own loop reads, which stays the holding place when the runtime has
+    no turn to take the text (it comes back as ``missed_steer``, as for a Hermes child past its last tool)."""
     if not text or not text.strip():
-        return False
+        return None
     with _active_subagents_lock:
         record = _active_subagents.get(subagent_id)
         if not record or not record.get("accepting_steer", False):
-            return False
+            return None
         if owner_session_id is not None and (
             record.get("owner_session_id") != owner_session_id
             or owner_transport is None
@@ -188,15 +186,37 @@ def steer_subagent(
             or owner_session_record is None
             or record.get("owner_session_record") is not owner_session_record
         ):
-            return False
+            return None
         agent = record.get("agent")
-        if agent is None:
-            return False
+    if agent is None:
+        return None
+    if live_native_session(agent) is not None:
+        fate = send(SessionRef(agent), text.strip())
+        if fate is not Fate.MISSED:
+            return fate.value
+    with _active_subagents_lock:
+        record = _active_subagents.get(subagent_id)
+        if not record or record.get("agent") is not agent or not record.get("accepting_steer", False):
+            return None
         try:
-            return bool(agent.steer(text))
-        except Exception as exc:
-            logger.debug("steer_subagent(%s) failed: %s", subagent_id, exc)
-            return False
+            return "queued" if agent.steer(text) else None
+        except Exception:
+            logger.debug("steer_subagent(%s) failed", subagent_id, exc_info=True)
+            return None
+
+
+def steer_subagent(
+    subagent_id: str, text: str, *, owner_session_id: Optional[str] = None, owner_transport: Any = None,
+    owner_session_record: Any = None,
+) -> bool:
+    """True iff the text was accepted while the child still took work (see ``_steer_fate``); False for unknown/closed
+    id, ownership mismatch, no live agent, or empty text. ``owner_session_id=None`` keeps the in-process helper
+    contract; gateway callers must pass exact authority. Acceptance and completion are linearized: if acceptance wins
+    but no delivery boundary remains, the text lands in the entry as ``missed_steer``."""
+    return _steer_fate(
+        subagent_id, text, owner_session_id=owner_session_id, owner_transport=owner_transport,
+        owner_session_record=owner_session_record,
+    ) is not None
 
 def _capture_gateway_steer_authority(owner_session_id: Optional[str]) -> tuple[Any, Any]:
     """Exact request transport + live session generation, if any — an in-process
@@ -279,6 +299,10 @@ def _owns_subagent_record(record: dict[str, Any], parent_agent: Any) -> bool:
     tips = {parent_sid, _resolve_session_lineage(parent_sid, parent_agent)}
     return any(_resolve_session_lineage(owner_sid, parent_agent) in tips for owner_sid in owners)
 
+def _steer_pending(agent: Any) -> bool:
+    """Accepted steering text the child has not received yet."""
+    return bool(undelivered_native_steers(agent)) or isinstance(getattr(agent, "_pending_steer", None), str)
+
 def _list_payload(parent_agent: Any) -> dict[str, Any]:
     with _active_subagents_lock:
         records = list(_active_subagents.values())
@@ -295,6 +319,7 @@ def _list_payload(parent_agent: Any) -> dict[str, Any]:
             "status": r.get("status"),
             "running_seconds": round(time.time() - started, 1) if isinstance(started, (int, float)) else None,
             "accepting_steer": bool(r.get("accepting_steer", False)),
+            "steer_pending": _steer_pending(r.get("agent")),
             "live_transcript": getattr(r.get("agent"), "_live_transcript_path", None),
         })
     from tools.delegate_tool_auto_resume import waiting_entries
@@ -343,7 +368,13 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
     if outcome is None:
         return tool_error(f"Unknown action '{action}'. Use spawn, list, steer, stop, or continue.")
     status, note, failure = outcome
-    ok = interrupt_subagent(sid) if action == "stop" else steer_subagent(sid, message.strip())
+    if action == "stop":
+        ok = interrupt_subagent(sid)
+    else:
+        fate = _steer_fate(sid, message.strip())
+        ok = fate is not None
+        if fate == "delivered":
+            status, note = fate, "The subagent's running turn took the steering text."
     if ok:
         return json.dumps({"action": action, "subagent_id": sid, "status": status, "note": note}, ensure_ascii=False)
     return tool_error(failure.format(sid=sid))
@@ -359,9 +390,10 @@ _CONTROL_OUTCOMES = {
     ),
     "steer": (
         "queued",
-        "Steering text queued. The subagent sees it as a user message after its current tool calls, which are "
-        "never cut. If the child finishes before a delivery boundary remains, the text is reported back as "
-        "missed_steer in its completion entry.", "Subagent '{sid}' is no longer accepting steering (finishing or "
+        "Steering text queued, not yet delivered. The subagent sees it as a user message after its current tool calls, "
+        "which are never cut; action='list' shows steer_pending until then. If the child finishes before a delivery "
+        "boundary remains, the text is reported back as missed_steer in its completion entry.",
+        "Subagent '{sid}' is no longer accepting steering (finishing or "
         "already finished). Its result arrives as a normal completion "
         "message; once it has, action='continue' with this subagent_id gives it a follow-up.",
     ),

@@ -130,6 +130,13 @@ def _ic_runtime_session_method(agent, name: str):
     return method if callable(method) else None
 
 
+def undelivered_native_steers(agent) -> tuple[str, ...]:
+    """Accepted steers ``agent``'s native session still holds; a session without this hook hands them straight to the
+    running turn."""
+    held = _ic_runtime_session_method(agent, "undelivered_steers")
+    return tuple(held()) if held is not None else ()
+
+
 def _ic_abort_active_request(agent, reason: str, failure_log: str) -> None:
     """Shut the registered in-flight request's sockets (cron turns register their client here)."""
     abort = getattr(agent, "_active_request_abort", None)

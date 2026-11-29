@@ -450,13 +450,14 @@ class GatewayBusySessionMixin:
                 snapshot = list(children)
         except Exception:
             return 0
+        from agent.agent_runtime import Fate, SessionRef, send
         accepted = 0
         for child in snapshot:
             steer = getattr(child, "steer", None)
             if not callable(steer):
                 continue
             try:
-                accepted += bool(steer(text))
+                accepted += send(SessionRef(child), text) is not Fate.MISSED or bool(steer(text))
             except Exception as exc:
                 logger.warning("Steer into subagent %r failed: %s", getattr(child, "_delegate_id", child), exc)
         return accepted

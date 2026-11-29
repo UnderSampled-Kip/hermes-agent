@@ -14,6 +14,7 @@ from concurrent.futures import TimeoutError as FuturesTimeoutError
 from typing import Any, Dict, List, Optional
 from agent.compression_marker import elide
 from agent.interrupt_compat import request_hard_interrupt
+from agent.agent_runtime import Fate, SessionRef, send
 from dataclasses import dataclass, field
 from tools import file_state
 from tools.delegate_tool_config import _get_child_timeout, _get_subagent_approval_callback, _get_worktree_isolation
@@ -319,7 +320,9 @@ def _warn_child_budget(child: Any, idle_seconds: float, child_timeout: float) ->
     if not callable(steer):
         return
     try:
-        steer(_budget_warning_text(idle_seconds, child_timeout))
+        text = _budget_warning_text(idle_seconds, child_timeout)
+        if send(SessionRef(child), text) is Fate.MISSED:
+            steer(text)
     except Exception as exc:
         logger.debug("budget warning steer failed: %s", exc)
 

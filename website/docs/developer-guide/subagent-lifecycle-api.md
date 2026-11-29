@@ -40,8 +40,9 @@ Requests and handles may also arrive as mappings, including plugin-host wire rec
 Pass a handle back to `status`, `wait`, `cancel`, `steer`, `result`, or `reconnect`; malformed
 or forged handles return `UNKNOWN`/`UNKNOWN_HANDLE` and cannot access a child.
 
-`steer(handle, text)` queues text for the child's next iteration boundary and
-returns `True` while the child accepts steering. It returns `False` for empty
+`steer(handle, text)` hands text to the child's next iteration boundary (a native
+runtime child's own steer, see `send`) and returns `True` while the child
+accepts steering. It returns `False` for empty
 text, unknown or forged handles, handles owned by another parent session, or a
 child that has finished or stopped accepting steering.
 
