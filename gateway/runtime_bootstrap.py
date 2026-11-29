@@ -37,13 +37,15 @@ class TicketStore:
         self._entries: dict[str, tuple[float, dict]] = {}
         self._lock = threading.Lock()
 
-    def mint(self, *, profile_id, subject, purpose, scope='profile', refuse_restart_wait=False, via=None) -> str:
+    def mint(self, *, profile_id, subject, purpose, scope='profile', refuse_restart_wait=False, via=None,
+             client=None) -> str:
         """``scope='host'`` lets an interactive connection select every profile this process
         serves (the Desktop's one shared socket); the default binds exactly ``profile_id``.
         ``refuse_restart_wait``: the socket redeeming it is refused while a restart's after-turn
         wait is open, however long after the mint that wait began (a machine poller, never a human).
         ``via``: ``DASHBOARD_LOGIN`` when the dashboard mints an interactive ticket for a signed-in
-        client's relayed chat; the grant then carries it."""
+        client's relayed chat; the grant then carries it. ``client`` attributes a same-user room controller; it
+        widens no capability."""
         if (profile_id not in self.profile_ids or purpose not in _PURPOSE_CAPABILITIES or not subject
                 or scope not in _SCOPES or (scope == 'host' and purpose != 'interactive')
                 or (via is not None and (via != DASHBOARD_LOGIN or purpose != 'interactive'))):
@@ -58,7 +60,8 @@ class TicketStore:
                 now + self.TTL_SECONDS,
                 {'instance_id': self.instance_id, 'profile_id': profile_id, 'subject': subject,
                  'purpose': purpose, 'capabilities': _PURPOSE_CAPABILITIES[purpose], 'scope': scope,
-                 'refuse_restart_wait': bool(refuse_restart_wait), **({'via': via} if via else {})})
+                 'refuse_restart_wait': bool(refuse_restart_wait), **({'via': via} if via else {}),
+                 **({'client': client} if client else {})})
             return ticket
 
     def redeem(self, ticket, *, profile_id, purpose) -> dict:

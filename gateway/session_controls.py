@@ -195,6 +195,8 @@ class AuthorityConnection:
         from gateway.session_local_migration import bind_native_transport
         bind_native_transport(authority, self.actor, identity)
         self.native_owner = identity.get('native_bootstrap') is True
+        # Declared at ticket mint by a non-Desktop same-user caller; only the private bootstrap sets it.
+        self._declared_client = identity.get('client') if self.native_owner else None
         self.subscriptions = {}
         self._canonical_attachments = False
         # session_id -> [{'path', 'mime'}, ...] staged via image.attach_bytes for non-canonical plain prompt.submit.
@@ -218,8 +220,11 @@ class AuthorityConnection:
 
     @property
     def client(self):
-        """The label this connection announced (``client.capabilities``), or ``None``. A sibling
-        profile's connection shares the transport, so it carries the same label."""
+        """The label the private bootstrap declared at ticket mint, else the one this connection announced
+        (``client.capabilities``), or ``None``. A sibling profile's connection shares the transport, so it carries the
+        same announced label."""
+        if self._declared_client is not None:
+            return self._declared_client
         from gateway.session_client import client_problem
         value = getattr(self.transport, 'client_identity', None)
         return value if value is not None and client_problem(value) is None else None

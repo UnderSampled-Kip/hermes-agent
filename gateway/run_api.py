@@ -699,5 +699,6 @@ class GatewayRuntimeAPI:
                                                   # The dashboard relays this socket for a client signed in
                                                   # to it (the grant's ``via``, set at the mint).
                                                   **({'relayed_login': True}
-                                                     if grant.get('via') == DASHBOARD_LOGIN else {})},
+                                                     if grant.get('via') == DASHBOARD_LOGIN else {}),
+                                                  **({'client': grant['client']} if grant.get('client') else {})},
                                 subprotocol=CANONICAL_GATEWAY_PROTOCOL, operator=operator)

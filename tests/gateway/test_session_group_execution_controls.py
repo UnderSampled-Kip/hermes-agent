@@ -37,7 +37,7 @@ class RoomService:
     def revoke_room_routes(self, room_id):
         self.calls.append(('revoke', room_id))
 
-    def send(self, *, room_id, event_id, payload):
+    def send(self, *, room_id, event_id, payload, client=None):
         from gateway.hosted_rooms import append_event, room_state
         self.calls.append(('send', room_id, event_id, payload))
         room = room_state(self.store, placement='profile', room_id=room_id)
