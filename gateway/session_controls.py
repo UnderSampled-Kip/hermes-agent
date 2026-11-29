@@ -1152,6 +1152,8 @@ class AuthorityConnection:
             params["prompt_id"], {"answer": params["answer"]}, kind="clarify")
 
     async def close(self):
+        from gateway.session_group_controls import release_room_subscriptions
+        release_room_subscriptions(self)
         from gateway.session_llm_oneshot import forget
         forget(self)  # nobody is left to read its one-shot replies: cancel them before any await
         if not (self._siblings or self.subscriptions or self.handed_back):

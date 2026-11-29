@@ -5437,6 +5437,29 @@ export interface CanonicalGroupsPeerRegisterParams {
   grant: string
   catalog: Record<string, unknown>
 }
+export interface GroupsSubscribeParams {
+  profile?: string | null
+  room_id: string
+  since_seq?: number
+}
+export interface GroupsSubscribeResult {
+  room_id: string
+  subscribed: boolean
+  events: RoomEvent[]
+  cursor: number
+  latest_seq: number
+  authority: RoomAuthority
+  pending_actions?: Record<string, unknown>[]
+}
+/** Any method addressed at one hosted room. */
+export interface RoomParams {
+  profile?: string | null
+  room_id: string
+}
+export interface GroupsUnsubscribeResult {
+  room_id: string
+  unsubscribed: boolean
+}
 export interface CanonicalCreateParams {
   profile?: string | null
   request_id?: string | null
@@ -7621,6 +7644,10 @@ export interface CanonicalRpcMethods {
   /** Operator only: revoke one grant this gateway issued, by its exact room scope. */
   'groups.peer.revoke': { params: CanonicalGroupsPeerRevokeParams; result: GroupsPeerRevokeResult }
   'groups.retry': { params: CanonicalRoomAttemptParams; result: GroupsRetryResult }
+  /** Replay the room log after since_seq and push every later committed event of this room to the connection as a groups.event frame ({room_id, event}); overflow ends the subscription with one groups.replay_gap frame. pending_actions lists approvals already waiting; later changes are pushed as groups.pending_action frames ({room_id, member_id, action|null}), live state that is not in the log. Subscriptions live only as long as the connection. */
+  'groups.subscribe': { params: GroupsSubscribeParams; result: GroupsSubscribeResult }
+  /** Drop this connection's subscription to one room. */
+  'groups.unsubscribe': { params: RoomParams; result: GroupsUnsubscribeResult }
   'image.attach_bytes': { params: ImageAttachBytesParams; result: CanonicalAttachedImageResult }
   /** The owning profile's Inbox: cron run sessions filed by deliver=inbox, newest first. */
   'inbox.list': { params: InboxListParams; result: InboxListResult }
@@ -7708,6 +7735,8 @@ export const CANONICAL_RPC_METHODS = [
   'groups.peer.register',
   'groups.peer.revoke',
   'groups.retry',
+  'groups.subscribe',
+  'groups.unsubscribe',
   'image.attach_bytes',
   'inbox.list',
   'inbox.read',
