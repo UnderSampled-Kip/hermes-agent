@@ -75,7 +75,13 @@ def read_download(service, room_id, params):
     return {**saved.attachment, 'data_base64': base64.b64encode(saved.data).decode('ascii')}
 
 
-def append_user_event(service, *, room_id, event_id, payload, gateway_id, epoch):
+def user_actor(client=None):
+    """The ``message.user`` actor: Desktop's, or a declared non-Desktop client's (a room controller)
+    so members and the log tell the two apart without any text in the message."""
+    return {'kind': 'user', 'id': f'client:{client}' if client else 'desktop'}
+
+
+def append_user_event(service, *, room_id, event_id, payload, gateway_id, epoch, client=None):
     from gateway import hosted_rooms
     manifest = payload.get('attachments', [])
     transitioned = []
@@ -89,7 +95,7 @@ def append_user_event(service, *, room_id, event_id, payload, gateway_id, epoch)
         try:
             return hosted_rooms.append_event(
                 service.store, placement=service.placement, room_id=room_id, event_id=event_id, kind='message.user',
-                actor={'kind': 'user', 'id': 'desktop'}, payload=payload,
+                actor=user_actor(client), payload=payload,
                 authority_gateway_id=gateway_id, authority_epoch=epoch)
         except Exception:
             if transitioned:

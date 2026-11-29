@@ -586,5 +586,6 @@ class GatewayRuntimeAPI:
                                                   'profile_id': grant['profile_id'],
                                                   'instance_id': grant['instance_id'],
                                                   'capabilities': grant['capabilities'], 'native_bootstrap': True,
-                                                  'profile_scope': grant.get('scope', 'profile')},
+                                                  'profile_scope': grant.get('scope', 'profile'),
+                                                  **({'client': grant['client']} if grant.get('client') else {})},
                                 subprotocol=CANONICAL_GATEWAY_PROTOCOL, operator=operator)

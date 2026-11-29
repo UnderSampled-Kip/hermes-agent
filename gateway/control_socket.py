@@ -17,6 +17,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import socket
 import stat
 import sys
@@ -42,6 +43,8 @@ _DEFAULT_CLIENT_TIMEOUT = 2.0
 # refuses the socket, and an inode a previous container left there can be neither stat'ed nor
 # removed from inside (#123761). Not EADDRINUSE: a live sibling must keep failing loudly.
 _SOCKET_UNSUPPORTED_ERRNOS = frozenset({errno.EOPNOTSUPP, errno.ENOTSUP})
+# A ticket's optional ``client`` becomes part of a hosted-room actor id, so it must be a valid one.
+_CLIENT_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
 
 
 def _home_hash(home: Path) -> str:
@@ -392,9 +395,12 @@ class GatewayControlServer:
             raise PermissionError("invalid bootstrap envelope")
         params = request.get("params")
         if (not isinstance(params, dict) or not {"profile_id", "instance_id", "purpose"} <= set(params)
-                or set(params) - {"profile_id", "instance_id", "purpose", "scope", "subject", "restart_wait"}
+                or set(params) - {"profile_id", "instance_id", "purpose", "scope", "subject", "restart_wait", "client"}
                 or params.get("restart_wait", "refuse") != "refuse"):
             raise PermissionError("invalid bootstrap parameters")
+        client = params.get("client")
+        if client is not None and not (isinstance(client, str) and _CLIENT_LABEL_RE.fullmatch(client)):
+            raise PermissionError("invalid bootstrap client")
         if params["instance_id"] != self.ticket_store.instance_id:
             raise PermissionError("stale runtime instance")
         # A verified same-user peer may name the principal it acts for (a standalone dashboard
@@ -410,7 +416,7 @@ class GatewayControlServer:
             raise PermissionError("invalid bootstrap subject")
         ticket = self.ticket_store.mint(profile_id=params["profile_id"], subject=subject,
                                        purpose=params["purpose"], scope=params.get("scope", "profile"),
-                                       refuse_restart_wait="restart_wait" in params)
+                                       refuse_restart_wait="restart_wait" in params, client=client)
         return {"ticket": ticket, "expires_in_seconds": 30,
                 "instance_id": self.ticket_store.instance_id,
                 "profile_id": params["profile_id"], "runtime_protocol": 1}

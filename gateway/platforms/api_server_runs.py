@@ -496,6 +496,14 @@ def _durable_run_status(self, request: web.Request, run_id: str) -> dict[str, An
     return status
 
 
+def _member_instructions(instructions: Any, room_dispatch: Any) -> Any:
+    """A hosted-room member turn always carries the stable room contract as system context."""
+    if room_dispatch is None:
+        return instructions
+    from gateway.hosted_room_discussion import MEMBER_ROOM_CONTRACT
+    return f"{MEMBER_ROOM_CONTRACT}\n\n{instructions}" if instructions else MEMBER_ROOM_CONTRACT
+
+
 def _resolve_conversation_history(
     self, body: dict, raw_input: Any, *, _openai_error
 ) -> tuple[list[dict[str, str]], Any, Any, web.Response | None]:
@@ -876,7 +884,8 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
         self, run_id, q, session_id, gateway_session_key, _declared_selected, user_message,
         conversation_history, session_history_delivery,
         agent_kwargs=dict(
-            ephemeral_system_prompt=instructions, session_id=session_id, gateway_session_key=gateway_session_key,
+            ephemeral_system_prompt=_member_instructions(instructions, room_dispatch),
+            session_id=session_id, gateway_session_key=gateway_session_key,
             route=route, room_dispatch=room_dispatch, room_execution_policy=room_execution_policy,
             **{k: agent_overrides.get(k) for k in ("requested_model", "requested_provider", "model_options", "requested_agent_runtime")}),
         request_profile=_api_server._api_request_profile.get(),

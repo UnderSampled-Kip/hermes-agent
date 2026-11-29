@@ -45,7 +45,12 @@ def _ephemeral_prompt(authority, policy, chat_id, source=None):
         from gateway.config import Platform
         with policy.client_env_scope():
             configured = resolve(Platform.LOCAL, chat_id or '', source=source)
-    return '\n\n'.join(p for p in (configured, policy.skills_prompt) if p) or None
+    # A hosted-room member always starts with the stable room contract in system context.
+    room = None
+    if policy.source == 'bot_room':
+        from gateway.hosted_room_discussion import MEMBER_ROOM_CONTRACT
+        room = MEMBER_ROOM_CONTRACT
+    return '\n\n'.join(p for p in (room, configured, policy.skills_prompt) if p) or None
 
 
 def session_routing(authority, policy):

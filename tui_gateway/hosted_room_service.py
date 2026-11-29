@@ -975,14 +975,14 @@ class HostedRoomService:
         self.runtime.wakeup()
         return room
 
-    def send(self, *, room_id: str, event_id: str, payload: Any) -> dict[str, Any]:
+    def send(self, *, room_id: str, event_id: str, payload: Any, client: str | None = None) -> dict[str, Any]:
         from gateway.session_hosted_attachments import append_user_event
         try:
             normalized = discussion.validate_user_payload(payload)
             gateway_id, epoch = self._owned_authority(room_id)
             event = append_user_event(
                 self, room_id=room_id, event_id=event_id, payload=normalized,
-                gateway_id=gateway_id, epoch=epoch)
+                gateway_id=gateway_id, epoch=epoch, client=client)
         except hosted_rooms.EventConflictError:
             raise  # this event id is already in the room
         except ValueError as exc:

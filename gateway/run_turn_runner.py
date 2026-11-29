@@ -1448,6 +1448,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         combined_ephemeral = self._combined_ephemeral_prompt()
         if policy and policy.skills_prompt:
             combined_ephemeral = "\n\n".join(p for p in (combined_ephemeral, policy.skills_prompt) if p)
+        if policy and policy.source == "bot_room":
+            from gateway.hosted_room_discussion import MEMBER_ROOM_CONTRACT
+            combined_ephemeral = "\n\n".join(p for p in (MEMBER_ROOM_CONTRACT, combined_ephemeral) if p)
         if policy:
             # Rotated .env keys reach this turn's config reads (side tasks read config.yaml), as on the
             # messaging path, where _current_max_iterations() does the same reload; the turn budget

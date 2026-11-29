@@ -97,7 +97,8 @@ async def dispatch_group_control(connection, method, params):
             try:
                 if method in peers.TARGET_METHODS:
                     return peers.dispatch_target(authority, method, supplied)
-                return _group(authority, actor, method, supplied, host_scope=connection.host_scoped)
+                return _group(authority, actor, method, supplied, host_scope=connection.host_scoped,
+                              client=connection.client)
             except AuthorityRefusal:
                 raise
             except HostedRoomError as exc:
@@ -128,7 +129,7 @@ def _store(authority):
     return store
 
 
-def _group(authority, actor, method, params, *, host_scope=False):
+def _group(authority, actor, method, params, *, host_scope=False, client=None):
     from gateway import hosted_rooms as rooms
     from gateway.hosted_room_context import groups_state_result, set_room_context
     if method == 'groups.disband':
@@ -169,7 +170,7 @@ def _group(authority, actor, method, params, *, host_scope=False):
             raise AuthorityRefusal('runtime_coordination_required')
         if not params.get('room_id'):
             raise AuthorityRefusal('invalid_params')
-        return _execution_control(service, method, params)
+        return _execution_control(service, method, params, client)
     if method == 'groups.peer.register':
         if service is None:
             raise AuthorityRefusal('runtime_coordination_required')
@@ -315,12 +316,12 @@ def _revoke_routes_first(service, room_id):
         raise AuthorityRefusal('peer_unreachable') from exc
 
 
-def _execution_control(service, method, params):
+def _execution_control(service, method, params, client=None):
     def send():
         from gateway.hosted_rooms import user_event_id
         event = service.send(room_id=params.get('room_id'),
                              event_id=user_event_id(params.get('event_id')),
-                             payload=params.get('payload'))
+                             payload=params.get('payload'), client=client)
         return {'event': event, 'client_event_id': params.get('event_id'),
                 'accepted': True, 'driver_started': True}
 
