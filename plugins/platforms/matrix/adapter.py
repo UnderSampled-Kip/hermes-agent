@@ -1325,6 +1325,7 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
                     logger.error("Matrix: failed to send to %s after retry: %s", chat_id, retry_exc)
                     return SendResult(success=False, error=str(retry_exc))
         self._note_message(chat_id, last_event_id, (metadata or {}).get("thread_id"), content, self._user_id)
+        self._rtc_note_posted(chat_id, content, last_event_id, turn_text=not (metadata or {}).get("matrix_messages_send"))
         return SendResult(success=True, message_id=last_event_id)
 
     async def _send_room_message(self, chat_id: str, msg_content: dict[str, Any]) -> str:
@@ -1393,10 +1394,14 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
 
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
         if str(message_id).startswith(_RTC_SPOKEN_PREFIX):  # a streamed spoken answer: the voice's, never a Matrix edit
-            voice_request = getattr(self, "_rtc_answer_events", {}).get(message_id) or message_id[len(_RTC_SPOKEN_PREFIX):]
+            voice_request = (getattr(self, "_rtc_answer_events", {}).get(message_id)
+                             or message_id[len(_RTC_SPOKEN_PREFIX):].split("#", 1)[0])
             if self._rtc_note_answer(voice_request, content, message_id=message_id) is None:
                 self._rtc_hold_unspoken(voice_request, content)
             return SendResult(success=True, message_id=message_id)
+        posted_for = self.__dict__.get("_rtc_posted_segments", {}).get(message_id)
+        if posted_for and self._rtc is not None:  # turn text posted during a call, streamed: its segment follows
+            self._rtc.note_reply(posted_for, content, segment=f"posted:{message_id}")
         formatted = self.format_message(content)
         new_content = self._build_text_message_content(formatted)
         msg_content: dict[str, Any] = {"msgtype": "m.text", "body": f"* {formatted}", "m.new_content": new_content}
@@ -1769,9 +1774,13 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         # ffprobe/ffmpeg probing is blocking (subprocess timeouts up to 15s) —
         # run it off the event loop so voice uploads never stall the adapter.
         voice_metadata = await asyncio.to_thread(_matrix_voice_metadata_for_file, p) if is_voice else None
-        return await self._upload_and_send(
+        result = await self._upload_and_send(
             room_id, p.read_bytes(), fname, mimetypes.guess_type(fname)[0] or "application/octet-stream", msgtype,
             caption, reply_to, metadata, is_voice, voice_metadata)
+        if getattr(result, "success", False):
+            kind = {"m.image": "an image", "m.video": "a video", "m.audio": "an audio file"}.get(msgtype, "a file")
+            self._rtc_note_posted(room_id, f"{kind}: {fname}" + (f" ({caption})" if caption else ""), "", turn_text=False)
+        return result
 
     async def _sync_loop(self) -> None:
         client = self._client
@@ -2666,6 +2675,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
 
     async def on_processing_start(self, event: MessageEvent) -> None:
         msg_id, room_id = event.message_id, event.source.chat_id
+        if self._is_spoken_request(event) and room_id:  # what the turn posts to the room is told to the voice
+            self.__dict__.setdefault("_rtc_active_requests", {})[room_id] = msg_id
         if str(msg_id or "").startswith(_RTC_RING_PREFIX) and self._rtc is not None:
             self._rtc.ring_turn_started(room_id)  # Kip has the ring in hand: the pickup waits for him a little longer
         if str(msg_id or "").startswith(_RTC_REQUEST_PREFIX):
@@ -2677,15 +2688,36 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
 
     def _rtc_note_answer(self, request_id: str, content: str, *, message_id: Optional[str] = None) -> Optional[str]:
         """Give a voice request's answer to its live call. Returns the (synthetic) message id standing in for the
-        unposted reply, or None when no live call is waiting for it (the caller then posts it normally)."""
-        if self._rtc is None or not self._rtc.note_reply(request_id, content):
+        unposted reply, or None when no live call is waiting for it (the caller then posts it normally). Each new
+        message is its own segment of the answer (an edit, by its id, replaces it): every text of the turn reaches
+        the voice, in order."""
+        if message_id is None:
+            seq = self.__dict__["_rtc_answer_seq"] = self.__dict__.get("_rtc_answer_seq", 0) + 1
+            message_id = f"{_RTC_SPOKEN_PREFIX}{request_id}#{seq}"
+        if self._rtc is None or not self._rtc.note_reply(request_id, content, segment=message_id):
             return None
-        message_id = message_id or f"{_RTC_SPOKEN_PREFIX}{request_id}"
         events = self.__dict__.setdefault("_rtc_answer_events", {})
         events[message_id] = request_id
         while len(events) > 256:
             events.pop(next(iter(events)))
         return message_id
+
+    def _rtc_note_posted(self, room_id: str, content: str, event_id: str, *, turn_text: bool) -> None:
+        """Something was posted to ``room_id`` while a spoken request's turn runs there (its commentary, a
+        ``matrix_messages`` send, a file): Matrix keeps it as posted, and the call's voice is told, as a structured
+        item of the delegation's result, so it says so out loud. Turn text is also a segment of the answer, in order:
+        text before a tool call is posted on its own (``interim_assistant_callback``), without the request's id."""
+        request_id = self.__dict__.get("_rtc_active_requests", {}).get(room_id)
+        if not request_id or self._rtc is None:
+            return
+        if turn_text and event_id:
+            posted = self.__dict__.setdefault("_rtc_posted_segments", {})
+            posted[event_id] = request_id
+            while len(posted) > 256:
+                posted.pop(next(iter(posted)))
+            self._rtc.note_reply(request_id, content, segment=f"posted:{event_id}")
+        first = next((line.strip() for line in str(content).splitlines() if line.strip()), "")
+        self._rtc.note_texted(request_id, first)
 
     def _rtc_hold_unspoken(self, request_id: str, content: str) -> None:
         """A spoken request's answer no live call is waiting for: kept (latest wins) until its turn finishes. A ring
@@ -2709,6 +2741,9 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             if self._rtc is not None:
                 self._rtc.ring_turn_done(room_id, outcome == ProcessingOutcome.SUCCESS)
         if self._is_spoken_request(event):
+            active = self.__dict__.get("_rtc_active_requests", {})
+            if active.get(room_id) == msg_id:
+                active.pop(room_id, None)
             if self._rtc is not None and msg_id:
                 self._rtc.note_turn_complete(msg_id, outcome == ProcessingOutcome.SUCCESS)
             unspoken = self.__dict__.get("_rtc_unspoken", {}).pop(msg_id, None)

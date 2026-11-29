@@ -22,7 +22,7 @@ class _Rtc:
     def __init__(self, live=True):
         self.live, self.replies, self.done = live, [], []
 
-    def note_reply(self, request_id, text):
+    def note_reply(self, request_id, text, segment=""):
         self.replies.append((request_id, text))
         return self.live
 
@@ -31,6 +31,9 @@ class _Rtc:
 
     def note_turn_complete(self, request_id, ok):
         self.done.append((request_id, ok))
+
+    def note_texted(self, request_id, summary):
+        return self.live
 
 
 def _adapter(live=True):

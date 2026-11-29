@@ -214,7 +214,7 @@ class _RtcRecorder:
     def __init__(self):
         self.replies, self.done = [], []
 
-    def note_reply(self, request_id, text):
+    def note_reply(self, request_id, text, segment=""):
         self.replies.append((request_id, text))
 
     def note_turn_complete(self, request_id, ok):
