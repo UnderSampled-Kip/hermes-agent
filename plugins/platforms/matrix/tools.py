@@ -78,7 +78,58 @@ def matrix_react(args, **kw) -> str:
     return _handle_react({"target": f"matrix:{room_id}", "emoji": emoji, "message_id": message_id}, remove=remove)
 
 
+MATRIX_CALL_SCHEMA = {
+    "name": "matrix_call",
+    "description": (
+        "Start, end or check an Element Call voice call with the person in this Matrix DM. 'start' rings them; they "
+        "answer in their Matrix client and talk to you live. Only for the DM's own authorized person; never call "
+        "anyone unprompted or at an unreasonable hour."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {"action": {"type": "string", "enum": ["start", "hangup", "status"], "description": "Default: status."}},
+        "required": [],
+    },
+}
+
+
+def matrix_call(args, **kw) -> str:
+    """The model never names a room or a callee: both come from the session, and the call service re-checks
+    that the callee is allow-listed and the room is their DM."""
+    import json
+    action = (args.get("action") or "status").strip().lower()
+    if action not in ("start", "hangup", "status"):
+        return tool_error("action must be 'start', 'hangup' or 'status'")
+    if get_session_env("HERMES_SESSION_PLATFORM", "") != "matrix":
+        return tool_error("matrix_call only works in a Matrix conversation.")
+    room_id = get_session_env("HERMES_SESSION_CHAT_ID", "")
+    peer = get_session_env("HERMES_SESSION_USER_ID", "")
+    if not room_id.startswith("!") or not peer.startswith("@"):
+        return tool_error("No Matrix DM is bound to this session.")
+    from gateway.config import Platform
+    from model_tools import _run_async
+    from tools.send_message_tool import _live_adapter
+    _, adapter = _live_adapter(Platform.MATRIX)
+    rtc = getattr(adapter, "_rtc", None) if adapter is not None else None
+    if rtc is None:
+        return tool_error("Matrix calls are not enabled on this gateway (MATRIX_RTC).")
+    from plugins.platforms.matrix.rtc.service import CallError
+    try:
+        if action == "start":
+            result = _run_async(rtc.start_call(room_id, requested_by=peer))
+        elif action == "hangup":
+            result = _run_async(rtc.hangup(room_id, requested_by=peer))
+        else:
+            result = rtc.status(room_id) or {"state": "idle"}
+    except CallError as exc:
+        return tool_error(str(exc))
+    return json.dumps({k: result.get(k) for k in ("state", "direction", "mode", "ended_reason")})
+
+
 def register_tools(ctx) -> None:
     ctx.register_tool(
         name="matrix_react", toolset="matrix_reactions", schema=MATRIX_REACT_SCHEMA, handler=matrix_react,
         check_fn=_matrix_enabled, emoji="\U0001f44d")
+    ctx.register_tool(
+        name="matrix_call", toolset="matrix_calls", schema=MATRIX_CALL_SCHEMA, handler=matrix_call,
+        check_fn=_matrix_enabled, emoji="\U0001f4de")

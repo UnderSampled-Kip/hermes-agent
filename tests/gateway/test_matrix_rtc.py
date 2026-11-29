@@ -198,3 +198,21 @@ async def test_matrix_2_0_key_binds_member_id_and_is_buffered_while_joining():
     good = p.keys_content(room_id=ROOM, user_id=PEER, device_id=PEER_DEV, index=0, key=b"g" * 32, member_id="m-1")
     await svc.on_keys(SimpleNamespace(sender=PEER, sender_key="curve", content=good))
     assert call.remote_keys == {f"{PEER}:{PEER_DEV}": {0: b"g" * 32}}  # kept for the consumer's connect
+
+
+def test_matrix_call_tool_is_bound_to_the_sessions_dm(monkeypatch):
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from plugins.platforms.matrix import tools
+    tokens = set_session_vars(platform="telegram", chat_id="123", user_id="u")
+    try:
+        assert "only works in a Matrix conversation" in tools.matrix_call({"action": "start"})
+    finally:
+        clear_session_vars(tokens)
+    import tools.send_message_tool as smt
+    monkeypatch.setattr(smt, "_live_adapter", lambda platform: (None, SimpleNamespace(_rtc=None)))
+    tokens = set_session_vars(platform="matrix", chat_id=ROOM, user_id=PEER)
+    try:
+        assert "not enabled" in tools.matrix_call({"action": "start"})
+        assert "must be" in tools.matrix_call({"action": "dial", "room": "!other:example.org"})
+    finally:
+        clear_session_vars(tokens)
