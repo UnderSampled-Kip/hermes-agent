@@ -37,27 +37,65 @@ from typing import Any, AsyncIterator, Optional, Protocol
 
 DEFAULT_BACKEND = "phonic"
 
-# provider -> its implementation (None: listed, not implemented), whether a model is a voice agent (its own LLM;
-# Kip is its tool) or a voice model (Kip's delegate front end), the models, and the default model and voice.
+# Voice settings follow Hermes's model-provider pattern. A setting that means the same thing on every provider is one
+# unified key, which each backend maps onto its own native field (as ``agent.reasoning_effort`` is mapped per wire,
+# ``agent/reasoning_effort.py``): ``rtc_voice_backend`` (provider), ``rtc_voice_model``, ``rtc_voice`` and
+# ``rtc_voice_speed``, the ones /voice-model sets. Everything else is provider-specific and passes straight through,
+# as ``providers.<name>.extra_body`` does for model providers: ``rtc_voice_providers.<provider>.extra_session``, merged
+# into the native session config. The choices live in config.yaml; unset means the provider's own default.
+#
+# Per provider, structural facts only: its implementation (None: listed, not code), its models (neither Phonic nor
+# Codex lists them by API: Phonic ``/v1/models`` is 404, Codex's realtime RPCs list voices, not models), the model a
+# session needs to open at all, and:
+#   unified  the unified settings it takes -> its native field (the backend writes it; unset stays unset)
+#   owned    the native fields this design sets: the unified settings' fields, prompt/instructions, our tools, audio
+#            format and the opener mechanics
+# Precedence: an owned field is ours; ``extra_session`` may set anything else; an ``extra_session`` key naming an
+# owned field is refused (``VoiceOptionsError``), never silently overridden either way.
 PROVIDERS: dict[str, dict[str, Any]] = {
     "phonic": {
         "impl": "plugins.platforms.matrix.rtc.phonic:PhonicVoice",
         "models": {"phonic-1.1": "voice agent", "phonic-1": "voice agent"},
-        # The voice and speed of the ``kip`` agent on Alex's Phonic account (read-only), as defaults.
-        "default_model": "phonic-1.1", "default_voice": "stella", "default_speed": 1.2, "options": ("speed",),
+        "default_model": "phonic-1.1",
+        "unified": {"model": "model", "voice": "voice_id", "speed": "audio_speed"},
+        "owned": ("type", "model", "voice_id", "audio_speed", "system_prompt", "input_format", "output_format",
+                  "tools", "generate_welcome_message", "welcome_message", "is_welcome_message_interruptible",
+                  "no_input_poke_sec", "no_input_poke_text", "generate_no_input_poke_text"),
     },
     "gpt-live-direct": {
         "impl": "plugins.platforms.matrix.rtc.gpt_live_direct:DirectGptLive",
         "models": {"gpt-live-1.1-codex": "voice model", "gpt-live-1-codex": "voice model"},
-        "default_model": "gpt-live-1.1-codex", "default_voice": "",  # empty: the ChatGPT account's own voice
+        "default_model": "gpt-live-1.1-codex",
+        "unified": {"model": "model", "voice": "audio.output.voice"},  # no speed field known on the V3 session
+        "owned": ("model", "instructions", "delegation", "initial_items", "audio"),
     },
-    "codex-app-server": {"impl": None, "models": {}, "default_model": "", "default_voice": ""},
+    "codex-app-server": {"impl": None, "models": {}, "default_model": "", "unified": {}, "owned": ()},
 }
 BACKENDS = {name: p["impl"] for name, p in PROVIDERS.items() if p["impl"]}
 
 
 class Unsupported(RuntimeError):
     """The backend has no native field for this concept (never emulated with prose)."""
+
+
+class VoiceOptionsError(ValueError):
+    """An ``extra_session`` key names a session field this design owns, or is not a mapping."""
+
+
+def extra_session(name: str, configured: Any = None) -> dict:
+    """The provider's passthrough as config gives it (a null value: left out), checked: a mapping with no field this
+    design owns."""
+    where = f"rtc_voice_providers.{name}.extra_session"
+    if configured is not None and not isinstance(configured, dict):
+        raise VoiceOptionsError(f"{where} must be a mapping of {name} session fields")
+    merged = dict(configured or {})
+    owned = sorted(set(merged) & set(PROVIDERS[name]["owned"]))
+    if owned:
+        raise VoiceOptionsError(
+            f"{where} sets {', '.join(owned)}, which Hermes owns for {name} calls (model, voice and speed are set "
+            f"with /voice-model or rtc_voice_model / rtc_voice / rtc_voice_speed; the rest is the call design's). "
+            f"Remove {'it' if len(owned) == 1 else 'them'} from {where}.")
+    return {k: v for k, v in merged.items() if v is not None}
 
 
 class VoiceBackend(Protocol):
@@ -90,8 +128,13 @@ def media(name: str) -> str:
     return _impl(name).MEDIA
 
 
-def create(name: str, *, model: str = "", voice: str = "", speed: Optional[float] = None) -> Any:
-    """A new session object of the backend ``name`` (its defaults where not given; options it lacks are not passed)."""
+def create(name: str, *, model: str = "", voice: str = "", speed: Optional[float] = None,
+           extra: Optional[dict] = None) -> Any:
+    """A new session object of the backend ``name``: the unified settings as configured (a model the session needs
+    where none is; anything else unset is left to the provider; a setting it has no field for is left out) and its
+    checked passthrough (``extra``: config's ``extra_session``)."""
     spec = PROVIDERS[name]
-    options = {"speed": speed or spec["default_speed"]} if "speed" in spec.get("options", ()) else {}
-    return _impl(name)(model=model or spec["default_model"], voice=voice or spec["default_voice"], **options)
+    kwargs = {"model": model or spec["default_model"], "voice": voice, "extra_session": extra_session(name, extra)}
+    if "speed" in spec["unified"]:
+        kwargs["speed"] = speed
+    return _impl(name)(**kwargs)

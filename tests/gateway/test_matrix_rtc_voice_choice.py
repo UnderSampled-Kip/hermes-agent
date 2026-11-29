@@ -1,6 +1,10 @@
-"""``/voice-model``: the Matrix plugin's own command for the call voice (provider → model → voice), saved to config.yaml
-the way /model saves its choice and read fresh at each call. Phonic is the default (newest model, the voice and speed
-of Alex's Phonic ``kip`` agent). Upstream ``/voice`` is untouched."""
+"""``/voice-model``: the Matrix plugin's own command for the call voice, in ``/model``'s format
+(``/voice-model [model|reset] [--provider name] [--voice name] [--speed x] [--global|--session] [--refresh]``):
+this session's choice by default, ``--global`` saved to config.yaml, read fresh at each call. Model, voice and speed
+are unified settings each provider maps onto its own fields; the rest passes through
+(``rtc_voice_providers.<provider>.extra_session``), as model providers' ``extra_body`` does. The choices live in
+config.yaml: unset means the provider's own default (only the model a session needs falls back to the provider's
+first). Voice lists come from the providers' APIs through /model's catalog cache. Upstream ``/voice`` is untouched."""
 
 from types import SimpleNamespace
 
@@ -20,7 +24,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
     for name in ("MATRIX_RTC_VOICE_BACKEND", "MATRIX_RTC_VOICE_MODEL", "MATRIX_RTC_VOICE", "MATRIX_RTC_VOICE_SPEED"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(V, "voices", lambda provider: {"phonic": PHONIC_VOICES, "gpt-live-direct": GPT_VOICES}.get(provider, []))
+    monkeypatch.setattr(V, "voices", lambda provider, refresh=False: {"phonic": PHONIC_VOICES,
+                                                                       "gpt-live-direct": GPT_VOICES}.get(provider, []))
     return tmp_path
 
 
@@ -29,29 +34,67 @@ def _saved(home):
     return read_user_config_raw(home / "config.yaml")["platforms"]["matrix"]["extra"]
 
 
-def test_the_default_is_phonic_with_the_kip_agents_voice_and_speed(home):
-    assert V.settings() == {"provider": "phonic", "model": "phonic-1.1", "voice": "stella", "speed": 1.2}
+@pytest.fixture(autouse=True)
+def _no_session_choices(monkeypatch):
+    monkeypatch.setattr(V, "_session_choices", {})
 
 
-def test_a_typed_choice_is_saved_and_the_next_call_reads_it_without_a_restart(home):
-    reply = V.apply("phonic", "phonic-1", "sabrina", "1.1")
-    assert "phonic phonic-1 (voice agent), voice sabrina, speed 1.1" in reply
-    assert _saved(home) == {"rtc": True, "rtc_voice_backend": "phonic", "rtc_voice_model": "phonic-1", "rtc_voice": "sabrina",
-                            "rtc_voice_speed": 1.1}
-    assert V.settings() == {"provider": "phonic", "model": "phonic-1", "voice": "sabrina", "speed": 1.1}
-    from plugins.platforms.matrix.rtc.service import MatrixRTCService, RTCConfig
+def _service_backend(session_key=""):
+    from plugins.platforms.matrix.rtc.service import Call, MatrixRTCService, RTCConfig
     svc = MatrixRTCService(SimpleNamespace(), RTCConfig(enabled=True))
-    backend = svc._voice_backend()  # the service reads the choice at call time
-    assert (backend.model, backend.voice, backend.speed) == ("phonic-1", "sabrina", 1.1) and svc._voice_media() == "pcm"
+    call = Call(room_id="!r", controller="@s:x", direction="incoming")
+    call.voice_choice = V.settings(session_key=session_key)  # what ``_voice_choice`` reads for the room at call start
+    return svc._voice_backend(call), svc._voice_media(call)
+
+
+def test_unset_settings_are_left_to_the_provider_and_config_sets_them(home):
+    assert V.settings() == {"provider": "phonic", "model": "phonic-1.1", "voice": "", "speed": None,
+                            "extra_session": None}
+    backend, media = _service_backend()
+    assert media == "pcm" and (backend.model, backend.voice, backend.speed, backend.extra_session) == (
+        "phonic-1.1", "", None, {})
+    from hermes_cli.config import atomic_config_write
+    atomic_config_write(home / "config.yaml", {"platforms": {"matrix": {"extra": {  # Alex's choices, as config
+        "rtc": True, "rtc_voice_backend": "phonic", "rtc_voice_model": "phonic-1.1", "rtc_voice": "stella",
+        "rtc_voice_speed": 1.2, "rtc_voice_providers": {"phonic": {"extra_session": {
+            "turn_taking": "relaxed", "min_words_to_interrupt": 2, "enable_assistant_backchannel": True,
+            "assistant_backchannel_aggressiveness": 0.1}}}}}}})
+    backend, _ = _service_backend()
+    assert (backend.model, backend.voice, backend.speed) == ("phonic-1.1", "stella", 1.2)
+    assert backend.extra_session == {"turn_taking": "relaxed", "min_words_to_interrupt": 2,
+                                     "enable_assistant_backchannel": True, "assistant_backchannel_aggressiveness": 0.1}
+
+
+def test_a_choice_is_this_sessions_by_default_and_global_saves_it(home):
+    before = (home / "config.yaml").read_text()
+    reply = V.command("phonic-1 --voice sabrina --speed 1.1", session_key="room-a")
+    assert "phonic phonic-1 (voice agent), voice sabrina, speed 1.1" in reply and "--global" in reply
+    assert (home / "config.yaml").read_text() == before  # session scope: nothing saved
+    assert V.settings(session_key="room-a")["voice"] == "sabrina" and V.settings(session_key="room-b")["voice"] == ""
+    backend, _ = _service_backend("room-a")
+    assert (backend.model, backend.voice, backend.speed) == ("phonic-1", "sabrina", 1.1)
+    assert "back to phonic phonic-1.1, voice the provider's default" in V.command("reset", session_key="room-a")
+    assert "Saved to config" in V.command("phonic-1 --voice grant --speed 1.1 --global", session_key="room-a")
+    assert _saved(home) == {"rtc": True, "rtc_voice_backend": "phonic", "rtc_voice_model": "phonic-1",
+                            "rtc_voice": "grant", "rtc_voice_speed": 1.1}
+    assert V.settings(session_key="room-b")["voice"] == "grant"  # every session's calls, from the next call
+
+
+def test_the_command_uses_models_parser_and_its_errors(home):
+    assert V.command("--provider gpt-live-direct --voice maple", session_key="s").startswith(
+        "Calls now use gpt-live-direct gpt-live-1.1-codex")
+    assert V.settings(session_key="s")["speed"] is None  # GPT-Live takes no speed
+    for bad in ("phonic-1 --once", "phonic-1 --reasoning high", "reset --voice grant", "--voice", "phonic-1 --speed"):
+        assert "Usage: /voice-model" in V.command(bad, session_key="s"), bad
+    assert "has no model `phonic stella`" in V.command("phonic stella", session_key="s")  # the positional form is gone
 
 
 def test_gpt_live_takes_a_per_session_voice_or_the_accounts(home):
-    assert "voice maple" in V.apply("gpt-live-direct", "gpt-live-1.1-codex", "maple")
+    assert "voice maple" in V.apply("gpt-live-direct", "gpt-live-1.1-codex", "maple", persist=True)
     assert _saved(home)["rtc_voice"] == "maple"
-    from plugins.platforms.matrix.rtc.service import MatrixRTCService, RTCConfig
-    backend = MatrixRTCService(SimpleNamespace(), RTCConfig(enabled=True))._voice_backend()
-    assert backend.voice == "maple" and not hasattr(backend, "speed")
-    assert "the ChatGPT account's voice" in V.apply("gpt-live-direct", "gpt-live-1.1-codex", "account")
+    backend, media = _service_backend()
+    assert media == "webrtc" and backend.voice == "maple" and backend.extra_session == {} and not hasattr(backend, "speed")
+    assert "the ChatGPT account's voice" in V.apply("gpt-live-direct", "gpt-live-1.1-codex", "account", persist=True)
     assert _saved(home)["rtc_voice"] == ""
     assert V.apply("gpt-live-direct", "gpt-live-1.1-codex", "maple", "1.2") == "`gpt-live-direct` has no speed setting."
 
@@ -60,8 +103,31 @@ def test_unknown_or_unavailable_choices_change_nothing(home):
     before = (home / "config.yaml").read_text()
     for args in (("talk",), ("codex-app-server",), ("phonic", "phonic-9"), ("phonic", "phonic-1.1", "nobody"),
                  ("phonic", "phonic-1.1", "stella", "3")):
-        assert V.apply(*args).startswith(("Unknown", "`", "Speed"))
-    assert (home / "config.yaml").read_text() == before
+        assert V.apply(*args, persist=True).startswith(("Unknown", "`", "Speed"))
+    assert (home / "config.yaml").read_text() == before and V._session_choices == {}
+
+
+def test_extra_session_passes_through_as_configured(home):
+    from hermes_cli.config import atomic_config_write
+    atomic_config_write(home / "config.yaml", {"platforms": {"matrix": {"extra": {"rtc": True, "rtc_voice_providers": {
+        "phonic": {"extra_session": {"min_words_to_interrupt": 4, "turn_taking": None, "vad_threshold": 0.6}}}}}}})
+    backend, _ = _service_backend()
+    assert backend.extra_session == {"min_words_to_interrupt": 4, "vad_threshold": 0.6}  # null: the provider's default
+
+
+def test_extra_session_naming_a_field_we_own_is_refused_with_a_clear_error(home):
+    from hermes_cli.config import atomic_config_write
+    from plugins.platforms.matrix.rtc import voice_backend
+    atomic_config_write(home / "config.yaml", {"platforms": {"matrix": {"extra": {"rtc": True, "rtc_voice_providers": {
+        "phonic": {"extra_session": {"audio_speed": 1.4, "system_prompt": "x"}}}}}}})
+    with pytest.raises(voice_backend.VoiceOptionsError, match="audio_speed, system_prompt, which Hermes owns"):
+        _service_backend()
+    reply = V.command("--speed 1.3", session_key="s")  # /voice-model says so too, and changes nothing
+    assert "rtc_voice_providers.phonic.extra_session sets audio_speed" in reply and V._session_choices == {}
+    with pytest.raises(voice_backend.VoiceOptionsError, match="must be a mapping"):
+        voice_backend.extra_session("gpt-live-direct", ["audio"])
+    with pytest.raises(voice_backend.VoiceOptionsError, match="audio"):
+        voice_backend.extra_session("gpt-live-direct", {"audio": {"output": {"speed": 1.2}}})
 
 
 def test_the_pickers_ask_provider_model_voice(home):
@@ -72,11 +138,11 @@ def test_the_pickers_ask_provider_model_voice(home):
         asked.append((question, labels))
         return next(answers)
     with bind_asker(asker):
-        reply = V.command("")
+        reply = V.command("", session_key="s")
     assert [labels for _, labels in asked] == [["phonic", "gpt-live-direct", "codex-app-server (later)"],
                                                ["phonic-1.1 (voice agent)", "phonic-1 (voice agent)"],
                                                ["Stella", "Sabrina", "Grant"]]
-    assert "voice grant" in reply and _saved(home)["rtc_voice"] == "grant"
+    assert "voice grant" in reply and V.settings(session_key="s")["voice"] == "grant"
 
 
 def test_the_matrix_plugin_registers_voice_model_beside_an_untouched_voice():
@@ -111,7 +177,8 @@ async def test_a_matrix_style_chat_runs_the_hyphenated_command_and_answers_its_p
         await async_wait_until(lambda: any(cue in s for s in adapter.sent), timeout=10)
         await adapter.handle_message(event(answer))
     await async_wait_until(lambda: any(s.startswith("Calls now use") for s in adapter.sent), timeout=10)
-    assert _saved(home)["rtc_voice_model"] == "phonic-1" and _saved(home)["rtc_voice"] == "grant"
+    assert [(c["model"], c["voice"]) for c in V._session_choices.values()] == [("phonic-1", "grant")]
+    assert "rtc_voice" not in _saved(home)  # the chat's session, not config
 
 
 def test_the_cli_runs_the_hyphenated_plugin_command(home, monkeypatch):
@@ -122,15 +189,44 @@ def test_the_cli_runs_the_hyphenated_plugin_command(home, monkeypatch):
     monkeypatch.setattr(plugins_mod, "get_plugin_command_handler", lambda name: V.command if name == "voice-model" else None)
     monkeypatch.setattr(cli_mod, "_cprint", lambda text: printed.append(text))
     fake = SimpleNamespace(session_id="s", _clarify_callback=lambda questions: {})
-    cli_mod.HermesCLI._run_plugin_slash_command(fake, "/voice-model", "phonic phonic-1.1 sabrina")
+    cli_mod.HermesCLI._run_plugin_slash_command(fake, "/voice-model", "phonic-1.1 --voice sabrina --global")
     assert printed and "voice sabrina" in printed[0] and _saved(home)["rtc_voice"] == "sabrina"
 
 
 def test_the_voice_is_kip_knows_what_it_can_do_and_responds_to_texts():
     from plugins.platforms.matrix.rtc.service import MatrixRTCService, RTCConfig
     text = MatrixRTCService(SimpleNamespace(), RTCConfig(enabled=True))._voice_instructions()
-    assert text.startswith("You are Kip") and "never someone else" in text
+    assert text.startswith("You are Kip") and "say it in the first person" in text and "'I'll check'" in text
+    assert "One sec, I'll check" in text and "tell the caller right away, without waiting to be asked" in text
+    assert "clear go-ahead ('sure'" in text and "To hang up, hand it to ask_kip at once" in text
+    assert "Never put it on something else: no 'my tools picked'" in text
     for able in ("hang up this call", "search the web", "send texts", "mark them read", "look at this machine",
                  "memory and past work"):
         assert able in text, able
     assert "Do not read it out or restate" in text
+
+
+def test_voice_lists_go_through_models_catalog_cache_with_refresh_and_offline_fallback(monkeypatch):
+    """The provider's voice list is fetched once, served from /model's disk cache, re-fetched on --refresh, and kept
+    when the provider cannot be reached."""
+    from plugins.platforms.matrix.rtc import phonic
+    real = V
+    answers = [["stella", "sabrina"], ["stella", "sabrina", "grant"], []]
+    fetched = []
+
+    def fetch():
+        fetched.append(1)
+        return answers[len(fetched) - 1]
+    monkeypatch.setattr(phonic, "voice_catalog", lambda: ("https://phonic.test/v1/voices", "key-a", fetch))
+    assert [v["id"] for v in real.voices("phonic")] == ["stella", "sabrina"]
+    assert [v["id"] for v in real.voices("phonic")] == ["stella", "sabrina"] and len(fetched) == 1  # cached
+    assert [v["id"] for v in real.voices("phonic", refresh=True)] == ["stella", "sabrina", "grant"]
+    assert [v["id"] for v in real.voices("phonic", refresh=True)] == ["stella", "sabrina", "grant"]  # offline: kept
+
+
+def test_gpt_live_voices_start_with_the_accounts_and_fall_back_to_codexs_list(monkeypatch):
+    from plugins.platforms.matrix.rtc import gpt_live_direct
+    real = V
+    monkeypatch.setattr(gpt_live_direct, "voice_catalog", lambda: ("https://chatgpt.test/voices", "tok", lambda: []))
+    ids = [v["id"] for v in real.voices("gpt-live-direct")]
+    assert ids[0] == "account" and ids[1:] == list(gpt_live_direct.V3_VOICES)

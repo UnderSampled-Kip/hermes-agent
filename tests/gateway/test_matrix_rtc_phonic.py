@@ -55,6 +55,10 @@ class _WS:
         return [m for m in self.sent if m["type"] == kind]
 
 
+async def _async(value):
+    return value
+
+
 def _voice(ws, **kw):
     headers = {}
 
@@ -67,14 +71,16 @@ def _voice(ws, **kw):
 @pytest.mark.asyncio
 async def test_the_conversation_starts_with_the_brief_and_kip_as_a_tool():
     ws = _WS([{"type": "ready_to_start_conversation"}])
-    voice, headers = _voice(ws, model="phonic-1.1", voice="stella", speed=1.2)
+    voice, headers = _voice(ws, model="phonic-1.1", voice="stella", speed=1.2, extra_session={"vad_threshold": 0.6})
     assert await voice.open("Persona.", memory="Disk is 212 GB free.", opening="Hi, about the disk.") == ""
     assert headers == {"Authorization": f"Bearer {KEY}", "url": "wss://api.phonic.ai/v1/sts/ws"}
     config = ws.sent[0]
     assert config["type"] == "config" and (config["model"], config["voice_id"]) == ("phonic-1.1", "stella")
     assert config["system_prompt"] == "Persona.\n\nDisk is 212 GB free.\n\nsuggested opening: Hi, about the disk."
     assert (config["input_format"], config["output_format"]) == ("pcm_24000", "pcm_24000")
-    assert config["audio_speed"] == 1.2 and config["max_conversation_duration_sec"] == 7200
+    # The unified speed is Phonic's audio_speed; the passthrough goes in as given; nothing else is set by us, so
+    # Phonic applies its own defaults (its 2 h cap among them).
+    assert config["audio_speed"] == 1.2 and config["vad_threshold"] == 0.6 and "max_conversation_duration_sec" not in config
     # With a suggested opening the model writes its own welcome; mid-call silence gets one long, model-written poke.
     assert config["generate_welcome_message"] is True
     assert config["no_input_poke_sec"] == P.MIDCALL_POKE_S == 45 and config["generate_no_input_poke_text"] is True
@@ -207,7 +213,7 @@ async def test_the_service_relays_pcm_and_ends_on_the_backends_reason():
     svc = MatrixRTCService(SimpleNamespace(), RTCConfig(enabled=True))
     svc._direct_factory = lambda: voice
     svc._direct_factory.MEDIA = "pcm"
-    assert svc._voice_media() == "pcm"
+    assert svc._voice_media(None) == "pcm"
     call = svc.calls["!r"] = Call(room_id="!r", controller="@s:x", direction="incoming", state="active", voice="on")
 
     async def send_consumer(c, message):
@@ -237,15 +243,18 @@ async def test_the_service_relays_pcm_and_ends_on_the_backends_reason():
 
 
 @pytest.mark.asyncio
-async def test_interruption_matches_the_kip_agent_and_ask_kip_is_the_voices_own_reach():
+async def test_unset_settings_are_phonics_own_defaults_and_ask_kip_is_the_voices_own_doing():
+    from plugins.platforms.matrix.rtc import voice_backend
     ws = _WS([{"type": "ready_to_start_conversation"}])
-    voice, _ = _voice(ws)
+    voice = voice_backend.create("phonic")  # nothing configured: only the model a session needs
+    voice._connect, voice._api_key = (lambda url, h: _async(ws)), (lambda: KEY)
     await voice.open("Persona.")
     config = ws.sent[0]
-    assert (config["turn_taking"], config["min_words_to_interrupt"], config["enable_assistant_backchannel"],
-            config["assistant_backchannel_aggressiveness"]) == ("standard", 3, True, 0.1)
+    assert config["model"] == "phonic-1.1"
+    assert not {"voice_id", "audio_speed", "turn_taking", "min_words_to_interrupt", "enable_assistant_backchannel",
+                "assistant_backchannel_aggressiveness", "max_conversation_duration_sec"} & set(config)
     description = config["tools"][0]["tool_schema"]["function"]["description"]
-    assert description.startswith("Your own deeper memory and tools") and "Kip" not in description
+    assert description.startswith("Do it yourself") and "in the first person" in description and "Kip" not in description
     await voice.close()
 
 
@@ -283,4 +292,41 @@ async def test_a_text_wakes_the_voice_at_the_next_gap_never_mid_utterance():
     await asyncio.sleep(0.1)
     assert len(ws.of("generate_reply")) == 2  # waits for the tail
     await seen(lambda: len(ws.of("generate_reply")) == 3)
+    await voice.close()
+
+
+@pytest.mark.asyncio
+async def test_a_result_phonic_does_not_voice_is_asked_for_and_one_it_voices_is_left_alone(monkeypatch):
+    """The 2026-11-25 call: three ``ask_kip`` results sat unspoken until the caller spoke. Phonic voices a result on
+    its own (measured 0.24-0.66 s); one it has not started voicing after ``RESULT_GRACE_S`` is asked for, once."""
+    from tests.waiting import async_wait_until
+    monkeypatch.setattr(P, "RESULT_GRACE_S", 0.3)
+    ws = _WS([{"type": "ready_to_start_conversation"}])
+    voice, _ = _voice(ws)
+    await voice.open("Persona.")
+    await voice.commentary("call-1", "Seventeen times twenty-three is 391.")
+    ws.feed({"type": "assistant_started_speaking"})  # Phonic voices it on its own
+    await async_wait_until(lambda: voice._result_due == 0.0, timeout=5)
+    await voice.commentary("call-2", "I've sent it.")  # this one Phonic leaves unspoken
+    await async_wait_until(lambda: ws.of("generate_reply"), timeout=5)
+    assert ws.of("generate_reply") == [{"type": "generate_reply"}]  # once, bare: the result is already in its context
+    assert ws.of("tool_call_output")[0] == {"type": "tool_call_output", "tool_call_id": "call-1",
+                                            "output": "Seventeen times twenty-three is 391."}
+    await voice.close()
+
+
+@pytest.mark.asyncio
+async def test_a_result_is_not_asked_for_while_the_caller_is_saying_words(monkeypatch):
+    from tests.waiting import async_wait_until
+    monkeypatch.setattr(P, "RESULT_GRACE_S", 0.2)
+    ws = _WS([{"type": "ready_to_start_conversation"}])
+    voice, _ = _voice(ws)
+    await voice.open("Persona.")
+    await voice.commentary("call-1", "Done.")
+    for word in ("wait", "one", "more", "thing"):  # the caller talks past the grace: Phonic answers after him
+        ws.feed({"type": "input_text", "text": word})
+        await async_wait_until(lambda w=word: voice._heard and voice._heard[-1] == w, timeout=5)
+        await async_wait_until(lambda: __import__("time").monotonic() - voice._words_heard >= 0.15, timeout=5)
+    assert not ws.of("generate_reply")
+    await async_wait_until(lambda: ws.of("generate_reply"), timeout=5)  # he stopped and nothing came: asked for
     await voice.close()

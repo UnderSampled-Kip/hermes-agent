@@ -1,9 +1,10 @@
-"""A spoken request's answer is the voice's only; it is never posted to Matrix.
+"""A spoken request's answer is the voice's while its call waits for it.
 
 The voice turn's answer (anchored to its rtc- request id) reaches the voice model only, as the request-correlated
-delegation result, while that request is live on a call. If the call is gone it is dropped (it stays in the room
-session's history), never mirrored into the room. Typed-chat replies, approval cards and other notices have no
-anchor and are posted exactly as before. A spoken turn carries no note: its origin is ``MessageType.VOICE``.
+delegation result, while that request is live on a call. If the call ended during the turn (2026-11-25: Kip hung up
+inside the turn and his wrap-up went nowhere), the turn's last answer is posted to the room when the turn finishes,
+once, never its interim lines. Typed-chat replies, approval cards and other notices have no anchor and are posted
+exactly as before. A spoken turn carries no note: its origin is ``MessageType.VOICE``.
 """
 
 import pytest
@@ -74,11 +75,25 @@ async def test_a_streamed_voice_answer_is_followed_without_posting_or_editing_ma
 
 
 @pytest.mark.asyncio
-async def test_an_answer_whose_call_is_gone_is_not_mirrored_into_the_room():
+async def test_a_turn_whose_call_ended_posts_its_final_answer_to_the_room_when_it_finishes():
     adapter, posted, edited = _adapter(live=False)
-    first = await adapter.send(ROOM, "You have a dentist appointment at three.", reply_to="rtc-1")
-    await adapter.edit_message(ROOM, first.message_id, "You have a dentist appointment at three.", finalize=True)
-    assert first.success and posted == [] and edited == []
+    first = await adapter.send(ROOM, "Hanging up.", reply_to="rtc-1")
+    await adapter.edit_message(ROOM, first.message_id, "Hung up. Every test passed.", finalize=True)
+    assert first.success and posted == [] and edited == []  # nothing mid-turn
+    await adapter.on_processing_complete(_voice_event(), ProcessingOutcome.SUCCESS)
+    assert posted == [(ROOM, "Hung up. Every test passed.")]  # the final, once, as an ordinary message
+    await adapter.on_processing_complete(_voice_event(), ProcessingOutcome.SUCCESS)
+    assert len(posted) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_ring_turns_answer_is_never_posted():
+    adapter, posted, _ = _adapter(live=False)
+    await adapter.send(ROOM, "I've answered your call.", reply_to="rtc-ring-" + ROOM)
+    ring = MessageEvent(text="call:ringing", source=_voice_event().source, message_id="rtc-ring-" + ROOM)
+    adapter._rtc.ring_turn_done = lambda room, ok: None
+    await adapter.on_processing_complete(ring, ProcessingOutcome.SUCCESS)
+    assert posted == []
 
 
 @pytest.mark.asyncio
