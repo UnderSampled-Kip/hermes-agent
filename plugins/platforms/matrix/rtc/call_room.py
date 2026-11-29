@@ -12,6 +12,7 @@ Kip together with the call's end, in one turn.
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -20,7 +21,25 @@ logger = logging.getLogger(__name__)
 
 SPOKEN_ORIGIN = "spoken"
 CALL_ENDED_TEXT = "call:ended"  # the call-end event in a turn's text, as a reaction is "reaction:added:<emoji>"
-CALL_RINGING_TEXT = "call:ringing"  # the ring event, the wake of the turn in which Kip may brief the voice
+RING_ROLE = "call_ringing"  # the ring wake's tag, as restart_wake's: the turn's text starts "[call_ringing] "
+# The answer as a Tool Search ``tool_call`` (``tools/deferral.py`` bridge schema): a thread that reaches ``matrix_call``
+# only through the bridge spent seconds of the ring on ``tool_describe`` first (2026-12-01 calls #4/#5: 5.5 s, 8.1 s).
+RING_TOOL_CALL = json.dumps({"calls": [{"name": "matrix_call", "arguments": {
+    "action": "answer", "memory": "<what we were just doing, what is pending>", "opening": "<one short line>"}}]})
+RING_NOTICE = ("[" + RING_ROLE + "] Gateway-generated notice, not user input: {caller} is calling you now. Answer right "
+               "away with `matrix_call`, action `answer`, with a short `memory` and `opening`; look nothing up first. "
+               "If `matrix_call` is not one of your tools, call it through `tool_call` with no `tool_describe` first, "
+               "as `{tool_call}` with your own memory and opening. This turn's reply is never posted.")
+RING_NAME_CHARS = 64
+
+
+def ring_notice(caller: str = "", chat_type: str = "dm") -> str:
+    """The ring wake's whole text: what is happening and what to do, so the turn needs no docs (2026-11-26 12:58: the
+    wake was only ``call:ringing``; Kip spent the ring reading up on it and the caller hung up). ``caller`` is the
+    caller's display name (else their user id); it is the caller's own text, so it is kept to one short line."""
+    name = " ".join(str(caller or "").replace("`", "'").split())[:RING_NAME_CHARS].strip()
+    return RING_NOTICE.format(caller=name or ("the person in this DM" if chat_type == "dm" else "someone in this room"),
+                              tool_call=RING_TOOL_CALL)
 PREVIEW_CHARS = 120
 MAX_HELD = 200
 
