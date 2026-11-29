@@ -84,7 +84,7 @@ def text_item(event: Any, inline_chars: int = INLINE_CHARS) -> dict[str, Any]:
 def text_content(item: dict[str, Any]) -> str:
     """How the voice is given a message that arrived during the call: the one place its shape is decided (tailor here).
     Structured data only; how to respond is the voice's standing instructions. A short text is whole; anything else
-    is a notification the voice can respond to and hand to ask_kip to open."""
+    is a notification the voice can respond to and open with dig_in."""
     import json
     sender = item.get("name") or item.get("sender") or ""
     if item.get("kind") == "text":
@@ -163,7 +163,7 @@ class CallRooms:
         return item
 
     async def open_for_kip(self, room_id: str, call_id: str, group: bool = False) -> list[Any]:
-        """The voice handed over to Kip (``ask_kip``): the messages it only had notifications for are opened for him,
+        """The voice handed over to Kip (``dig_in``): the messages it only had notifications for are opened for him,
         in full, on this turn. A long text becomes a row of the call (the sender's words, ``origin: text``) before the
         turn; media rides on the turn's own event (the caller returns their events). All of them are read now."""
         opened = [h for h in self._room(room_id).held if not h.read and not h.whole]

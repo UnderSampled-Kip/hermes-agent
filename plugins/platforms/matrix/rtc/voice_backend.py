@@ -7,10 +7,16 @@ as transcripts. The consumer process carries the call's media only.
   MEDIA                                       "webrtc": the consumer's WebRTC peer talks to the model directly and the
                                               backend answers its SDP offer; "pcm": the backend holds the model's audio
                                               socket and the consumer relays the call's PCM through the gateway.
-  open(instructions, memory, opening, offer)  start the session. ``instructions``: the voice model's session
-                                              instructions (persona, voice style, standing rules). ``memory`` and
+  open(instructions, memory, opening, offer, welcome)
+                                              start the session. ``instructions``: the voice model's session
+                                              instructions: Hermes's session-start assembly for the ``voice``
+                                              platform (``agent.system_prompt.build_spoken_system_prompt``:
+                                              SOUL, memory, user profile, the voice hint). ``memory`` and
                                               ``opening``: Kip's call-start brief, as startup data (``startup_text``).
-                                              Returns the SDP answer ("" for a pcm backend).
+                                              ``welcome``: the call starts without Kip's brief (it failed or timed
+                                              out), so the voice greets on its own (Phonic: its model-written
+                                              welcome; GPT-Live opens by its instructions). Returns the SDP answer
+                                              ("" for a pcm backend).
   events()                                    {"type": "transcript", "role", "text", "id"}, {"type": "delegation",
                                               "id", "text"}, {"type": "audio", "pcm"} (pcm backends), {"type": "error",
                                               "message"}, {"type": "closed", "reason"?}.
@@ -100,7 +106,8 @@ def extra_session(name: str, configured: Any = None) -> dict:
 
 class VoiceBackend(Protocol):
     MEDIA: str
-    async def open(self, instructions: str, memory: str = "", opening: str = "", offer_sdp: str = "") -> str: ...
+    async def open(self, instructions: str, memory: str = "", opening: str = "", offer_sdp: str = "",
+                   welcome: bool = False) -> str: ...
     def events(self) -> AsyncIterator[dict]: ...
     async def commentary(self, delegation_id: str, text: str) -> None: ...
     async def thinking(self, text: str, delegation_id: Optional[str] = None) -> None: ...
@@ -109,12 +116,15 @@ class VoiceBackend(Protocol):
     async def close(self) -> None: ...
 
 
-def startup_text(memory: str, opening: str) -> str:
-    """Kip's brief as the voice's startup data: his memory as he wrote it, then the opening as a labelled field.
-    Shaped here only, for every backend."""
+def startup_text(memory: str, opening: str, missing: bool = False) -> str:
+    """Kip's brief as the voice's startup data: his memory as he wrote it, then the opening as a labelled field, and
+    ``brief: missing`` when the brief did not come (it failed or timed out), which the voice hint acts on. Shaped
+    here only, for every backend."""
     parts = [memory.strip()] if memory and memory.strip() else []
     if opening and opening.strip():
         parts.append(f"suggested opening: {opening.strip()}")
+    if missing:
+        parts.append("brief: missing")
     return "\n\n".join(parts)
 
 

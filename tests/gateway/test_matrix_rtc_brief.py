@@ -20,7 +20,7 @@ from tests.gateway.test_matrix_rtc import PEER, PEER_DEV, ROOM, _end_tasks, _mem
 from tests.gateway.test_matrix_rtc_autoanswer import _RoomHost, _svc
 from tests.gateway.test_matrix_rtc_handoff import FakeVoice
 from tests.waiting import async_wait_until
-from plugins.platforms.matrix.rtc.service import CALL_START_RULE
+from agent.prompt_builder import PLATFORM_HINTS
 
 MEMORY = "Earlier today Alex asked about the disk; it has 212 GB free."
 OPENING = "Hi Alex, the disk has room."
@@ -106,6 +106,10 @@ async def test_a_late_brief_finds_nothing_waiting():
     await svc.on_member_event(_member_evt(PEER, PEER_DEV))
     await async_wait_until(lambda: ROOM in svc.calls, timeout=5)
     assert not svc.brief_answer(ROOM, MEMORY, OPENING) and svc.calls[ROOM].brief == "timeout"
+    call = svc.calls[ROOM]
+    call.state, svc._direct_factory = "active", FakeVoice
+    await svc._direct_open(call, call.consumer, "v=0 offer")
+    assert call.direct.welcome is True and (call.direct.memory, call.direct.opening) == ("", "")  # greets on its own
     _end_tasks(svc)
 
 
@@ -118,7 +122,8 @@ async def test_an_outgoing_call_carries_the_brief_of_kips_start():
     svc._direct_factory = FakeVoice
     await svc._direct_open(call, call.consumer, "v=0 offer")
     assert (call.direct.memory, call.direct.opening) == (MEMORY, OPENING)
-    assert CALL_START_RULE in call.direct.instructions  # the standing rule: open if quiet, else answer naturally
+    assert PLATFORM_HINTS["voice"] in call.direct.instructions  # Hermes's assembly for the voice platform
+    assert call.direct.welcome is False  # briefed: the opening is Kip's
     _end_tasks(svc)
 
 
@@ -169,5 +174,6 @@ def test_the_tool_schema_carries_the_brief_and_no_prose_of_ours_reaches_the_voic
     from plugins.platforms.matrix.rtc.voice_backend import startup_text
     assert startup_text(MEMORY, OPENING) == f"{MEMORY}\n\nsuggested opening: {OPENING}"
     assert startup_text("", "") == "" and startup_text("", OPENING) == f"suggested opening: {OPENING}"
+    assert startup_text("", "", missing=True) == "brief: missing"  # the fact the voice hint greets on
     assert d.session_json("Base.", startup_text(MEMORY, OPENING))["initial_items"] == [
         {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": startup_text(MEMORY, OPENING)}]}]

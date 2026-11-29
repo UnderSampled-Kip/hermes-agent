@@ -41,8 +41,9 @@ class FakeVoice:
 
     MEDIA = "webrtc"
 
-    async def open(self, instructions, memory="", opening="", offer_sdp=""):
+    async def open(self, instructions, memory="", opening="", offer_sdp="", welcome=False):
         self.instructions, self.memory, self.opening, self.offer = instructions, memory, opening, offer_sdp
+        self.welcome = welcome
         return "v=0 answer"
 
     async def send_audio(self, pcm):
