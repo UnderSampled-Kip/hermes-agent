@@ -187,6 +187,11 @@ class Call:
     voice_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     own_identity: str = ""
     sfu: Optional[tuple[str, str]] = None  # the join's SFU token, used by the first voice start if still valid
+    # When each step of the voice path first happened (``_mark``, monotonic seconds) and how many pcm frames crossed
+    # the gateway each way: timing for a slow first answer, never content.
+    marks: dict = field(default_factory=dict)
+    frames_in: int = 0
+    frames_out: int = 0
 
     def summary(self) -> dict[str, Any]:
         return {"call_id": self.call_id, "room_id": self.room_id, "peer": self.controller, "state": self.state,
@@ -845,11 +850,22 @@ class MatrixRTCService:
         with contextlib.suppress(Unsupported):
             await direct.thinking(text, delegation_id=delegation_id)
 
+    @staticmethod
+    def _mark(call: Call, step: str, detail: str = "") -> None:
+        """Log the first time ``step`` happens in this call, in seconds since its first marked step (the consumer
+        process up). Once per step and call, names and counts only."""
+        if step in call.marks:
+            return
+        now = call.marks[step] = time.monotonic()
+        logger.info("Matrix RTC: call %s %s at +%.2fs%s", call.call_id, step, now - min(call.marks.values()),
+                    f" ({detail})" if detail else "")
+
     async def _direct_result(self, call: Call, delegation_id: str, answer: str, ok: bool, error: str = "",
                              texted: Optional[list[str]] = None) -> None:
         """A delegation's result: Kip's answer as commentary (voiced in the model's own words), or a structured status
         when the turn produced none. When the turn posted anything to the room it is structured:
         ``{"answer": ..., "texted_the_caller": [first line of each, ...]}``, so the voice tells the caller."""
+        self._mark(call, "result_first", "answered" if answer else ("completed" if ok else "failed"))
         if texted:
             result = json.dumps({"answer": answer or None, "texted_the_caller": list(texted),
                                  **({} if answer or ok else {"status": "failed", "error": error or "turn_failed"})},
@@ -866,9 +882,12 @@ class MatrixRTCService:
                 return
             kind = message.get("type")
             if kind == "audio" and call.direct is not None and isinstance(message.get("pcm"), str):
+                call.frames_in += 1
+                self._mark(call, "caller_audio_first")
                 with contextlib.suppress(ValueError):
                     await call.direct.send_audio(base64.b64decode(message["pcm"]))
             elif kind == "offer":
+                self._mark(call, "consumer_offer", "sdp" if message.get("sdp") else "pcm")
                 await self._direct_open(call, consumer, str(message.get("sdp") or ""))
             elif kind == "hangup":
                 await self._end(call, str(message.get("reason") or "consumer ended the call")[:200])
@@ -877,6 +896,7 @@ class MatrixRTCService:
                 logger.warning("Matrix RTC: consumer error: %s", str(message.get("message"))[:300])
             elif kind in {"ready", "connected"}:
                 logger.info("Matrix RTC: consumer %s for call %s", kind, call.call_id)
+                self._mark(call, f"consumer_{kind}")
         if call.state != "ended" and consumer is call.consumer:
             await self._end(call, "consumer exited")
 
@@ -916,6 +936,8 @@ class MatrixRTCService:
             logger.info("Matrix RTC: voice resumed for call %s (session %d, %d lines of the call so far)", call.call_id,
                         call.voice_sessions, resume.count("\n") + 1 if resume else 0)
         call.direct = direct
+        self._mark(call, "voice_open", f"memory={'yes' if call.memory else 'no'} opening={'yes' if call.opening else 'no'} "
+                                       f"brief={call.brief}")
         await self._send_consumer(call, {"type": "answer", "sdp": answer})
         self._spawn(call, self._direct_events(call, direct))
 
@@ -951,9 +973,12 @@ class MatrixRTCService:
                 if call.direct is not direct or call.state == "ended":
                     return
                 if event["type"] == "delegation":  # the room's session takes its turn (on the caller's latest words)
+                    self._mark(call, "handoff_first")
                     await self._handoff(call, (event.get("text") or "")[:4000], event["id"][:200],
                                         quick=bool(event.get("quick")), spoken=bool(event.get("spoken")))
                 elif event["type"] == "transcript":
+                    if event.get("role") == "assistant" and str(event.get("text") or "").strip():
+                        self._mark(call, "voice_said_first")
                     if str(event.get("text") or "").strip():
                         call.said.append((event.get("role"), str(event["text"])[:2000]))
                         del call.said[:-RESUME_LINES]
@@ -963,6 +988,8 @@ class MatrixRTCService:
                     await self.host._rtc_record_utterance(call.room_id, call.call_id, event["role"], event["text"][:8000],
                                                           event.get("id") or f"d{heard}")
                 elif event["type"] == "audio":
+                    call.frames_out += 1
+                    self._mark(call, "voice_audio_first")
                     await self._send_consumer(call, {"type": "audio", "pcm": _b64(event["pcm"])})
                 elif event["type"] == "hangup":  # the voice ended the call after the caller's goodbye
                     await self.hangup(call.room_id, requested_by=self.me[0], reason=VOICE_HANGUP_REASON)
@@ -1160,6 +1187,11 @@ class MatrixRTCService:
         call.state, call.ended_reason = "ended", reason
         call.pending.clear()  # answers arriving after hangup are never spoken (not even into a later call)
         logger.info("Matrix RTC: call %s in %s ended (%s)", call.call_id, call.room_id, reason)
+        if call.marks:
+            start = min(call.marks.values())
+            logger.info("Matrix RTC: call %s timing: %s; pcm frames in=%d out=%d", call.call_id,
+                        " ".join(f"{k}=+{v - start:.2f}s" for k, v in sorted(call.marks.items(), key=lambda kv: kv[1])),
+                        call.frames_in, call.frames_out)
         current = asyncio.current_task()
         for task in call.tasks:
             if task is not current and not task.done():
