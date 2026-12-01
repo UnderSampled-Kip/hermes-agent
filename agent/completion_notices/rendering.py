@@ -161,7 +161,7 @@ def delegation_wakes_parent(evt: dict) -> bool:
     requested stop). Its unviewed local parent runs it as a turn rather than a note
     (gateway/session_completion_notes.py), so the parent can re-dispatch or report. The early per-task
     notice is a diagnostic: the final result that follows it is the one that wakes."""
-    if evt.get("type") != "async_delegation" or evt.get("task_failure_notice"):
+    if evt.get("type") != "async_delegation" or evt.get("task_failure_notice") or evt.get("status_notice"):
         return False
     if evt.get("_sibling_failed"):
         return True
@@ -188,7 +188,7 @@ def completion_resumes_parent(evt: dict) -> bool:
     ``delegation_wakes_parent`` is the failed-delegation subset, whose wakes are bounded
     (gateway/session_completion_notes.py); a process exit is never in it."""
     if evt.get("type") == "async_delegation":
-        if evt.get("task_failure_notice"):
+        if evt.get("task_failure_notice") or evt.get("status_notice"):
             return False
         return bool(evt.get("_sibling_resumes")) or evt.get("role") != "cron_run"
     return evt.get("type") == "completion"
@@ -267,6 +267,29 @@ def _format_task_failure_notice(evt: dict, deleg_id: str) -> str:
     if r.get("live_transcript"):
         lines.append(f"Live transcript: {r['live_transcript']}")
     return "\n".join(line for line in lines if line)
+
+
+def _format_status_notice(evt: dict, deleg_id: str) -> str:
+    """The one status check-in of a background call still running (``delegation.status_after_seconds``)."""
+    elapsed = (evt.get("completed_at") or time.time()) - (evt.get("dispatched_at") or time.time())
+    lines = [
+        f"[ASYNC DELEGATION STILL RUNNING — {deleg_id}]",
+        f"Background work you dispatched {_format_age(elapsed)} ago is still running. This is its one status "
+        "check-in; its result will still arrive on its own when it finishes.",
+        "Give the user one short progress update: the last milestone you can verify, what remains, and an ETA only "
+        "if you have evidence for one. Do not invent progress, wait for the work, or re-dispatch it.",
+    ]
+    for unit in evt.get("units") or []:
+        lines.append(f"Running: {unit.get('delegation_id')}: {unit.get('goal') or ''}")
+        for child in unit.get("children_activity") or []:
+            if isinstance(child, dict):
+                tool = f", in {child['current_tool']}" if child.get("current_tool") else ""
+                quiet = (f", last activity {_format_age(child['seconds_since_activity'])} ago"
+                         if isinstance(child.get("seconds_since_activity"), (int, float)) else "")
+                lines.append(f"  activity: {child.get('api_calls', '?')} model call(s){tool}{quiet}")
+        for path in unit.get("live_transcripts") or []:
+            lines.append(f"  live transcript: {path}")
+    return "\n".join(lines)
 
 
 def _recovery_lines(evt: dict) -> list[str]:
@@ -370,6 +393,8 @@ def _format_async_delegation(evt: dict) -> str:
     completed_at = evt.get("completed_at") or time.time()
     if evt.get("task_failure_notice"):
         return _format_task_failure_notice(evt, deleg_id)
+    if evt.get("status_notice"):
+        return _format_status_notice(evt, deleg_id)
     if evt.get("is_batch") or isinstance(evt.get("results"), list):
         return _format_batch_delegation(evt, deleg_id, completed_at)
     status, summary, error = evt.get("status") or "completed", evt.get("summary"), evt.get("error")
