@@ -267,7 +267,7 @@ async def test_the_service_wakes_the_room_only_after_a_connected_call():
     call.connected = True
     assert svc.holding(ROOM)
     await svc._end(call, "hung up")
-    assert ended == [(ROOM, call.call_id, "hung up")]
+    assert ended == [(ROOM, call.call_id, "hung up", ())]  # no spoken request of the call was still in its turn
     unanswered = Call(room_id="!r2:x", controller=PEER, direction="outgoing", state="calling")
     await svc._end(unanswered, "no answer")
     assert len(ended) == 1

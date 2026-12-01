@@ -654,6 +654,17 @@ class GatewayTurnPrepareMixin:
             })
         return _was_auto_reset, _is_new_session
 
+    def _platform_turn_sidecar_note(self, event, source) -> Optional[str]:
+        """The adapter's one-shot host note for this exact turn (``turn_sidecar_note(event)``), else None. Host context
+        before the user's words, like the voice-channel note; an adapter without the hook, or a failing one, adds none."""
+        note = getattr(self._delivery_adapter_for(source), "turn_sidecar_note", None)
+        try:
+            text = note(event) if callable(note) else None
+        except Exception:
+            logger.debug("turn_sidecar_note failed for %s", source.chat_id, exc_info=True)
+            return None
+        return text if isinstance(text, str) and text.strip() else None
+
     async def _hmwa_deliver_auto_reset_notice(self, session_entry, source, turn_sidecar_notes):
         """Stage the auto-reset sidecar note for the agent and notify the user (policy-gated)."""
         from gateway.run import _AUTO_RESET_CONTEXT_NOTES
@@ -931,6 +942,10 @@ class GatewayTurnPrepareMixin:
         _vc_note = self._voice_channel_sidecar_note(event, source, session_key)
         if _vc_note:
             turn_sidecar_notes.append(_vc_note)
+        # A one-shot host note the answering adapter kept for exactly this turn (``turn_sidecar_note``).
+        _platform_note = self._platform_turn_sidecar_note(event, source)
+        if _platform_note:
+            turn_sidecar_notes.append(_platform_note)
 
         # Auto-analyze user images so the model gets a description plus the local path.
         message_text = await self._prepare_profile_scoped_inbound_message_text(

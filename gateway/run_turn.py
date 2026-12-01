@@ -152,6 +152,20 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
     """Agent-turn execution for GatewayRunner (see module docstring)."""
 
 
+    def _hmwa_reply_expected(self, event, source):
+        """``event.reply_expected`` for the turn's final, unless it was unknown and the adapter that answers it has since
+        released it (``reply_released``): a call's spoken request whose call ended while its turn ran, so no voice
+        waits for the answer any more. Never lowers an addressed (True) turn; a failed lookup keeps the rule."""
+        expected = event.reply_expected
+        if expected is not None:
+            return expected
+        released = getattr(self._delivery_adapter_for(source), "reply_released", None)
+        try:
+            return False if callable(released) and released(event) is True else expected
+        except Exception:
+            logger.debug("reply_released lookup failed for %s", source.chat_id, exc_info=True)
+            return expected
+
     def _event_thread_metadata(self, event, source):
         """Thread metadata for a send that replies to ``event`` on ``source``."""
         return self._thread_metadata_for_source(source, self._reply_anchor_for_event(event))
@@ -232,11 +246,12 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 self._hmwa_discard_stale_result(source, _quick_key, run_generation)
                 return None
 
+            _reply_expected = self._hmwa_reply_expected(event, source)
             response, _intentional_silence, agent_messages = await self._hmwa_shape_agent_response(
                 agent_result, source, history, session_entry, session_key,
                 _quick_key, run_generation, _run_start_session_id, _platform_name, _msg_start_time,
                 persist_user_display_kind=prepared.persist_user_display_kind,
-                reply_expected=event.reply_expected,
+                reply_expected=_reply_expected,
             )
             if _intentional_silence:
                 self._hmwa_pause_typing_after_silence(event, source)
@@ -264,7 +279,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             )
             await self._record_room_silence_decision(
                 session_key, agent_result, _intentional_silence,
-                display_kind=prepared.persist_user_display_kind, reply_expected=event.reply_expected)
+                display_kind=prepared.persist_user_display_kind, reply_expected=_reply_expected)
             return await self._deliver_turn_response_then_limit_offer(
                 event, source, session_entry, session_key, run_generation,
                 agent_result, agent_messages, response, _footer_line, _intentional_silence,

@@ -1,5 +1,6 @@
 """Trusted messaging admission and the existing TurnRunner invocation boundary."""
 import asyncio
+import contextlib
 import logging
 from contextvars import ContextVar
 from contextlib import asynccontextmanager, nullcontext
@@ -107,7 +108,13 @@ async def admit_message(authority, event):
     if accepted is not None and not accepted.done():
         accepted.set_result(None)
     try:
-        return await asyncio.shield(waiter)
+        response = await asyncio.shield(waiter)
+        # The committed terminal outcome ('completed', 'failed', ...) rides the adapter's own event to its
+        # completion hook, which otherwise sees only whether the reply was sent.
+        with contextlib.suppress(Exception):
+            settled = admissions.get(admission_id=receipt.admission_id)
+            event._admission_outcome = None if settled is None else settled.outcome
+        return response
     except AuthorityRefusal as exc:
         row = admissions.get(admission_id=receipt.admission_id)
         if row is not None and row.status == 'terminal':
