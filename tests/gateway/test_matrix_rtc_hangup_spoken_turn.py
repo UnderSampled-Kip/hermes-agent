@@ -143,18 +143,86 @@ async def test_only_the_ended_calls_own_requests_are_released(monkeypatch, tmp_p
     assert response == _unexpected_silence_reply()
 
 
+def _cue_capture(runner):
+    """The notes the gateway stages for the turn it is preparing (``_set_pending_turn_sidecar_notes``)."""
+    staged = []
+    runner._set_pending_turn_sidecar_notes = lambda key, notes: staged.append(list(notes))
+    return staged
+
+
+async def _after_call_turn(adapter, turns, runner, spoken, *, final):
+    """The spoken turn ends with ``final`` sent to its request (if any); then the after-call turn, prepared by the
+    gateway from its restored event: the host notes it staged."""
+    if final:
+        await adapter.send(ROOM, final, reply_to=REQUEST)
+    await adapter.on_processing_complete(spoken, ProcessingOutcome.SUCCESS)
+    (wake,) = turns
+    staged = _cue_capture(runner)
+    await _live(runner, _restored(runner, wake), _result(final_response="[SILENT]"))
+    return [note for notes in staged for note in notes]
+
+
 @pytest.mark.asyncio
-async def test_a_spoken_turn_still_running_after_the_bound_gets_the_calls_end_and_posts_as_before(monkeypatch, tmp_path):
-    monkeypatch.setattr(matrix_adapter, "AFTER_CALL_WAIT_S", 0.05)
+async def test_an_unplayed_answer_gives_the_after_call_turn_its_note_once(monkeypatch, tmp_path):
     adapter, turns, posted, runner = _rig(monkeypatch, tmp_path)
     spoken = await _spoken(adapter)
     await _hang_up(adapter, "hung up")
-    await asyncio.sleep(0.2)
-    assert [t.text for t in turns] == ["call:ended"]  # not held indefinitely: it joins the long turn
 
-    await adapter.send(ROOM, "Still working: the tests are half done.", reply_to=REQUEST)
+    notes = await _after_call_turn(adapter, turns, runner, spoken, final="The build passed; two tests are flaky.")
+
+    assert notes == [matrix_adapter.AFTER_CALL_UNPLAYED_NOTE] and posted == []
+    assert matrix_adapter.AFTER_CALL_UNPLAYED_NOTE == (
+        "The last voice reply wasn\u2019t played because the call ended. Use it with the after-call summary to "
+        "decide whether anything still needs to be sent in Matrix.")
+    assert adapter.turn_sidecar_note(_restored(runner, turns[0])) is None  # one-shot
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["marker-only", "no-final", "partly-voiced"])
+async def test_no_note_without_an_unplayed_substantive_answer(monkeypatch, tmp_path, case):
+    adapter, turns, posted, runner = _rig(monkeypatch, tmp_path)
+    spoken = await _spoken(adapter)
+    if case == "partly-voiced":  # the live voice already took part of this answer: it may have been heard
+        await adapter.send(ROOM, "Checking the build now.", reply_to=REQUEST)
+    await _hang_up(adapter, "hung up")
+
+    final = {"marker-only": "[SILENT]", "no-final": "", "partly-voiced": "It passed."}[case]
+    notes = await _after_call_turn(adapter, turns, runner, spoken, final=final)
+
+    assert notes == [] and posted == []
+
+
+@pytest.mark.asyncio
+async def test_a_bare_call_end_gets_no_note(monkeypatch, tmp_path):
+    adapter, turns, posted, runner = _rig(monkeypatch, tmp_path)
+    adapter._test_call["live"] = False
+    await adapter._rtc_call_ended(ROOM, "c1", "hung up", ())
+    (wake,) = turns
+    staged = _cue_capture(runner)
+    await _live(runner, _restored(runner, wake), _result(final_response="[SILENT]"))
+    assert [n for notes in staged for n in notes] == []
+
+
+@pytest.mark.asyncio
+async def test_the_after_call_turn_is_queued_behind_the_spoken_turn_never_steered_into_it(monkeypatch, tmp_path):
+    adapter, turns, posted, runner = _rig(monkeypatch, tmp_path)
+    adapter.gateway_runner = runner
+    spoken = await _spoken(adapter)
+    key = adapter._event_session_key(spoken)
+    adapter._active_sessions[key] = asyncio.Event()  # the spoken turn still holds the session as it completes
+
+    async def no_steer(*_a, **_kw):
+        raise AssertionError("the after-call turn was steered into a running turn")
+    runner._resolve_busy_steer_or_redirect = no_steer
+    await _hang_up(adapter, "hung up")
+    await adapter.send(ROOM, "Done.", reply_to=REQUEST)
     await adapter.on_processing_complete(spoken, ProcessingOutcome.SUCCESS)
-    assert posted == ["Still working: the tests are half done."] and len(turns) == 1
+
+    queued = adapter._pending_messages.get(key)
+    assert turns == [] and queued is not None and queued.text == "call:ended"  # the session's next turn, once
+    assert runner._queue_depth(key, adapter=adapter) == 1
+    await adapter.on_processing_complete(spoken, ProcessingOutcome.SUCCESS)  # a repeated hook queues nothing more
+    assert runner._queue_depth(key, adapter=adapter) == 1 and posted == []
 
 
 @pytest.mark.asyncio

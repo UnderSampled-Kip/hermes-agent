@@ -376,10 +376,10 @@ def _merge_sticky_events(sync_data: dict[str, Any]) -> None:
             timeline.get("events") or ())
 
 
-# A spoken request still in its turn when its call ends: how long the call's end waits for it to settle (then joins it),
-# and how long it then waits for the room's session to come free.
-AFTER_CALL_WAIT_S = 120.0
-AFTER_CALL_IDLE_S = 30.0
+# The after-call turn's host note when its call's last spoken answer was kept from the voice and the room (approved
+# wording, 2026-12-01 18:28): only for a substantive answer no part of which reached the voice.
+AFTER_CALL_UNPLAYED_NOTE = ("The last voice reply wasn’t played because the call ended. Use it with the after-call "
+                            "summary to decide whether anything still needs to be sent in Matrix.")
 _RTC_REQUEST_PREFIX = "rtc-"  # message id of a handed-off voice request; its turn's answer replies to it
 _RTC_SPOKEN_PREFIX = "rtc-spoken:"  # synthetic id of a voice answer that was spoken, not posted
 _RTC_RING_PREFIX = "rtc-ring-"  # message id of a ring's wake turn; its answer is never posted
@@ -2488,11 +2488,8 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
         while len(released) > 64:
             released.pop(next(iter(released)))
         running = self.__dict__.get("_rtc_active_requests", {}).get(room_id)
-        if running and running in waiting:
+        if running and running in waiting:  # runs after that turn settles (``on_processing_complete``), never inside it
             self.__dict__.setdefault("_rtc_after_call", {})[running] = wake
-            task = asyncio.create_task(self._rtc_after_call_deadline(running, wake))
-            self._reaction_redaction_tasks.add(task)
-            task.add_done_callback(self._reaction_redaction_tasks.discard)
             return
         await self.handle_message(wake)
 
@@ -2512,23 +2509,28 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             if wake is not None:
                 wake.absorb_reply_expected(event)
 
-    async def _rtc_after_call_deadline(self, request_id: str, wake: MessageEvent) -> None:
-        """Bounded wait: a spoken turn still running ``AFTER_CALL_WAIT_S`` after its call ended gets the call's end as
-        any running turn would (and its answer is then posted when it finishes, as before)."""
-        await asyncio.sleep(AFTER_CALL_WAIT_S)
-        if self.__dict__.get("_rtc_after_call", {}).get(request_id) is wake:
-            self.__dict__["_rtc_after_call"].pop(request_id, None)
-            logger.info("Matrix: spoken request %s still running %.0f s after its call ended; the call's end joins it",
-                        request_id, AFTER_CALL_WAIT_S)
-            await self.handle_message(wake)
-
-    async def _rtc_after_call_when_idle(self, wake: MessageEvent) -> None:
-        """The after-call turn, once the spoken turn it waited for has released the room's session (bounded)."""
-        key, loop = self._event_session_key(wake), asyncio.get_running_loop()
-        deadline = loop.time() + AFTER_CALL_IDLE_S
-        while key in self._active_sessions and loop.time() < deadline:
-            await asyncio.sleep(0.05)
+    async def _rtc_after_call_next(self, wake: MessageEvent, unplayed: bool) -> None:
+        """The after-call turn, behind the spoken turn it waited for (called as that turn completes, its session still
+        held): the session's next turn through the gateway's busy FIFO, never steered into a running turn; dispatched
+        at once when the session is already free. ``unplayed``: its host note says the last voice reply was not played."""
+        if unplayed:
+            notes = self.__dict__.setdefault("_rtc_turn_notes", {})
+            notes[(wake.source.chat_id, wake.timestamp.isoformat())] = AFTER_CALL_UNPLAYED_NOTE
+            while len(notes) > 16:
+                notes.pop(next(iter(notes)))
+        key = self._event_session_key(wake)
+        queue = getattr(self.gateway_runner, "_queue_or_replace_pending_event", None)
+        if key in self._active_sessions and callable(queue):
+            queue(key, wake)
+            return
         await self.handle_message(wake)
+
+    def turn_sidecar_note(self, event: MessageEvent) -> Optional[str]:
+        """The gateway's question as a turn starts: a one-shot host note kept for exactly this event (the after-call
+        turn whose call's last spoken answer was not played), by its room and timestamp, which the native envelope
+        keeps. Host context, never the user's words."""
+        stamp = event.timestamp.isoformat() if getattr(event, "timestamp", None) else ""
+        return self.__dict__.get("_rtc_turn_notes", {}).pop((event.source.chat_id, stamp), None)
 
     async def _rtc_ring_wake(self, room_id: str, user_id: str) -> None:
         """An authorized caller is ringing: one turn of the room's session for the ring itself, in which Kip may brief
@@ -2790,6 +2792,10 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             message_id = f"{_RTC_SPOKEN_PREFIX}{request_id}#{seq}"
         if self._rtc is None or not self._rtc.note_reply(request_id, content, segment=message_id):
             return None
+        voiced = self.__dict__.setdefault("_rtc_voiced_requests", {})  # some of its answer reached the live voice
+        voiced[request_id] = True
+        while len(voiced) > 64:
+            voiced.pop(next(iter(voiced)))
         events = self.__dict__.setdefault("_rtc_answer_events", {})
         events[message_id] = request_id
         while len(events) > 256:
@@ -2841,12 +2847,15 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             if self._rtc is not None and msg_id:
                 self._rtc.note_turn_complete(msg_id, outcome == ProcessingOutcome.SUCCESS)
             unspoken = self.__dict__.get("_rtc_unspoken", {}).pop(msg_id, None)
-            self.__dict__.get("_rtc_released_requests", {}).pop(msg_id, None)
+            released = self.__dict__.get("_rtc_released_requests", {}).pop(msg_id, None) is not None
+            voiced = msg_id in self.__dict__.get("_rtc_voiced_requests", {})
+            self.__dict__.get("_rtc_voiced_requests", {}).pop(msg_id, None)
             wake = self.__dict__.get("_rtc_after_call", {}).pop(msg_id, None)
-            if wake is not None:  # its call ended mid-turn: the after-call turn now runs, the answer in its session
-                task = asyncio.create_task(self._rtc_after_call_when_idle(wake))
-                self._reaction_redaction_tasks.add(task)
-                task.add_done_callback(self._reaction_redaction_tasks.discard)
+            if wake is not None:  # its call ended mid-turn: the after-call turn runs next, the answer in its session
+                from gateway.response_filters import is_intentional_silence_response
+                unplayed = (released and bool(unspoken) and not voiced and bool(str(unspoken).strip())
+                            and not is_intentional_silence_response(unspoken))
+                await self._rtc_after_call_next(wake, unplayed)
             elif unspoken:  # the call ended during the turn: its final answer goes to the room instead of nowhere
                 await self.send(room_id, unspoken)
             await self._rtc_rooms.flush(room_id)  # what was said while the turn held the session
