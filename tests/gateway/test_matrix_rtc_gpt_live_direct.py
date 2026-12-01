@@ -82,7 +82,9 @@ def test_the_call_is_created_as_codex_does_with_hermes_own_login():
     assert body["sdp"] == "v=0\r\noffer" and body["session"]["instructions"] == "Be brief."
     assert body["session"]["delegation"] == {"type": "client"} and body["session"]["model"] == d.DEFAULT_MODEL
     assert body["session"]["initial_items"] == [{"type": "message", "role": "developer", "content": [
-        {"type": "input_text", "text": "Alex asked about the disk earlier.\n\nsuggested opening: Hi, about the disk."}]}]
+        {"type": "input_text", "text": "Alex asked about the disk earlier.\n\nsuggested opening: Hi, about the disk.\n\n"
+                                       "Speak first: greet the caller now, before they say anything, with the suggested "
+                                       "opening in your own words. If they speak first, answer them instead."}]}]
     assert headers["Authorization"] == f"Bearer {FAKE_JWT}" and headers["ChatGPT-Account-ID"] == "acct-1"
     assert headers["openai-alpha"] == "quicksilver=v2" and headers["originator"] == "hermes-agent" and headers["x-session-id"]
     assert http.ws_calls[0][0] == "wss://api.openai.com/v1/live/rtc_abc123"
@@ -116,6 +118,33 @@ def test_the_interface_maps_onto_v3_events_in_500_byte_chunks():
 
 def test_no_brief_means_no_startup_items():
     assert "initial_items" not in d.session_json("Base.")
+
+
+def _startup(**open_kw):
+    http = _Http()
+    asyncio.run(_direct(http).open("Base.", offer_sdp="v=0", **open_kw))
+    (_url, body, _headers), = http.posts
+    items = body["session"].get("initial_items")
+    if items is None:
+        return None
+    (item,) = items
+    (part,) = item["content"]  # one developer message, one input_text part (as GPT-Live documents a greeting)
+    assert item["role"] == "developer" and part["type"] == "input_text"
+    return part["text"]
+
+
+def test_a_fresh_call_asks_the_voice_to_greet_first():
+    assert _startup(opening="Hi!").endswith("Speak first: greet the caller now, before they say anything, with the "
+                                            "suggested opening in your own words. If they speak first, answer them "
+                                            "instead.")
+    assert _startup(welcome=True) == ("brief: missing\n\nSpeak first: greet the caller now, before they say anything. "
+                                      "If they speak first, answer them instead.")
+
+
+def test_no_greeting_is_asked_for_a_resumed_call_or_a_brief_without_an_opening():
+    assert "Speak first" not in _startup(memory="m", opening="Hi!", resume="user: hello")
+    assert _startup(memory="We were on the disk.") == "We were on the disk."
+    assert _startup() is None
 
 
 def test_sideband_events_become_the_interfaces_events():

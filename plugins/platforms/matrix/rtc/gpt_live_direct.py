@@ -52,6 +52,12 @@ DEFAULT_MODEL = "gpt-live-1.1-codex"
 SIDEBAND_URL = "wss://api.openai.com/v1/live/{call_id}"
 CONTEXT_CHUNK_BYTES = 500
 OPEN_TIMEOUT_S = 20.0  # creating the call and joining its sideband; the consumer's media waits on it
+# GPT-Live's documented way to open a conversation: greeting *instructions* in a developer startup message (the public
+# API's ``session.input``; on this route the V3 session's ``initial_items``), with input audio kept flowing, which
+# the consumer's track already does (silence-padded 20 ms frames). A labelled "suggested opening" alone never made
+# the voice speak first (2026-11-28, run S3). The docs promise no greeting: this asks, a live call shows.
+GREET_FIRST = ("Speak first: greet the caller now, before they say anything{how}. If they speak first, answer them "
+               "instead.")
 
 
 class DirectLiveError(RuntimeError):
@@ -198,10 +204,15 @@ class DirectGptLive:
     async def open(self, instructions: str, memory: str = "", opening: str = "", offer_sdp: str = "",
                    welcome: bool = False, resume: Optional[str] = None) -> str:
         """Create the call for the consumer's WebRTC ``offer_sdp`` and connect its sideband; the SDP answer. V3 has no
-        welcome control: with ``welcome`` (no brief) the voice opens on its own, as its instructions say."""
+        welcome control: a fresh call with an opening (or ``welcome``, no brief) asks the voice to greet first in the
+        developer startup message (``GREET_FIRST``); a resumed one does not."""
+        startup = startup_text(memory, opening, missing=welcome, resume=resume)
+        if resume is None and ((opening and opening.strip()) or welcome):  # a fresh call the voice should open
+            greet = GREET_FIRST.format(how=", with the suggested opening in your own words" if opening.strip() else "")
+            startup = f"{startup}\n\n{greet}" if startup else greet
+
         async def steps() -> str:
-            answer = await self._create_call(offer_sdp, instructions,
-                                             startup_text(memory, opening, missing=welcome, resume=resume))
+            answer = await self._create_call(offer_sdp, instructions, startup)
             await self._connect_sideband()
             return answer
         try:  # bounded: a hung step (live: a sideband connect that never returned) fails the open, which closes us
