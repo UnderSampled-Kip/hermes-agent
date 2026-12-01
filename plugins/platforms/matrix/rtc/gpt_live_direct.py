@@ -52,6 +52,19 @@ DEFAULT_MODEL = "gpt-live-1.1-codex"
 SIDEBAND_URL = "wss://api.openai.com/v1/live/{call_id}"
 CONTEXT_CHUNK_BYTES = 500
 OPEN_TIMEOUT_S = 20.0  # creating the call and joining its sideband; the consumer's media waits on it
+# GPT-Live's documented way to open a conversation: greeting *instructions* in a developer startup message (the public
+# API's ``session.input``; on this route the V3 session's ``initial_items``), with input audio kept flowing, which
+# the consumer's track already does (silence-padded 20 ms frames). A labelled "suggested opening" alone never made
+# the voice speak first (2026-11-28, run S3). The docs promise no greeting: this asks, a live call shows.
+GREET_FIRST = ("Speak first: greet the caller now, before they say anything{how}. If they speak first, answer them "
+               "instead.")
+
+
+# The call's prepared opening (``matrix_call`` start/answer), said once a fresh call's voice session and media are up:
+# the gateway's own cue on ``speakable`` with the line as data, shaped like the one that made the voice speak on a quiet
+# line (2026-12-01 fixture: "Tell the user the following verified result: ...", speech ~0.7 s later). Approved
+# 2026-12-01 in place of asking for it at startup (``GREET_FIRST``), which the voice did not reliably follow.
+OPENING_CUE = "Tell the user the following now, as your opening line on this call: {line}"
 
 
 class DirectLiveError(RuntimeError):
@@ -146,6 +159,11 @@ def normalize(event: dict) -> Optional[dict]:
     kind = event.get("type")
     if kind in {"session.started", "session.updated"}:
         return {"type": "started"}
+    # The caller's speech as the sideband first shows it (its transcription, as it is added): no audio-level signal
+    # reaches the gateway on this path, so this is the earliest sign the caller is already talking.
+    if kind == "input_transcript.added" or (kind == "turn.created" and isinstance(event.get("turn"), dict)
+                                            and event["turn"].get("role") == "user"):
+        return {"type": "caller_activity"}
     if kind == "turn.done":
         turn = event.get("turn") if isinstance(event.get("turn"), dict) else {}
         if turn.get("role") in {"user", "assistant"} and isinstance(turn.get("transcript"), str) and turn["transcript"].strip():
@@ -182,6 +200,7 @@ class DirectGptLive:
                  voice: str = "", extra_session: Optional[dict] = None):
         self._http_factory, self._credentials, self.model = http_factory, credentials, model or DEFAULT_MODEL
         self.voice, self.extra_session = voice, dict(extra_session or {})
+        self.opening_cue = ""  # the fresh call's prepared opening, until ``greet`` says it
         self._http: Any = None
         self._ws: Any = None
         self._headers: dict[str, str] = {}
@@ -198,10 +217,18 @@ class DirectGptLive:
     async def open(self, instructions: str, memory: str = "", opening: str = "", offer_sdp: str = "",
                    welcome: bool = False, resume: Optional[str] = None) -> str:
         """Create the call for the consumer's WebRTC ``offer_sdp`` and connect its sideband; the SDP answer. V3 has no
-        welcome control: with ``welcome`` (no brief) the voice opens on its own, as its instructions say."""
+        welcome control. A fresh call's prepared opening is kept for ``greet`` (said once the call is up), not put in
+        the startup message; without one, ``welcome`` (no brief) still asks the voice to greet first there
+        (``GREET_FIRST``). A resumed session gets neither."""
+        line = opening.strip() if resume is None and opening else ""
+        self.opening_cue = OPENING_CUE.format(line=json.dumps(line, ensure_ascii=False)) if line else ""
+        startup = startup_text(memory, "" if line else opening, missing=welcome, resume=resume)
+        if resume is None and welcome and not line:  # no prepared line: the voice opens on its own
+            greet = GREET_FIRST.format(how="")
+            startup = f"{startup}\n\n{greet}" if startup else greet
+
         async def steps() -> str:
-            answer = await self._create_call(offer_sdp, instructions,
-                                             startup_text(memory, opening, missing=welcome, resume=resume))
+            answer = await self._create_call(offer_sdp, instructions, startup)
             await self._connect_sideband()
             return answer
         try:  # bounded: a hung step (live: a sideband connect that never returned) fails the open, which closes us
@@ -271,6 +298,16 @@ class DirectGptLive:
         the text, never recite it). Nothing makes it respond now: V3 has no response request with client delegation."""
         for chunk in _chunks(text):
             await self._send({"type": "session.context.append", "channel": "speakable", "content": _content(chunk)})
+
+    async def greet(self) -> bool:
+        """Say the fresh call's prepared opening now, once (``OPENING_CUE`` on ``speakable``). False when there is none
+        (or it was said or dropped already)."""
+        cue, self.opening_cue = self.opening_cue, ""
+        if not cue:
+            return False
+        for chunk in _chunks(cue):
+            await self._send({"type": "session.context.append", "channel": "speakable", "content": _content(chunk)})
+        return True
 
     async def send_audio(self, pcm: bytes) -> None:
         raise Unsupported("GPT-Live direct carries audio on the consumer's WebRTC peer")

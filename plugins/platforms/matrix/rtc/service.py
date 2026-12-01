@@ -192,6 +192,10 @@ class Call:
     marks: dict = field(default_factory=dict)
     frames_in: int = 0
     frames_out: int = 0
+    # The current voice session's readiness ("session": its sideband started; "media": the consumer connected) and
+    # whether the caller has been heard on this call yet: when the prepared opening may be said (``_greet_when_ready``).
+    voice_ready: set = field(default_factory=set)
+    caller_active: bool = False
 
     def summary(self) -> dict[str, Any]:
         return {"call_id": self.call_id, "room_id": self.room_id, "peer": self.controller, "state": self.state,
@@ -897,6 +901,9 @@ class MatrixRTCService:
             elif kind in {"ready", "connected"}:
                 logger.info("Matrix RTC: consumer %s for call %s", kind, call.call_id)
                 self._mark(call, f"consumer_{kind}")
+                if kind == "connected":
+                    call.voice_ready.add("media")
+                    await self._greet_when_ready(call, call.direct)
         if call.state != "ended" and consumer is call.consumer:
             await self._end(call, "consumer exited")
 
@@ -935,11 +942,28 @@ class MatrixRTCService:
         if resume is not None:
             logger.info("Matrix RTC: voice resumed for call %s (session %d, %d lines of the call so far)", call.call_id,
                         call.voice_sessions, resume.count("\n") + 1 if resume else 0)
-        call.direct = direct
+        call.direct, call.voice_ready = direct, set()
         self._mark(call, "voice_open", f"memory={'yes' if call.memory else 'no'} opening={'yes' if call.opening else 'no'} "
                                        f"brief={call.brief}")
         await self._send_consumer(call, {"type": "answer", "sdp": answer})
         self._spawn(call, self._direct_events(call, direct))
+
+    async def _greet_when_ready(self, call: Call, direct: Any) -> None:
+        """The fresh call's prepared opening (``greet``, the GPT-Live direct backend's), said once that voice session's
+        sideband has started and the consumer's media is connected, while the call is live on that same session. Not
+        when the caller was already heard or a request is being handed off: the opening is dropped, never queued."""
+        if (direct is None or call.direct is not direct or call.state not in {"calling", "active"}
+                or not getattr(direct, "opening_cue", "") or call.voice_ready != {"session", "media"}):
+            return
+        if call.caller_active or call.pending:
+            direct.opening_cue = ""
+            self._mark(call, "opening_skipped", "caller_heard" if call.caller_active else "handoff")
+            return
+        try:
+            if await direct.greet():
+                self._mark(call, "opening_cue")
+        except Exception as exc:
+            logger.warning("Matrix RTC: opening cue for call %s not sent: %s", call.call_id, _safe(exc))
 
     async def _voice_choice(self, call: Call) -> dict:
         """The voice this call uses: the room session's ``/voice-model`` choice, else config (``voice_choice``), read
@@ -972,11 +996,19 @@ class MatrixRTCService:
             async for event in direct.events():
                 if call.direct is not direct or call.state == "ended":
                     return
-                if event["type"] == "delegation":  # the room's session takes its turn (on the caller's latest words)
+                if event["type"] == "started":
+                    call.voice_ready.add("session")
+                    await self._greet_when_ready(call, direct)
+                elif event["type"] == "caller_activity":
+                    call.caller_active = True
+                elif event["type"] == "delegation":  # the room's session takes its turn (on the caller's latest words)
+                    call.caller_active = True
                     self._mark(call, "handoff_first")
                     await self._handoff(call, (event.get("text") or "")[:4000], event["id"][:200],
                                         quick=bool(event.get("quick")), spoken=bool(event.get("spoken")))
                 elif event["type"] == "transcript":
+                    if event.get("role") == "user":
+                        call.caller_active = True
                     if event.get("role") == "assistant" and str(event.get("text") or "").strip():
                         self._mark(call, "voice_said_first")
                     if str(event.get("text") or "").strip():
