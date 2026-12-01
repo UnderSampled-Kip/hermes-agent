@@ -2461,11 +2461,16 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             source.message_id = last.message_id
         for event in unread:
             self._background_read_receipt(room_id, str(event.message_id))  # they are this turn's input now
-        await self.handle_message(MessageEvent(
+        # The call end alone, like a reaction, expects no reply; a held text keeps the expectation its own turn
+        # would have had (``_build_inbound_event``), so the bundle answers to the most demanding of them.
+        wake = MessageEvent(
             text="\n\n".join(parts), source=source, message_type=MessageType.TEXT,
             message_id=last.message_id if last is not None else None, user_id=source.user_id,
-            user_name=source.user_name, allow_gateway_control=False,
-            media_urls=[u for u, _ in media], media_types=[t for _, t in media]))
+            user_name=source.user_name, allow_gateway_control=False, reply_expected=False,
+            media_urls=[u for u, _ in media], media_types=[t for _, t in media])
+        for event in unread:
+            wake.absorb_reply_expected(event)
+        await self.handle_message(wake)
 
     async def _rtc_ring_wake(self, room_id: str, user_id: str) -> None:
         """An authorized caller is ringing: one turn of the room's session for the ring itself, in which Kip may brief
