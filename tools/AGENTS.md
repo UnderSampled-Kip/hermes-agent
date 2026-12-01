@@ -160,11 +160,14 @@ Every child is a **worker** (`tools/delegate_worker.py`, row in `delegation_work
 events on the completion queue, delivered on each surface's tick, and `flush_worker_events` for a controller that
 is itself a worker. Units of one call share ONE pool slot (`slot_key` in
 `async_delegation._dispatch`) — never count units against capacity; the executor is sized by live UNITS
-and the stall clock arms when the runner starts, so a queued unit is never judged stalled. Roles: `leaf` (default;
+and the stall clock arms when the runner starts, so a queued unit is never judged stalled. `delegation.status_after_seconds`
+(0 = off) arms ONE timer per top-level call from a messaging chat at admission (`async_delegation.arm_status_notice`);
+still running then, it queues an interim `status_notice` event, which the gateway re-checks under the heartbeat lock
+before admitting it and withdraws from the FIFO when the call's final lands (`gateway/session_automation.py`). Roles: `leaf` (default;
 no `delegate_task`, `clarify`, `memory`, `send_message`, `cronjob`; keeps `execute_code`) and
 `orchestrator` (keeps `delegate_task`; gated by `delegation.orchestrator_enabled`, bounded by
 `delegation.max_spawn_depth`, default 1). Config knobs under `delegation:`:
-`max_concurrent_children, independent_completions, gateway_mode, max_spawn_depth, child_timeout_seconds, orchestrator_enabled,
+`max_concurrent_children, independent_completions, status_after_seconds, gateway_mode, max_spawn_depth, child_timeout_seconds, orchestrator_enabled,
 subagent_auto_approve, inherit_mcp_toolsets, max_iterations, backend, backends`. **Routes:** `delegation.backend` picks a
 delegation provider (`agent/delegation_provider.py`, `ctx.register_delegation_provider`; its settings live in
 `delegation.backends.<name>`) that answers each task's route (`tools/delegate_tool_routes.py`: model/provider fields

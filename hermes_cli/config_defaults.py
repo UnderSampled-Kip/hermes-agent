@@ -1359,6 +1359,9 @@ DEFAULT_CONFIG = {
         # A background worker's interim commentary goes up to its controller and wakes it. false = only its finals
         # (questions included), approval asks and native background results do.
         "worker_commentary_wakes": True,
+        # Seconds after a background call from a messaging chat is admitted: if it is still running then, the chat
+        # gets ONE progress-update turn (never repeated; a call that finishes first is never mentioned). 0 = off.
+        "status_after_seconds": 0,
     },
     # Ephemeral prefill messages file — JSON list of {role, content} dicts injected at the start of
     # every API call for few-shot priming. Never saved to sessions/logs/trajectories.

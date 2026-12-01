@@ -270,6 +270,58 @@ async def withdraw_process_ticks(runner, event):
                        event.get('session_id'), exc_info=True)
 
 
+async def deliver_status_notice(runner, event):
+    """Deliver a background call's one status notice (``tools.async_delegation.arm_status_notice``) only while the
+    call still runs. Checked and admitted under the lock its final's withdrawal (``withdraw_status_notices``) takes:
+    a final that lands meanwhile either makes this check drop the notice or finds it queued and withdraws it. True
+    when admitted, None to drop it, False to requeue it."""
+    from gateway.run import _format_gateway_process_notification
+    from tools.async_delegation import status_call_running
+    async with _heartbeat_lock(runner):
+        if not status_call_running(str(event.get('delegation_id') or '')):
+            logger.info("Dropped the status notice of background call %s: it is no longer running",
+                        event.get('delegation_id'))
+            return None
+        text = _format_gateway_process_notification(event)
+        return await runner._deliver_completion_notification_scoped(text, event) if text else None
+
+
+async def withdraw_status_notices(runner, event):
+    """An async delegation's final is in the session: a status notice still queued there for a call that no longer
+    runs would follow it as a stale "still running" turn, so it is cancelled. One that already started, or whose
+    call still runs another unit, is left alone. Never raises: the final is already admitted."""
+    import asyncio
+    from gateway.session_authorities import active_authority
+    from tools.async_delegation import status_call_running, status_calls_armed
+    if not status_calls_armed():
+        return  # the option is off, or no call armed one: nothing can be queued
+    async with _heartbeat_lock(runner):
+        try:
+            from gateway.session_detached import route_entry
+            authority = active_authority(runner)
+            entry = route_entry(authority, str(event.get('session_key') or '')) if authority else None
+            if entry is None:
+                return
+            pending = await asyncio.to_thread(
+                authority_persistence(authority).admissions.list, session_id=_route_owner(authority, entry))
+            for row in pending:
+                call = _queued_status(row, entry.session_key)
+                if call and not status_call_running(call):
+                    await _withdraw(authority, row)
+        except Exception:
+            logger.warning("Could not withdraw the waiting status notices after delegation %s",
+                           event.get('delegation_id'), exc_info=True)
+
+
+def _queued_status(row, route):
+    """The call id of *row* when it is the gateway's own queued status notice on *route* (the route's producer
+    admitted ``["async_delegation", call, "status"]``), else ''."""
+    if row.status != 'queued' or row.principal_id != 'automation:' + route:
+        return ''
+    return next((str(identity[1]) for identity in _identities([row.request_id])
+                 if len(identity) == 3 and identity[0] == 'async_delegation' and identity[2] == 'status'), '')
+
+
 def _heartbeat_lock(runner):
     # A tick's check-and-admit and a completion's admit-and-withdraw: interleaved, a tick checked
     # before the completion landed is admitted after its withdrawal and runs as a stale turn.

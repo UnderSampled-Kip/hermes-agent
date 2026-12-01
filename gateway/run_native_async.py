@@ -33,7 +33,8 @@ async def offer_native_completion(runner: Any, evt: dict, text: str, source: Any
     """True when a running turn took this worker's message or finished delegation, or a running native turn this
     finished background process. Ticks, watch matches and interim failure notices stay on the host route, which words
     and categorises them."""
-    if evt.get("type", "completion") not in _COMPLETIONS or not text or evt.get("task_failure_notice"):
+    if (evt.get("type", "completion") not in _COMPLETIONS or not text or evt.get("task_failure_notice")
+            or evt.get("status_notice")):  # a status check-in queues behind the running turn, never joins it
         return False
     session_key = runner._session_key_for_source(source)
     agent = live_session_agent(runner, session_key)

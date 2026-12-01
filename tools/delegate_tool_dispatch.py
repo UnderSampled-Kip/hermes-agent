@@ -58,6 +58,8 @@ class _Batch:
     # The delegation.auto_resume scheduler's continue: refused instead of run inline when it cannot detach (its
     # caller is not a turn, so a joined result would never reach the parent).
     detached_only: bool = False
+    # An internal caller's explicit route (/review): its run is the caller's to report, not a conversation's.
+    creds_override: bool = False
 
     def owner_kwargs(self) -> dict[str, Any]:
         """Steer/stop authority of the originating session, passed to every child run."""
@@ -512,6 +514,7 @@ def _dispatch_background(batch: _Batch) -> str:
     dispatched: list[tuple[_Batch, str]] = []
     inline_results: list[dict] = []
     slot_key: Optional[str] = None
+    admitted_at = 0.0
     for k, unit in enumerate(units):
         # One unit keeps the live-transcript directory's id so the returned delegation_id matches
         # cache/delegation/live/<id>/; several units suffix it (-1, -2, ...) and the call keeps the bare id.
@@ -525,6 +528,7 @@ def _dispatch_background(batch: _Batch) -> str:
             _detach_child(parent_agent, child)
         dispatch = _dispatch_unit(unit, unit_id, slot_key, routing)
         if dispatch.get("status") == "dispatched":
+            admitted_at = admitted_at or time.monotonic()
             slot_key = slot_key or dispatch["delegation_id"]
             dispatched.append((unit, dispatch["delegation_id"]))
             continue
@@ -542,9 +546,28 @@ def _dispatch_background(batch: _Batch) -> str:
         logger.warning("delegate_task: unit %d/%d not accepted (%s); running it inline.", k + 1, len(units), dispatch.get("error"))
         inline_results.extend(_execute_and_aggregate(unit)["results"])
     payload = _dispatched_payload(batch, dispatched)
+    _arm_status_notice(batch, payload["delegation_id"], [uid for _, uid in dispatched], routing, admitted_at)
     if inline_results:
         payload["inline_results"] = inline_results
     return json.dumps(payload, ensure_ascii=False)
+
+def _arm_status_notice(batch: _Batch, call_id: str, unit_ids: list[str], routing: dict, admitted_at: float) -> None:
+    """Arm the call's one status notice (``delegation.status_after_seconds``, 0 = off) when the call is a top-level
+    spawn from a messaging conversation that takes pushed results: a worker's or a nested child's call, an automatic
+    continue, an internal caller's run and a CLI/TUI/API session are never woken for status."""
+    from tools.delegate_tool_config import _get_status_after_seconds
+    delay = _get_status_after_seconds()
+    if delay <= 0 or not unit_ids or batch.detached_only or routing.get("controller_worker"):
+        return
+    if routing.get("origin_session_id") or not routing.get("session_key") or not routing.get("parent_session_id"):
+        return
+    if getattr(batch.parent_agent, "_delegate_depth", 0) != 0 or batch.creds_override:
+        return
+    from gateway.session_context import session_is_messaging_surface
+    if not session_is_messaging_surface():
+        return
+    from tools.async_delegation import arm_status_notice
+    arm_status_notice(call_id, unit_ids, max(0.001, delay - (time.monotonic() - admitted_at)))
 
 def _refuse_detached_only(batch: _Batch, why: str) -> str:
     """A detached-only batch that cannot detach: nothing ran, its children are released."""

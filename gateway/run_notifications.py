@@ -184,7 +184,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
 
     # Coalescing keys: process completions (short-window fan-in) and async delegations (+ parent session).
     _COMPLETION_BATCH_KEY_FIELDS = ("session_key", "platform", "chat_type", "chat_id", "thread_id", "user_id")
-    _ASYNC_GROUP_KEY_FIELDS = ("session_key", "parent_session_id", "task_failure_notice", *_COMPLETION_BATCH_KEY_FIELDS[1:])
+    _ASYNC_GROUP_KEY_FIELDS = ("session_key", "parent_session_id", "task_failure_notice", "status_notice",
+                               *_COMPLETION_BATCH_KEY_FIELDS[1:])
 
     @dataclasses.dataclass
     class _CompletionClaim:
@@ -1028,6 +1029,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 # batch's final result as already delivered, nor a sibling's notice.
                 task_idx = ((evt.get("results") or [{}])[0] or {}).get("task_index", "")
                 return (evt_type, producer_id, f"task_failure:{task_idx}")
+            if evt.get("status_notice"):
+                return (evt_type, producer_id, "status")  # the call's one status notice, never its final
             return (evt_type, producer_id, "")
         # A liveness tick is one watch event like a match: without an identity the session authority
         # refuses it and the drain requeues it forever.
@@ -1173,7 +1176,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             return claim
         # An interim per-task notice shares the batch's delegation_id but is not the durable
         # completion; claiming that row here would acknowledge the FINAL result before it exists.
-        if evt_type == "async_delegation" and not evt.get("task_failure_notice"):
+        if evt_type == "async_delegation" and not (evt.get("task_failure_notice") or evt.get("status_notice")):
             claim.delegation_id = str(evt.get("delegation_id") or "")
             if claim.delegation_id:
                 try:
@@ -1319,6 +1322,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             if identity is not None:
                 with self._completion_delivery_lock:
                     self._mark_completions_delivered_locked((identity,))
+            if evt.get("type") == "async_delegation" and not (evt.get("task_failure_notice") or evt.get("status_notice")):
+                from gateway.session_automation import withdraw_status_notices
+                await withdraw_status_notices(self, evt)
             return True
         except WakeNotAccepted as exc:
             # A proven-permanent refusal spends its durable attempt, so the row converges to
@@ -1532,6 +1538,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         from gateway.session_local_recovery import restore_completion_route
         from tools.process_registry import process_registry as _pr
         restore_completion_route(self, str(group[0].get("session_key") or ""))
+        if group[0].get("status_notice"):  # grouped per call: one notice
+            from gateway.session_automation import deliver_status_notice
+            return await deliver_status_notice(self, group[0])
         # API delivery does not start a model turn, so there is nothing to coalesce.
         # Keep each unit's stable identity with its row across partial delivery/retry.
         if group and group[0].get("origin_session_id"):
@@ -1691,7 +1700,10 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 try:
                     for evt in async_events:
                         self._enrich_async_delegation_routing(evt)
-                        groups.setdefault(self._event_route_key(evt, self._ASYNC_GROUP_KEY_FIELDS), []).append(evt)
+                        key = self._event_route_key(evt, self._ASYNC_GROUP_KEY_FIELDS)
+                        if evt.get("status_notice"):  # one call's status notice never joins another's
+                            key += (str(evt.get("delegation_id") or ""),)
+                        groups.setdefault(key, []).append(evt)
                     await self._deliver_async_delegation_groups(groups, _pr)
                 finally:
                     self._async_notices_in_delivery = []

@@ -127,6 +127,15 @@ def _get_worker_commentary_wakes() -> bool:
     do."""
     return is_truthy_value(_load_config().get("worker_commentary_wakes"), default=True)
 
+def _get_status_after_seconds() -> float:
+    """delegation.status_after_seconds (default 0 = off): a background call from a messaging conversation still running
+    this long after its admission wakes that conversation ONCE for a short progress update. See
+    ``tools.async_delegation.arm_status_notice``."""
+    return _knob(
+        "status_after_seconds", None, lambda v: max(0.0, float(v)), 0.0,
+        "delegation.status_after_seconds=%r is not a number; the background status notice is off",
+    )
+
 # delegation.gateway_mode: "background" (alias "async") always detaches; "inline" joins in the turn; anything else is
 # "auto". Read from the gateway turn's own (profile-scoped) user config, not from this process's config.
 _GATEWAY_MODES = {"inline": True, "background": False, "async": False}

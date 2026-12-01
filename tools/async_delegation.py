@@ -538,10 +538,10 @@ def claim_completion_delivery(delegation_id: str, claim_id: str) -> bool:
 
 
 def is_interim_delegation_event(evt: dict[str, Any]) -> bool:
-    """An early per-task notice for a batch that is still running. It shares the batch's
-    ``delegation_id`` but is NOT the durable completion: it must never claim, acknowledge or
+    """An early per-task notice or the one status notice (``arm_status_notice``) of a unit that is still running.
+    It shares the unit's ``delegation_id`` but is NOT the durable completion: it must never claim, acknowledge or
     dedup against the final result's row (independent review reproduced exactly that loss)."""
-    return evt.get("type") == "async_delegation" and bool(evt.get("task_failure_notice"))
+    return evt.get("type") == "async_delegation" and bool(evt.get("task_failure_notice") or evt.get("status_notice"))
 
 
 def claim_event_delivery(evt: dict[str, Any], consumer: str) -> Optional[str]:
@@ -765,6 +765,8 @@ def _prune_completed_locked() -> None:
     completed.sort(key=lambda kv: kv[1].get("completed_at") or kv[1].get("dispatched_at") or 0)
     for rid, _ in completed[: max(0, len(completed) - _MAX_RETAINED_COMPLETED)]:
         _records.pop(rid, None)
+    for call_id in [cid for cid, call in _status_calls.items() if not any(u in _records for u in call["unit_ids"])]:
+        _status_calls.pop(call_id)["timer"].cancel()
 
 
 def _current_origin_session_id() -> str:
@@ -1021,6 +1023,7 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
         record["completed_at"] = time.time()
         record["interrupt_fn"] = None  # drop the closure; child is done
         record["progress_fn"] = None  # stop stale-monitor sampling
+        _settle_status_call_locked(delegation_id)
         snapshot = dict(record)
     # Before the completion is published, and here rather than at the worker's exit so a forced (stall) finalization
     # ends the unit's plugin-owned state (and its approval notify lease) while its worker thread is still unwinding. A
@@ -1161,6 +1164,102 @@ def push_task_failure_notice(delegation_id: str, entry: dict[str, Any], *, n_tas
         process_registry.completion_queue.put(evt)
     except Exception as exc:  # pragma: no cover
         logger.error("Async delegation batch %s: failed to enqueue task failure notice: %s", delegation_id, exc)
+
+
+# ── One-shot status notice (delegation.status_after_seconds) ────────────────
+# A background call still running N seconds after its admission wakes its conversation ONCE so the parent can tell
+# the user where it stands; a call that finishes first is never mentioned. One timer per delegate_task call (its
+# units share it), armed at admission and never re-armed. Process-local like the workers it watches: a restart
+# drops both. The notice is interim (``is_interim_delegation_event``): never durable, never claims the final's row.
+_status_calls: dict[str, dict[str, Any]] = {}  # call id (the dispatch handle's delegation_id) -> units + timer
+_StatusTimer = threading.Timer  # the one-shot clock (tests substitute a controlled one)
+
+
+def arm_status_notice(call_id: str, unit_ids: list[str], delay: float) -> bool:
+    """Arm ``call_id``'s one status notice ``delay`` seconds from now (``delay <= 0``: never). False when not armed:
+    disabled, already armed for this call, or no unit of it is still running."""
+    if delay <= 0 or not call_id or not unit_ids:
+        return False
+    with _records_lock:
+        if call_id in _status_calls or not _call_running_locked(unit_ids):
+            return False
+        timer = _StatusTimer(delay, _status_notice_due, args=(call_id,))
+        timer.daemon = True
+        admitted = min(_records[uid].get("dispatched_at") or time.time() for uid in unit_ids if uid in _records)
+        _status_calls[call_id] = {"unit_ids": list(unit_ids), "timer": timer, "dispatched_at": admitted}
+    timer.start()
+    return True
+
+
+def _call_running_locked(unit_ids) -> bool:
+    """Whether any of a call's units is still running (not stalling, finalizing or done). Caller holds the lock."""
+    return any((_records.get(uid) or {}).get("status") == "running" for uid in unit_ids)
+
+
+def status_calls_armed() -> bool:
+    """Whether any call has a status notice armed or still tracked (the gateway skips its withdrawal scan otherwise)."""
+    with _records_lock:
+        return bool(_status_calls)
+
+
+def status_call_running(call_id: str) -> bool:
+    """Whether the call a status notice speaks for still has a running unit. The gateway asks again right before it
+    admits the notice, and when a final lands, so a call that finished meanwhile is never reported as running."""
+    with _records_lock:
+        call = _status_calls.get(call_id)
+        return call is not None and _call_running_locked(call["unit_ids"])
+
+
+def _settle_status_call_locked(unit_id: str) -> None:
+    """A unit is finalizing: once no unit of its call runs, the call's unfired timer is cancelled. The entry stays
+    until its units' records are pruned (``_prune_completed_locked``), for ``status_call_running``. Caller holds
+    the lock."""
+    for call in _status_calls.values():
+        if unit_id in call["unit_ids"] and not _call_running_locked(call["unit_ids"]):
+            call["timer"].cancel()
+
+
+def _status_notice_due(call_id: str) -> None:
+    """The timer fired: push ONE status notice when the call still runs and its conversation was not closed."""
+    now = time.time()
+    with _records_lock:
+        call = _status_calls.get(call_id)
+        if call is None or call.get("fired"):
+            return
+        call["fired"] = True
+        running = [dict(_records[uid]) for uid in call["unit_ids"]
+                   if (_records.get(uid) or {}).get("status") == "running"]
+        if not running or any((field, running[0].get(field)) in _refused_by for field in _FENCED_FIELDS):
+            return
+    first = running[0]
+    goals = first.get("goals")
+    units = []
+    for record in running:
+        unit = {"delegation_id": record["delegation_id"], "goal": record.get("goal", "")}
+        if record.get("task_transcripts"):
+            unit["live_transcripts"] = list(record["task_transcripts"].values())
+        try:
+            activity = _children_activity_from_token(record["progress_fn"]()[0], now) if record.get("progress_fn") else None
+        except Exception:
+            activity = None
+        if activity:
+            unit["children_activity"] = activity
+        units.append(unit)
+    evt = {
+        "type": "async_delegation", "status_notice": True, "delegation_id": call_id,
+        "session_key": first.get("session_key", ""), "origin_ui_session_id": first.get("origin_ui_session_id", ""),
+        "origin_session_id": first.get("origin_session_id", ""), "parent_session_id": first.get("parent_session_id"),
+        "goal": first.get("goal", ""), **({"goals": goals} if goals else {}), "units": units,
+        "n_units": len(call["unit_ids"]), "status": "running",
+        "dispatched_at": call["dispatched_at"], "completed_at": now,
+        **{k: first[k] for k in _ROUTING_KEYS if first.get(k)}}
+    try:
+        from tools.process_registry import process_registry
+        process_registry.completion_queue.put(evt)
+    except Exception as exc:  # pragma: no cover
+        logger.error("Async delegation %s: failed to enqueue status notice: %s", call_id, exc)
+        return
+    logger.info("Async delegation %s still running after its status delay: status notice queued", call_id)
 
 
 # ── Stale monitor ───────────────────────────────────────────────────────────
@@ -1443,6 +1542,9 @@ def _reset_for_tests() -> None:
         _records.clear()
         _refused.clear()
         _refused_by.clear()
+        for call in _status_calls.values():
+            call["timer"].cancel()
+        _status_calls.clear()
     with _orphan_lock:
         _offered.clear()
         _startup_replayed.clear()

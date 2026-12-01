@@ -199,6 +199,8 @@ Results land **per completion unit** as each finishes. Set `delegation.independe
 
 A background worker's interim commentary goes up to its controller and wakes it. Set `delegation.worker_commentary_wakes: false` to keep commentary with the worker; its finals (questions included), approval asks and native background results still reach and wake the controller.
 
+**One status check-in for long background work (opt-in).** Set `delegation.status_after_seconds: 600` to have a background `delegate_task` call from a messaging chat (Matrix, Telegram, Discord, ...) that is still running ten minutes after it was admitted wake that chat once, so the agent can say where it stands: the last milestone it can verify, what remains, and an ETA only when it has evidence for one. A call that finishes first is never mentioned, and there is no second check-in. The check-in queues behind a turn already running instead of interrupting it, and it is withdrawn if the call's result lands before it runs. Only top-level calls a chat made itself count: a worker's or nested child's calls, automatic resumes, internal callers such as `/review`, and CLI, TUI and API sessions never get one. The timer lives in the gateway process like the background work it watches: a restart drops both. `0` (the default) turns it off.
+
 When independent completions are enabled:
 
 - The schema marks `group` as required on every task, so the model states the delivery choice in each call instead of falling into per-task delivery by leaving a field out.
@@ -830,6 +832,7 @@ delegation:
   # max_concurrent_children: 10             # Parallel children per batch (default: 10)
   # independent_completions: true           # false = a call returns as one message when all finish (default: independent completions)
   # worker_commentary_wakes: true           # false = a worker's interim commentary neither reaches nor wakes its controller; finals, asks and results still do
+  # status_after_seconds: 0                 # e.g. 600 = a chat's background call still running 10 min after admission gets ONE progress-update turn; 0 = off
   # gateway_mode: auto                      # auto | inline | background (see Messaging chats without interim messages)
   # worktree_isolation: false               # Give each child its own git worktree (see Worktree Isolation above)
   # max_spawn_depth: 1                      # Tree depth (floor 1, no ceiling, default 1 = flat). Raise to 2 to allow orchestrator children to spawn leaves; 3+ for deeper trees.
