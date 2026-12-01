@@ -2853,8 +2853,11 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             wake = self.__dict__.get("_rtc_after_call", {}).pop(msg_id, None)
             if wake is not None:  # its call ended mid-turn: the after-call turn runs next, the answer in its session
                 from gateway.response_filters import is_intentional_silence_response
-                unplayed = (released and bool(unspoken) and not voiced and bool(str(unspoken).strip())
-                            and not is_intentional_silence_response(unspoken))
+                # A failed turn's notice is no answer (its admission's committed outcome, ``_admission_outcome``).
+                failed = (outcome != ProcessingOutcome.SUCCESS
+                          or getattr(event, "_admission_outcome", None) == "failed")
+                unplayed = (released and not failed and bool(unspoken) and not voiced
+                            and bool(str(unspoken).strip()) and not is_intentional_silence_response(unspoken))
                 await self._rtc_after_call_next(wake, unplayed)
             elif unspoken:  # the call ended during the turn: its final answer goes to the room instead of nowhere
                 await self.send(room_id, unspoken)

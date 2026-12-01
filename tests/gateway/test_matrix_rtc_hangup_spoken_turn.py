@@ -193,6 +193,26 @@ async def test_no_note_without_an_unplayed_substantive_answer(monkeypatch, tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["admission-failed", "hook-failure"])
+async def test_a_failed_spoken_turns_notice_is_not_an_unplayed_answer(monkeypatch, tmp_path, failure):
+    """Its admission committed ``failed`` (recorded on the event by ingress), or the hook reports a failure: the
+    held text is the failure notice, so no note claims an unplayed reply; the after-call turn still runs once."""
+    adapter, turns, posted, runner = _rig(monkeypatch, tmp_path)
+    spoken = await _spoken(adapter)
+    await _hang_up(adapter, "hung up")
+    await adapter.send(ROOM, "The admitted turn failed.", reply_to=REQUEST)
+    if failure == "admission-failed":
+        spoken._admission_outcome = "failed"
+    await adapter.on_processing_complete(
+        spoken, ProcessingOutcome.FAILURE if failure == "hook-failure" else ProcessingOutcome.SUCCESS)
+    (wake,) = turns
+    staged = _cue_capture(runner)
+    await _live(runner, _restored(runner, wake), _result(final_response="[SILENT]"))
+
+    assert [n for notes in staged for n in notes] == [] and posted == []
+
+
+@pytest.mark.asyncio
 async def test_a_bare_call_end_gets_no_note(monkeypatch, tmp_path):
     adapter, turns, posted, runner = _rig(monkeypatch, tmp_path)
     adapter._test_call["live"] = False
