@@ -1185,6 +1185,7 @@ class MatrixRTCService:
         if call.state == "ended":
             return
         call.state, call.ended_reason = "ended", reason
+        waiting = tuple(call.pending)  # spoken requests of this call still in their turns: no voice waits for them now
         call.pending.clear()  # answers arriving after hangup are never spoken (not even into a later call)
         logger.info("Matrix RTC: call %s in %s ended (%s)", call.call_id, call.room_id, reason)
         if call.marks:
@@ -1203,7 +1204,7 @@ class MatrixRTCService:
         await self._release(call)
         if call.connected:  # the room leaves call mode: one wake of its session, the call's end and anything unread
             try:
-                await self.host._rtc_call_ended(call.room_id, call.call_id, reason)
+                await self.host._rtc_call_ended(call.room_id, call.call_id, reason, waiting)
             except Exception as exc:
                 logger.warning("Matrix RTC: call-end delivery for %s failed: %s", call.room_id, _safe(exc))
 

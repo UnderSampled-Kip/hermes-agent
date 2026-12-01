@@ -165,7 +165,10 @@ class MatrixEditMixin:
         if base.version_id != target_id:
             metadata["previous_edit_id"] = base.version_id
         allow_silent = bool((getattr(self.config, "extra", None) or {}).get("allow_silent_replies", False))
-        await self.handle_message(MessageEvent(
+        edit = MessageEvent(
             text=diff, message_type=MessageType.TEXT, source=source, raw_message=content, message_id=event_id,
             user_id=sender, user_name=display_name, reply_expected=False if allow_silent else None,
-            reply_anchor_override=target_id, allow_gateway_control=False, metadata=metadata))
+            reply_anchor_override=target_id, allow_gateway_control=False, metadata=metadata)
+        if edit.reply_expected is not False:
+            self._rtc_revoke_released(edit)
+        await self.handle_message(edit)

@@ -376,6 +376,10 @@ def _merge_sticky_events(sync_data: dict[str, Any]) -> None:
             timeline.get("events") or ())
 
 
+# A spoken request still in its turn when its call ends: how long the call's end waits for it to settle (then joins it),
+# and how long it then waits for the room's session to come free.
+AFTER_CALL_WAIT_S = 120.0
+AFTER_CALL_IDLE_S = 30.0
 _RTC_REQUEST_PREFIX = "rtc-"  # message id of a handed-off voice request; its turn's answer replies to it
 _RTC_SPOKEN_PREFIX = "rtc-spoken:"  # synthetic id of a voice answer that was spoken, not posted
 _RTC_RING_PREFIX = "rtc-ring-"  # message id of a ring's wake turn; its answer is never posted
@@ -2145,13 +2149,16 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             body = ""  # transport filename, not user text
         allow_silent = bool((getattr(self.config, "extra", None) or {}).get("allow_silent_replies", False))
         reply_expected = False if allow_silent and extra.get("message_type") != MessageType.COMMAND else None
-        return MessageEvent(
+        event = MessageEvent(
             text=body, source=source, raw_message=source_content, message_id=event_id,
             reply_to_message_id=reply_to, reply_to_text=reply_to_text, reply_to_author_id=reply_to_author_id,
             reply_to_author_name=reply_to_author_name,
             reply_expected=reply_expected,
             # Top-level sender fields mirror source.* — downstream prompt code reads them.
             user_id=sender, user_name=display_name, **extra)
+        if reply_expected is not False:
+            self._rtc_revoke_released(event)
+        return event
 
     async def _handle_text_message(
         self, room_id: str, sender: str, event_id: str, event_ts: float, source_content: dict,
@@ -2447,8 +2454,13 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
                         "receipt_sent": receipted})
         return out
 
-    async def _rtc_call_ended(self, room_id: str, call_id: str, reason: str) -> None:
-        """The room leaves call mode: one turn of its session for the call's end and the texts still unread."""
+    async def _rtc_call_ended(self, room_id: str, call_id: str, reason: str, waiting: tuple = ()) -> None:
+        """The room leaves call mode: one turn of its session for the call's end and the texts still unread.
+
+        ``waiting``: this call's spoken requests still in their turns. No voice waits for their answers now, so a bare
+        silence marker from such a turn is no "needed a reply" warning (``reply_released``). If one of them is the turn
+        running now, the call's end does not join it: it runs after that turn settles, and the turn's answer, kept
+        from the room, is in the session for it (``_rtc_after_call``)."""
         from plugins.platforms.matrix.rtc.call_room import CALL_ENDED_TEXT
         await self._rtc_rooms.flush(room_id, everything=True)
         unread = self._rtc_rooms.release(room_id)
@@ -2470,6 +2482,52 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             media_urls=[u for u, _ in media], media_types=[t for _, t in media])
         for event in unread:
             wake.absorb_reply_expected(event)
+        released = self.__dict__.setdefault("_rtc_released_requests", {})
+        for request_id in waiting:
+            released[request_id] = room_id
+        while len(released) > 64:
+            released.pop(next(iter(released)))
+        running = self.__dict__.get("_rtc_active_requests", {}).get(room_id)
+        if running and running in waiting:
+            self.__dict__.setdefault("_rtc_after_call", {})[running] = wake
+            task = asyncio.create_task(self._rtc_after_call_deadline(running, wake))
+            self._reaction_redaction_tasks.add(task)
+            task.add_done_callback(self._reaction_redaction_tasks.discard)
+            return
+        await self.handle_message(wake)
+
+    def reply_released(self, event: MessageEvent) -> bool:
+        """The gateway's question at a turn's final: is this a spoken request whose call ended during its turn (and no
+        message since asked for a reply in its room)? Then its answer is owed to no voice and a bare marker is silence."""
+        return self._is_spoken_request(event) and str(event.message_id) in self.__dict__.get("_rtc_released_requests", {})
+
+    def _rtc_revoke_released(self, event: MessageEvent) -> None:
+        """A message that may need a reply reached a room whose ended call's spoken turn is still running: it may have
+        joined that turn, so the turn's reply is owed again, and the after-call turn waiting on it inherits the ask."""
+        room_id = event.source.chat_id
+        released = self.__dict__.get("_rtc_released_requests", {})
+        for request_id in [r for r, room in released.items() if room == room_id]:
+            released.pop(request_id, None)
+            wake = self.__dict__.get("_rtc_after_call", {}).get(request_id)
+            if wake is not None:
+                wake.absorb_reply_expected(event)
+
+    async def _rtc_after_call_deadline(self, request_id: str, wake: MessageEvent) -> None:
+        """Bounded wait: a spoken turn still running ``AFTER_CALL_WAIT_S`` after its call ended gets the call's end as
+        any running turn would (and its answer is then posted when it finishes, as before)."""
+        await asyncio.sleep(AFTER_CALL_WAIT_S)
+        if self.__dict__.get("_rtc_after_call", {}).get(request_id) is wake:
+            self.__dict__["_rtc_after_call"].pop(request_id, None)
+            logger.info("Matrix: spoken request %s still running %.0f s after its call ended; the call's end joins it",
+                        request_id, AFTER_CALL_WAIT_S)
+            await self.handle_message(wake)
+
+    async def _rtc_after_call_when_idle(self, wake: MessageEvent) -> None:
+        """The after-call turn, once the spoken turn it waited for has released the room's session (bounded)."""
+        key, loop = self._event_session_key(wake), asyncio.get_running_loop()
+        deadline = loop.time() + AFTER_CALL_IDLE_S
+        while key in self._active_sessions and loop.time() < deadline:
+            await asyncio.sleep(0.05)
         await self.handle_message(wake)
 
     async def _rtc_ring_wake(self, room_id: str, user_id: str) -> None:
@@ -2783,7 +2841,13 @@ class MatrixAdapter(MatrixEditMixin, MatrixReactionMixin, MatrixReplyContextMixi
             if self._rtc is not None and msg_id:
                 self._rtc.note_turn_complete(msg_id, outcome == ProcessingOutcome.SUCCESS)
             unspoken = self.__dict__.get("_rtc_unspoken", {}).pop(msg_id, None)
-            if unspoken:  # the call ended during the turn: its final answer goes to the room instead of nowhere
+            self.__dict__.get("_rtc_released_requests", {}).pop(msg_id, None)
+            wake = self.__dict__.get("_rtc_after_call", {}).pop(msg_id, None)
+            if wake is not None:  # its call ended mid-turn: the after-call turn now runs, the answer in its session
+                task = asyncio.create_task(self._rtc_after_call_when_idle(wake))
+                self._reaction_redaction_tasks.add(task)
+                task.add_done_callback(self._reaction_redaction_tasks.discard)
+            elif unspoken:  # the call ended during the turn: its final answer goes to the room instead of nowhere
                 await self.send(room_id, unspoken)
             await self._rtc_rooms.flush(room_id)  # what was said while the turn held the session
             return
