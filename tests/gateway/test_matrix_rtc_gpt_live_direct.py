@@ -82,9 +82,8 @@ def test_the_call_is_created_as_codex_does_with_hermes_own_login():
     assert body["sdp"] == "v=0\r\noffer" and body["session"]["instructions"] == "Be brief."
     assert body["session"]["delegation"] == {"type": "client"} and body["session"]["model"] == d.DEFAULT_MODEL
     assert body["session"]["initial_items"] == [{"type": "message", "role": "developer", "content": [
-        {"type": "input_text", "text": "Alex asked about the disk earlier.\n\nsuggested opening: Hi, about the disk.\n\n"
-                                       "Speak first: greet the caller now, before they say anything, with the suggested "
-                                       "opening in your own words. If they speak first, answer them instead."}]}]
+        {"type": "input_text", "text": "Alex asked about the disk earlier."}]}]  # the opening waits for ``greet``
+    assert live.opening_cue == d.OPENING_CUE.format(line='"Hi, about the disk."')
     assert headers["Authorization"] == f"Bearer {FAKE_JWT}" and headers["ChatGPT-Account-ID"] == "acct-1"
     assert headers["openai-alpha"] == "quicksilver=v2" and headers["originator"] == "hermes-agent" and headers["x-session-id"]
     assert http.ws_calls[0][0] == "wss://api.openai.com/v1/live/rtc_abc123"
@@ -133,10 +132,9 @@ def _startup(**open_kw):
     return part["text"]
 
 
-def test_a_fresh_call_asks_the_voice_to_greet_first():
-    assert _startup(opening="Hi!").endswith("Speak first: greet the caller now, before they say anything, with the "
-                                            "suggested opening in your own words. If they speak first, answer them "
-                                            "instead.")
+def test_a_fresh_calls_opening_is_kept_for_the_cue_and_without_one_the_voice_is_asked_to_greet_first():
+    assert _startup(opening="Hi!") is None  # no startup duplicate of the line the cue says
+    assert _startup(memory="m", opening="Hi!") == "m"
     assert _startup(welcome=True) == ("brief: missing\n\nSpeak first: greet the caller now, before they say anything. "
                                       "If they speak first, answer them instead.")
 
