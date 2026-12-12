@@ -65,3 +65,16 @@ def test_without_a_last_request_size_the_usage_is_one_request(billing):
     for bogus in (0, -5, True, "46569"):
         assert NativeHost(_agent(), runtime).record_usage(
             dict(SUMMED), [], last_prompt_tokens=bogus)["last_prompt_tokens"] == sum(CALLS)
+
+
+def test_a_runtime_reported_window_is_confirmed_for_the_route():
+    """As upstream's app-server path (7e3c0629cbb): the window the runtime reported for the turn's route is a source,
+    not a guess, so the idle context read may keep it."""
+    from agent.context_default_record import was_context_confirmed
+    agent = _agent()
+    agent.context_compressor.model, agent.context_compressor.base_url = "gpt-test", "https://example.invalid/v1"
+    runtime = _Runtime()
+    runtime.billing = "estimated"
+    NativeHost(agent, runtime).record_usage(dict(SUMMED), [], context_window=258_400)
+    assert agent.context_compressor.context_length == 258_400
+    assert was_context_confirmed(258_400, "gpt-test", "https://example.invalid/v1")

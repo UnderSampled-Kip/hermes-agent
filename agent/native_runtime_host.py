@@ -683,6 +683,9 @@ def _record_estimated_usage(agent: Any, label: str, usage: Optional[dict[str, An
             compressor.update_from_response(context)
             if isinstance(context_window, int) and context_window > 0:
                 compressor.context_length = context_window
+                from agent.context_default_record import confirm_context_length
+                # The runtime reported this window for the turn's route: an idle read may keep it.
+                confirm_context_length(context_window, getattr(compressor, "model", ""), getattr(compressor, "base_url", ""))
         except Exception:
             logger.debug("%s usage update failed", label, exc_info=True)
     if isinstance(messages, list):
