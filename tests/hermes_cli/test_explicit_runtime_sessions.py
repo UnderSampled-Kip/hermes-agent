@@ -118,8 +118,11 @@ def test_classic_cli_over_a_launch_policy_refuses_runtime_instead_of_dropping_it
         CLIModelSwitchMixin._handle_model_switch(stub, typed)
         assert any("--runtime" in line and "launch policy" in line for line in out), (typed, out)
     assert toggled == []
-    # The bare toggle word is upstream's profile toggle (a config write), not this session's runtime.
-    CLIModelSwitchMixin._handle_model_switch(stub, "/model --runtime codex")
+    out.clear()
+    CLIModelSwitchMixin._handle_model_switch(stub, "/model --runtime codex")              # bare: this session's too
+    assert any("--runtime" in line and "launch policy" in line for line in out), out
+    # Only an explicit --global is the profile's Codex toggle (a config write), not this session's runtime.
+    CLIModelSwitchMixin._handle_model_switch(stub, "/model --runtime codex --global")
     assert toggled == ["/model codex"]
 
 

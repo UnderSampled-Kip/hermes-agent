@@ -1043,10 +1043,10 @@ class CLIModelSwitchMixin:
           /model <name> --provider <provider> — switch provider + model
           /model <name> --reasoning <level>   — switch and set reasoning effort in one step
           /model --provider <provider>        — switch to provider, auto-detect model
-          /model --runtime <runtime> [--session] — run this session on a registered runtime (``hermes``,
+          /model --runtime <runtime>           — run this session on a registered runtime (``hermes``,
                                                 ``claude-code``, ``codex``...), same provider and model; with
                                                 ``<name>``/``--provider`` in any order; ``auto`` clears the choice
-          /model --runtime [auto|codex_app_server] — the profile's Codex toggle (see _handle_codex_runtime)
+          /model --runtime [auto|codex_app_server] --global — the profile's Codex toggle (_handle_codex_runtime)
           /model reset                        — back to config.yaml's model (keeps history)
 
         Switches are session-scoped unless ``model.persist_switch_by_default`` or ``--global``; a runtime-only switch
@@ -1141,11 +1141,11 @@ class CLIModelSwitchMixin:
     def _handle_codex_runtime(self, cmd_original: str) -> None:
         """Handle the profile Codex toggle (``model.openai_runtime``, written to config.yaml).
 
-        Usage (alone, or with ``--global``; ``--session``, a model or ``--provider`` make it a session choice):
-            /model --runtime                     — show current state
-            /model --runtime auto                — Hermes default (chat_completions)
-            /model --runtime codex_app_server    — hand turns to codex subprocess
-            /model --runtime on / off            — synonyms for the above
+        Usage (a profile write is explicit; without ``--global`` the same words choose this session's runtime):
+            /model --runtime                              — show current state
+            /model --runtime auto --global                — Hermes default (chat_completions)
+            /model --runtime codex_app_server --global    — hand turns to codex subprocess
+            /model --runtime on / off --global            — synonyms for the above
         """
         from cli import _cprint
         from hermes_cli import codex_runtime_switch as crs

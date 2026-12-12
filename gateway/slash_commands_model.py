@@ -890,7 +890,7 @@ class GatewayModelCommandsMixin:
     # -------------------------------------------------- /codex-runtime, /personality
 
     async def _handle_codex_runtime_command(self, event: MessageEvent, args: Optional[str] = None) -> str:
-        """Handle /codex-runtime and the profile Codex toggle ``/model --runtime [auto|codex_app_server]`` (``args`` =
+        """Handle the profile Codex toggle ``/model --runtime [auto|codex_app_server] --global`` (``args`` =
         what follows the flag; a session's runtime choice is ``/model``'s own ``--runtime``); a real change
         evicts the cached agent so the new api_mode applies on the next message (avoids prompt-cache
         invalidation mid-session)."""

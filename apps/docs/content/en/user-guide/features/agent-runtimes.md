@@ -29,7 +29,7 @@ Precedence, highest first:
    - `hermes` (`default`) is a runtime like the others: it runs ordinary Hermes even where a pin or default would pick a native runtime. `auto` is not a runtime: it clears the session's choice so the order below decides again.
    - A model or provider change keeps the session's runtime when the new route can run it (`anthropic` and `claude-code` both run on `claude_code`). When it cannot, the change still happens, without the runtime, and the reply says so.
    - An explicit combination that cannot run (`--provider claude-code --runtime hermes`) is refused as a whole.
-   - `/model --runtime [auto|codex_app_server|on|off|...]` alone (or with `--global`) is the profile's [Codex toggle](./codex-app-server-runtime.md#enabling), which writes `model.openai_runtime` to config.yaml, as before; with `--session` (`/model --runtime codex --session`) the same names choose this session's runtime instead.
+   - A profile write is always explicit: `/model --runtime [auto|codex_app_server|on|off] --global` is the profile's [Codex toggle](./codex-app-server-runtime.md#enabling), which writes `model.openai_runtime` to config.yaml. Without `--global` the same names choose this session's runtime (`codex` and `codex_app_server`, `hermes` and `default` are each one runtime).
 
    A CLI session owned by a gateway launch policy has no runtime slot and refuses `--runtime` with a message. Surfaces that store only a provider (`model.provider` and `/model --global`, a local session's launch policy, the API server's model lock) have no runtime slot: they follow config, and `--runtime` there is refused with a message rather than dropped.
 2. **Profile pin**, `runtime.agent` in the profile's `config.yaml`.

@@ -596,7 +596,7 @@ async def test_codex_runtime_grant_runs_model_runtime_but_not_a_model_switch():
     runner = _gated(["codex-runtime"])
     runner._handle_codex_runtime_command = AsyncMock(return_value="runtime-ran")
     src = _make_source(user_id="999")
-    assert await runner._handle_message(_make_event("/model --runtime auto", src)) == "runtime-ran"
+    assert await runner._handle_message(_make_event("/model --runtime auto --global", src)) == "runtime-ran"
     assert "⛔" in await runner._handle_message(_make_event("/model gpt-5", src))
     runner._handle_codex_runtime_command.assert_awaited_once()
 

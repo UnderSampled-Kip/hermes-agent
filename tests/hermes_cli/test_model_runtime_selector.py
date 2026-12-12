@@ -62,15 +62,17 @@ def _pick(runtime="", model="", provider="", *, current="openrouter", held=""):
 # ---------------------------------------------------------------- one routing rule, one parser
 
 @pytest.mark.parametrize("args,toggle", [
-    ("--runtime", ""), ("--runtime --global", ""), ("--runtime codex", "codex"), ("--runtime codex_app_server", "codex_app_server"),
-    ("--runtime auto", "auto"), ("--runtime hermes", "hermes"), ("--runtime default", "default"), ("--runtime off", "off"),
-    ("--runtime codex --global", "codex"), ("--global --runtime auto", "auto"),
-    ("--runtime bogus", "bogus"),                                         # unknown: the toggle names its vocabulary
-    ("--runtime claude-code", None), ("--runtime claude_code", None), ("--runtime claude", None),  # registered, not the toggle's
-    ("--runtime codex --session", None), ("--session --runtime codex_app_server", None),
-    ("--runtime hermes --session", None), ("--runtime auto --session", None),
+    ("--runtime", ""), ("--runtime --global", ""),                       # the state, read-only
+    ("--runtime codex --global", "codex"), ("--global --runtime codex_app_server", "codex_app_server"),
+    ("--runtime auto --global", "auto"), ("--runtime hermes --global", "hermes"), ("--runtime off --global", "off"),
+    ("--runtime bogus --global", "bogus"),                               # unknown: the toggle names its vocabulary
+    ("--runtime claude-code --global", None),                            # no profile toggle: the parser refuses it
+    # without --global, every runtime word is this session's choice: no name is special-cased
+    ("--runtime codex", None), ("--runtime codex_app_server", None), ("--runtime auto", None), ("--runtime hermes", None),
+    ("--runtime default", None), ("--runtime claude-code", None), ("--runtime claude_code", None), ("--runtime claude", None),
+    ("--runtime codex --session", None), ("--session --runtime codex_app_server", None), ("--runtime bogus", None),
     ("gpt-x --runtime codex", None), ("--runtime codex gpt-x", None), ("--provider openai --runtime codex", None),
-    ("--runtime claude-code --global", None), ("gpt-x", None), ("", None)])
+    ("gpt-x", None), ("", None)])
 def test_one_rule_splits_the_profile_toggle_from_a_session_choice(args, toggle):
     assert crs.runtime_flag_args(args) == toggle
 
@@ -150,7 +152,7 @@ def test_a_held_runtime_rides_along_where_it_can_run_and_is_dropped_out_loud_whe
 
 # ---------------------------------------------------------------- surfaces
 
-def test_classic_cli_routes_session_forms_to_the_selector_and_the_bare_toggle_to_the_profile(monkeypatch):
+def test_classic_cli_routes_session_forms_to_the_selector_and_only_global_to_the_profile(monkeypatch):
     import cli as cli_mod
     from hermes_cli.cli_model_switch_mixin import CLIModelSwitchMixin
     import hermes_cli.cli_model_switch_mixin as mixin
@@ -160,12 +162,12 @@ def test_classic_cli_routes_session_forms_to_the_selector_and_the_bare_toggle_to
                         types.SimpleNamespace(success=False, error_message="stop"))
     stub = types.SimpleNamespace(_gateway_session_open=False, _explicit_runtime="", model="m", provider="openai",
                                  base_url="", config={}, agent=None, _handle_codex_runtime=toggles.append)
-    for typed in ("/model --runtime claude-code", "/model --runtime codex --session", "/model --session --runtime codex_app_server",
-                  "/model --runtime hermes --session", "/model --runtime auto --session", "/model x --runtime codex"):
+    for typed in ("/model --runtime claude-code", "/model --runtime codex", "/model --runtime codex_app_server --session",
+                  "/model --runtime hermes", "/model --runtime auto", "/model x --runtime codex"):
         CLIModelSwitchMixin._handle_model_switch(stub, typed)
     assert picks == [("", "claude-code"), ("", "codex"), ("", "codex_app_server"), ("", "hermes"), ("", "auto"), ("x", "codex")]
-    CLIModelSwitchMixin._handle_model_switch(stub, "/model --runtime codex")
-    CLIModelSwitchMixin._handle_model_switch(stub, "/model --runtime codex_app_server --global")
+    CLIModelSwitchMixin._handle_model_switch(stub, "/model --runtime codex --global")
+    CLIModelSwitchMixin._handle_model_switch(stub, "/model --global --runtime codex_app_server")
     assert toggles == ["/model codex", "/model codex_app_server"]
 
 
@@ -191,9 +193,9 @@ def test_gateway_including_matrix_routes_by_the_same_rule_and_grants(monkeypatch
     runner._handle_model_command_locked, runner._handle_codex_runtime_command = selector, toggle
     runner._model_switch_lock = contextlib.nullcontext
     runner._check_slash_access = lambda source, key: granted.append(key)
-    for text in ("/model --runtime claude-code", "/model --runtime codex --session", "/model --runtime codex"):
+    for text in ("/model --runtime claude-code", "/model --runtime codex", "/model --runtime codex --global"):
         asyncio.run(runner._handle_model_command(_gateway_event(text)))
-    assert seen == [("session", "--runtime claude-code"), ("session", "--runtime codex --session"), ("profile", "codex")]
+    assert seen == [("session", "--runtime claude-code"), ("session", "--runtime codex"), ("profile", "codex")]
     assert granted == ["model-runtime"]                    # only the config write needs the toggle's own grant
     assert slash_access.invocation_keys("model", "--runtime codex --session") == ("model",)
 
@@ -203,7 +205,7 @@ def test_tui_mirrors_a_session_choice_to_the_live_agent_and_never_the_toggle(mon
     applied = []
     monkeypatch.setattr(srv, "_apply_model_switch", lambda sid, session, arg: applied.append(arg) or {"warning": ""})
     session = {"agent": types.SimpleNamespace(), "running": False}
-    srv._mirror_slash_side_effects("sid", session, "/model --runtime claude-code --session")
     srv._mirror_slash_side_effects("sid", session, "/model --runtime codex")
-    assert applied == ["--runtime claude-code --session"]
+    srv._mirror_slash_side_effects("sid", session, "/model --runtime codex --global")
+    assert applied == ["--runtime codex"]
 

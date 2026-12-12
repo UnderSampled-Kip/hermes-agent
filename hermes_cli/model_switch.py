@@ -566,7 +566,7 @@ MODEL_SWITCH_ERROR_TEXT = {
     MODEL_SWITCH_ERR_RUNTIME_WITH_GLOBAL: (
         "/model --runtime is saved with this session only: config selects the runtime for new sessions "
         "(runtime.provider_defaults, or a runtime-owned provider such as codex or claude-code; "
-        "`/model --runtime codex|auto` alone is the profile's Codex toggle)."),
+        "`/model --runtime codex|auto --global` is the profile's Codex toggle)."),
     MODEL_SWITCH_ERR_RESET_WITH_FLAGS: (
         "/model reset takes no flags — it clears this session's model override so the "
         "configured default applies again.")}

@@ -1,5 +1,6 @@
-"""Shared logic for the profile Codex toggle, ``/model --runtime [auto|codex_app_server]`` (CLI and gateway call into
-this module). Choosing a runtime for one session (any registered runtime) is ``/model``'s own ``--runtime`` flag."""
+"""Shared logic for the profile Codex toggle, ``/model --runtime [auto|codex_app_server] --global`` (CLI and gateway
+call into this module). ``/model --runtime <runtime>`` without ``--global`` chooses this session's runtime (any
+registered runtime): that is ``/model``'s own ``--runtime`` flag."""
 
 from __future__ import annotations
 
@@ -64,10 +65,10 @@ def runtime_flag_args(model_args: str) -> Optional[str]:
     """The toggle's argument string (``""`` = show state) when the /model arguments are this profile toggle's form,
     else ``None``. Every /model surface routes on this.
 
-    The toggle form is ``--runtime`` alone, or ``--runtime <word>`` with at most an explicit ``--global`` beside it,
-    unless the word is a registered runtime outside the toggle's vocabulary (such as ``claude-code``). That one, and
-    any runtime with ``--session``, a model or ``--provider``, is this session's runtime choice, which ``/model``'s own
-    parser takes. An unknown word stays the toggle's, which names its vocabulary."""
+    A profile write is always explicit: the toggle form is ``--runtime <word> --global`` (either order), unless the
+    word is a registered runtime outside the toggle's vocabulary (such as ``claude-code``, which has no profile toggle;
+    ``/model``'s parser refuses it with ``--global``). ``--runtime`` alone shows the state. Any other ``--runtime``,
+    bare included, is this session's runtime choice, which ``/model``'s own parser takes."""
     tokens = (model_args or "").split()
     if RUNTIME_FLAG not in (t.lower() for t in tokens):
         return None
@@ -76,6 +77,8 @@ def runtime_flag_args(model_args: str) -> Optional[str]:
         return None
     if len(rest) == 1:
         return ""
+    if len(rest) == len(tokens):  # no --global: this session's runtime
+        return None
     return None if not is_toggle_value(rest[1]) and _registered_runtime(rest[1]) else rest[1]
 
 
@@ -180,7 +183,8 @@ def _session_hint() -> str:
     except Exception:
         names = []
     listed = f" ({', '.join(names)})" if names else ""
-    return f"\nthis session only: /model --runtime <runtime> --session{listed}; --runtime auto --session clears it"
+    return (f"\nthis session only: /model --runtime <runtime>{listed}; --runtime auto clears it"
+            f"\nprofile: /model --runtime <auto|codex_app_server> --global")
 
 
 def apply(
