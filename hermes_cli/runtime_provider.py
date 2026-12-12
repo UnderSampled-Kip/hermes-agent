@@ -613,8 +613,22 @@ def _maybe_apply_legacy_runtime(*, provider: str, api_mode: str, model_cfg: Opti
     from agent.agent_runtime import get_runtime, runtime_names
     runtime = get_runtime(legacy)
     if runtime is None:
-        raise RuntimeSelectionError(f"legacy model.openai_runtime selects unavailable runtime {legacy!r}; "
-                                    f"registered runtimes: {sorted(runtime_names())}")
+        raise RuntimeSelectionError(f"legacy model.openai_runtime selects unavailable runtime {legacy!r} (its plugin is "
+                                    f"not installed or enabled for this profile: `hermes plugins list`); registered "
+                                    f"runtimes: {sorted(runtime_names())}")
+    if runtime.api_mode and runtime.forward_api_modes:
+        # Legacy meant the runtime's own login. Here it would be handed this provider's credential (and its billing):
+        # that takes an explicit choice, never this deprecated key.
+        own = _owned_provider_of(runtime.name)
+        name = (requested_provider or provider or "").strip().lower()
+        choices = [f"`model.provider: {own}` (its own login, as before)"] if own else []
+        if _static_runtime_refusal(name, runtime.name, configured=True) is None:
+            choices.append(f"`runtime.provider_defaults: {{{name}: {runtime.name}}}` (Hermes's {name} credential, "
+                           "billed to it)")
+        raise RuntimeSelectionError(
+            f"legacy model.openai_runtime: {legacy} no longer picks the runtime for provider {provider!r}: it would run "
+            f"on Hermes's {provider} credential instead of its own login. Choose explicitly"
+            f"{': ' + ' or '.join(choices) if choices else ''}, and remove model.openai_runtime.")
     if not runtime.eligible(provider, requested_provider):
         raise RuntimeSelectionError(f"legacy model.openai_runtime runtime {legacy!r} cannot serve provider "
                                     f"{provider!r}; refusing to fall back")

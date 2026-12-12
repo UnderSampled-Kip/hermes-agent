@@ -77,8 +77,8 @@ def test_keyless_endpoint_and_profile_key_still_resolve(tmp_path, monkeypatch, m
 
 
 @pytest.mark.parametrize("model_extra,kwargs,expect", [
-    # The codex app-server authenticates with its own login and never sends the resolved key.
-    ({"provider": "custom:FakeUp", "openai_runtime": "codex_app_server"}, {}, "codex_app_server"),
+    # The deprecated selector never hands the resolved key to Codex: it fails closed, naming the explicit choices.
+    ({"provider": "custom:FakeUp", "openai_runtime": "codex_app_server"}, {}, "legacy_runtime_refused"),
     # A caller-supplied placeholder is a choice, not a synthesized stand-in for the unset variable.
     ({}, {"explicit_api_key": "no-key-required"}, "chat_completions"),
     # An explicit base_url replaces the selected entry's URL, not its key declaration.
@@ -90,6 +90,11 @@ def test_only_a_synthesized_placeholder_for_the_selected_entry_is_refused(tmp_pa
     from hermes_cli.runtime_provider import resolve_runtime_provider
 
     multiplexed(_named_profile(tmp_path, monkeypatch, key_env=True, model_extra=model_extra))
+    if expect == "legacy_runtime_refused":
+        from hermes_cli.runtime_provider import RuntimeSelectionError
+        with pytest.raises(RuntimeSelectionError, match="model.openai_runtime"):
+            resolve_runtime_provider(**kwargs)
+        return
     if expect == "missing_api_key":
         with pytest.raises(AuthError) as excinfo:
             resolve_runtime_provider(**kwargs)
