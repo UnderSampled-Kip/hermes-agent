@@ -1,6 +1,7 @@
-"""An explicit runtime (``/model --runtime``) in the classic CLI, the TUI and ACP: it survives a restart/resume and a
-model-only switch, clears when the provider changes, and a derived runtime (profile defaults, an owned provider) is never
-recorded as a choice. Synthetic runtimes and credential rungs; the switch pipeline is the real ``switch_model``."""
+"""An explicit runtime (``/model --runtime``) in the classic CLI, the TUI and ACP: it survives a restart/resume and any
+switch whose route can run it, is dropped (and said so) by a provider change that cannot, and a derived runtime
+(profile defaults, an owned provider) is never recorded as a choice. Synthetic runtimes and credential rungs; the switch
+pipeline is the real ``switch_model``."""
 import json
 import threading
 import types
@@ -61,7 +62,7 @@ def _cli_pick(cli, patches, target, provider="", runtime=""):
     return result
 
 
-def test_classic_cli_keeps_an_explicit_runtime_across_model_only_picks_and_restart_and_clears_it_on_a_provider_change(monkeypatch):
+def test_classic_cli_keeps_an_explicit_runtime_across_picks_and_restart_and_drops_it_where_the_provider_cannot_run_it(monkeypatch):
     import hermes_cli.cli_model_switch_mixin as mixin
     cli, patches = _cli()
     r = _cli_pick(cli, patches, "claude-x", "anthropic", "claude-code")   # a spelling; stored canonically
@@ -80,9 +81,12 @@ def test_classic_cli_keeps_an_explicit_runtime_across_model_only_picks_and_resta
     assert resumed._explicit_runtime == "claude_code" and resumed.provider == "anthropic"
     assert rp.resolve_runtime_provider(requested="anthropic", runtime_selection=resumed._explicit_runtime)["api_mode"] == "claude_code"
 
-    r3 = _cli_pick(cli, patches, "glm-x", "deepseek")                      # another provider: cleared
-    assert r3.runtime == "" and cli._explicit_runtime == "" and patches[-1]["runtime"] is None
-    assert patches[-1]["gateway_runtime"]["runtime"] is None
+    r3 = _cli_pick(cli, patches, "glm-x", "deepseek")                      # another provider that can run it: kept
+    assert r3.runtime == "claude_code" and cli._explicit_runtime == "claude_code"
+    monkeypatch.setattr(nr._REGISTRY["claude_code"], "forward_api_modes", ("anthropic_messages",))
+    r4 = _cli_pick(cli, patches, "glm-y", "openrouter")                           # one that cannot: lands without it, says so
+    assert r4.runtime == "" and cli._explicit_runtime == "" and patches[-1]["runtime"] is None
+    assert patches[-1]["gateway_runtime"]["runtime"] is None and "was not kept" in r4.warning_message
 
     # an older session row (no runtime field) resumes unchanged
     legacy, _ = _cli()
@@ -102,13 +106,21 @@ def test_classic_cli_never_records_a_derived_runtime_as_a_choice(world):
 def test_classic_cli_over_a_launch_policy_refuses_runtime_instead_of_dropping_it(monkeypatch):
     import cli as cli_mod
     from hermes_cli.cli_model_switch_mixin import CLIModelSwitchMixin
-    out = []
+    out, toggled = [], []
     monkeypatch.setattr(cli_mod, "_cprint", lambda text="": out.append(text))
     stub = types.SimpleNamespace(_gateway_session_open=True, _explicit_runtime="", model="m", provider="p", requested_provider="p",
                                  _model_switch_one_turn=False, _model_command_context=lambda *a, **k: None,
-                                 config={}, agent=None)
+                                 config={}, agent=None, _handle_codex_runtime=toggled.append)
+    # Every session form: a runtime only a plugin registers, a toggle word with --session, a model beside it.
+    for typed in ("/model --runtime claude-code", "/model --runtime codex --session", "/model --session --runtime hermes",
+                  "/model m --runtime codex", "/model --runtime auto --session"):
+        out.clear()
+        CLIModelSwitchMixin._handle_model_switch(stub, typed)
+        assert any("--runtime" in line and "launch policy" in line for line in out), (typed, out)
+    assert toggled == []
+    # The bare toggle word is upstream's profile toggle (a config write), not this session's runtime.
     CLIModelSwitchMixin._handle_model_switch(stub, "/model --runtime codex")
-    assert any("--runtime" in line and "launch policy" in line for line in out), out
+    assert toggled == ["/model codex"]
 
 
 # ---------------------------------------------------------------- TUI
@@ -137,7 +149,7 @@ def _tui_agent():
     return agent
 
 
-def test_tui_keeps_an_explicit_runtime_across_model_only_picks_and_rebuilds_and_clears_it_on_a_provider_change(server):
+def test_tui_keeps_an_explicit_runtime_across_picks_and_rebuilds_and_drops_it_where_the_provider_cannot_run_it(server, monkeypatch):
     agent, session = _tui_agent(), {}
     session["agent"] = agent
     server._apply_model_switch("sid", session, "claude-x --provider anthropic --runtime codex", count_switch=False)
@@ -156,8 +168,11 @@ def test_tui_keeps_an_explicit_runtime_across_model_only_picks_and_rebuilds_and_
         {**stored["model_override"], "api_mode": None}, stored["provider_override"])
     assert (runtime["provider"], runtime["api_mode"]) == ("anthropic", "codex_app_server")
 
-    server._apply_model_switch("sid", session, "glm-x --provider deepseek", count_switch=False)   # provider change: cleared
-    assert agent._explicit_runtime == "" and "runtime" not in session["model_override"]
+    server._apply_model_switch("sid", session, "glm-x --provider deepseek", count_switch=False)   # it can run it: kept
+    assert agent._explicit_runtime == "codex_app_server" and session["model_override"]["runtime"] == "codex_app_server"
+    monkeypatch.setattr(nr._REGISTRY["codex_app_server"], "forward_api_modes", ("codex_responses",))
+    out = server._apply_model_switch("sid", session, "glm-y --provider openrouter", count_switch=False)  # it cannot: dropped
+    assert agent._explicit_runtime == "" and "runtime" not in session["model_override"] and "was not kept" in out["warning"]
     assert "runtime" not in server._runtime_model_config(agent)
 
 

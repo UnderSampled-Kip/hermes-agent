@@ -49,7 +49,8 @@ it. New commands land often; `/help` in-session is always authoritative.
 /statusbar battery [on|off] Battery indicator in status bar (CLI)
 /statusbar indicator [style] TUI busy indicator: kaomoji|emoji|unicode|ascii (CLI)
 /timestamps (/ts) [on|off] Message timestamps (CLI)
-/model --runtime [auto|codex_app_server] Codex runtime toggle
+/model --runtime [auto|codex_app_server] Codex runtime toggle (profile config)
+/model --runtime <name> --session  Run this session on a runtime (hermes, claude-code, codex; auto clears)
 ```
 
 ### Tools & Skills

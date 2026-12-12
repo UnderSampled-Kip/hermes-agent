@@ -1,4 +1,5 @@
-"""Shared logic for the /model --runtime slash command (CLI and gateway call into this module)."""
+"""Shared logic for the profile Codex toggle, ``/model --runtime [auto|codex_app_server]`` (CLI and gateway call into
+this module). Choosing a runtime for one session (any registered runtime) is ``/model``'s own ``--runtime`` flag."""
 
 from __future__ import annotations
 
@@ -39,15 +40,43 @@ class CodexRuntimeStatus:
 
 
 RUNTIME_FLAG = "--runtime"
+_GLOBAL_FLAG = "--global"
+
+
+def is_toggle_value(value: str) -> bool:
+    """A word of this profile toggle's vocabulary (``auto``, ``codex_app_server`` and their synonyms)."""
+    raw = (value or "").strip().lower()
+    return _ARG_SYNONYMS.get(raw, raw) in VALID_RUNTIMES
+
+
+def _registered_runtime(value: str) -> bool:
+    """``value`` names a runtime of the host registry (a canonical name or spelling)."""
+    try:
+        from hermes_cli.plugins import discover_plugins
+        discover_plugins()
+        from agent.agent_runtime import get_runtime
+        return get_runtime((value or "").strip().lower()) is not None
+    except Exception:
+        return False
 
 
 def runtime_flag_args(model_args: str) -> Optional[str]:
-    """``/model --runtime [value]`` -> the runtime argument string (``""`` = show state); ``None`` when
-    the /model arguments are not the runtime form. Every /model surface routes on this."""
-    tokens = (model_args or "").strip().split(None, 1)
-    if not tokens or tokens[0].lower() != RUNTIME_FLAG:
+    """The toggle's argument string (``""`` = show state) when the /model arguments are this profile toggle's form,
+    else ``None``. Every /model surface routes on this.
+
+    The toggle form is ``--runtime`` alone, or ``--runtime <word>`` with at most an explicit ``--global`` beside it,
+    unless the word is a registered runtime outside the toggle's vocabulary (such as ``claude-code``). That one, and
+    any runtime with ``--session``, a model or ``--provider``, is this session's runtime choice, which ``/model``'s own
+    parser takes. An unknown word stays the toggle's, which names its vocabulary."""
+    tokens = (model_args or "").split()
+    if RUNTIME_FLAG not in (t.lower() for t in tokens):
         return None
-    return tokens[1].strip() if len(tokens) > 1 else ""
+    rest = [t for t in tokens if t.lower() != _GLOBAL_FLAG]
+    if len(tokens) - len(rest) > 1 or rest[0].lower() != RUNTIME_FLAG or len(rest) > 2:
+        return None
+    if len(rest) == 1:
+        return ""
+    return None if not is_toggle_value(rest[1]) and _registered_runtime(rest[1]) else rest[1]
 
 
 def parse_args(arg_string: str) -> tuple[Optional[str], list[str]]:
@@ -143,6 +172,17 @@ def _migration_lines(config: dict) -> list[str]:
     return lines
 
 
+def _session_hint() -> str:
+    """How to choose a runtime for this session only, naming the registered ones."""
+    try:
+        from agent.agent_runtime import runtime_names
+        names = sorted("hermes" if n == "default" else n for n in runtime_names())
+    except Exception:
+        names = []
+    listed = f" ({', '.join(names)})" if names else ""
+    return f"\nthis session only: /model --runtime <runtime> --session{listed}; --runtime auto --session clears it"
+
+
 def apply(
     config: dict, new_value: Optional[str], *, persist_callback=None) -> CodexRuntimeStatus:
     """Entry point for CLI and gateway. ``config`` is mutated in place when ``new_value`` is set
@@ -158,6 +198,7 @@ def apply(
         msg = (
             f"openai_runtime: {current}\n"
             f"codex CLI: {'OK ' + (ver or '') if ok else 'not available — ' + (ver or 'install with `npm i -g @openai/codex`')}"
+            f"{_session_hint()}"
         )
         return CodexRuntimeStatus(success=True, new_value=current, old_value=current, message=msg)
 

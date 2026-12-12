@@ -136,14 +136,19 @@ def test_session_without_an_explicit_runtime_keeps_following_config(store_factor
     assert runner._session_model_overrides[key]["api_mode"] == "chat_completions"
 
 
-def test_switch_to_another_provider_clears_the_saved_runtime(store_factory):
+def test_switch_to_another_provider_keeps_a_runtime_it_can_run_and_otherwise_lands_without_it(store_factory, monkeypatch):
     store = store_factory()
     key = store.get_or_create_session(_source()).session_key
     runner = _runner(store)
     _switch(runner, key, "claude-sonnet-5-5", "anthropic", "codex")
     assert store.get_model_override(key)["runtime"] == "codex_app_server"
-    result, error = _switch(runner, key, "gpt-x", "deepseek", current_provider="anthropic")
-    assert error is None and result.runtime == ""
+    result, error = _switch(runner, key, "glm-x", "zai", current_provider="anthropic")   # the picker's shape
+    assert error is None and result.runtime == "codex_app_server"
+    assert store_factory().get_model_override(key)["runtime"] == "codex_app_server"
+    monkeypatch.setattr(nr._REGISTRY["codex_app_server"], "forward_api_modes", ("codex_responses",))
+    result, error = _switch(runner, key, "gpt-x", "deepseek", current_provider="zai")
+    assert error is None and result.runtime == "" and result.target_provider == "deepseek"
+    assert "runtime codex_app_server was not kept for provider deepseek" in result.warning_message
     assert "runtime" not in runner._session_model_overrides[key]
     assert "runtime" not in store_factory().get_model_override(key)
 

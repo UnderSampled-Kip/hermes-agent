@@ -538,6 +538,68 @@ def select_runtime(*, provider: str, api_mode: str, requested_provider: str = ""
     return rt.api_mode
 
 
+def _static_runtime_refusal(provider: str, name: str, model: str = "", *, configured: bool = False) -> Optional[str]:
+    """Why ``provider`` cannot run on runtime ``name``, judged from registries alone (no credential is resolved), or None.
+    A ``configured`` pairing (``runtime.provider_defaults``) is the user's own claim about its endpoint: only its auth
+    kind is checked."""
+    from agent.agent_runtime import get_runtime
+    owner = runtime_owned_profile(provider)
+    if owner is not None:
+        return None if owner.runtime == name else f"provider {provider!r} runs only on runtime {owner.runtime!r}"
+    rt = get_runtime(name)
+    if rt is None:
+        return f"unknown runtime {name!r}"
+    if not rt.api_mode:
+        return None
+    if not rt.forward_api_modes:
+        return None if rt.eligible(provider, provider) else f"runtime {name!r} cannot serve provider {provider!r}"
+    if _registry_auth_type(provider) not in ("", "api_key", "bearer"):
+        return f"provider {provider!r} is a Hermes-held login, which runtime {name!r} cannot take"
+    if not configured:
+        from hermes_cli.providers import determine_api_mode
+        if determine_api_mode(provider, "", model) not in rt.forward_api_modes:
+            return f"runtime {name!r} accepts {', '.join(rt.forward_api_modes)}"
+    return None
+
+
+def runtime_route_choices(runtime: Any, current_provider: str = "", *, model: str = "") -> list[tuple[str, str]]:
+    """``(provider, how it authenticates)`` routes that can run ``runtime``, offered by a refused selection instead of
+    switching provider (and billing) on its own: the runtime's own provider (its CLI login), the profile's
+    ``runtime.provider_defaults`` pairings, the profile's configured provider and, for a runtime-owned provider's
+    counterpart, its ``aux_fallback_provider``. Static: ``select_runtime`` still decides when one is picked."""
+    name = canonical_runtime_name(runtime)
+    if not name:
+        return []
+    try:
+        from providers import list_providers
+        profiles = list_providers()
+    except Exception:
+        profiles = []
+    current = str(current_provider or "").strip().lower()
+    owned = [p for p in profiles if getattr(p, "runtime", "") == name]
+    candidates: list[tuple[str, bool]] = [(p.name, False) for p in owned]
+    candidates += [(p.aux_fallback_provider, False) for p in owned if getattr(p, "aux_fallback_provider", "")]
+    if (owner := runtime_owned_profile(current)) is not None and owner.aux_fallback_provider:
+        candidates.append((owner.aux_fallback_provider, False))
+    cfg = load_config()
+    section = cfg.get("runtime") if isinstance(cfg.get("runtime"), dict) else {}
+    defaults = section.get("provider_defaults") if isinstance(section.get("provider_defaults"), dict) else {}
+    candidates += [(str(p), True) for p, r in defaults.items() if isinstance(r, str) and canonical_runtime_name(r) == name]
+    model_cfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+    if model_cfg.get("provider"):
+        candidates.append((str(model_cfg["provider"]), False))
+    choices: list[tuple[str, str]] = []
+    for provider, configured in candidates:
+        provider = provider.strip().lower()
+        if not provider or provider in ("auto", current) or provider in (c[0] for c in choices):
+            continue
+        if _static_runtime_refusal(provider, name, model, configured=configured) is None:
+            how = ("its own login" if runtime_owned_profile(provider) is not None
+                   else f"the {provider} credential Hermes holds" + (", paired in runtime.provider_defaults" if configured else ""))
+            choices.append((provider, how))
+    return choices
+
+
 def _maybe_apply_legacy_runtime(*, provider: str, api_mode: str, model_cfg: Optional[dict[str, Any]],
                                 requested_provider: str = "") -> str:
     """Deprecated ``model.openai_runtime: <runtime>`` selection, resolved through the active runtime registry like

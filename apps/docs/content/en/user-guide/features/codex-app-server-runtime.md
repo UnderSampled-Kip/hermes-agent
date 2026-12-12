@@ -223,6 +223,8 @@ That command:
 
 Synonyms: `/model --runtime on`, `/model --runtime off`, `/model --runtime auto`.
 
+This bare form (alone, or with `--global`) is the profile toggle and writes config.yaml. To run only the current session on Codex, add `--session` (`/model --runtime codex --session`) or name a model or provider with it (`/model --provider codex --runtime codex`); `/model --runtime auto --session` clears that session choice. See [Agent runtimes: selecting a runtime](./agent-runtimes.md#selecting-a-runtime).
+
 To check current state without changing anything:
 ```
 /model --runtime

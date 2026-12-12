@@ -565,7 +565,8 @@ MODEL_SWITCH_ERROR_TEXT = {
     MODEL_SWITCH_ERR_BAD_REASONING: "/model --reasoning takes none, minimal, low, medium, high, xhigh, max or ultra.",
     MODEL_SWITCH_ERR_RUNTIME_WITH_GLOBAL: (
         "/model --runtime is saved with this session only: config selects the runtime for new sessions "
-        "(runtime.provider_defaults, or a runtime-owned provider such as codex or claude-code)."),
+        "(runtime.provider_defaults, or a runtime-owned provider such as codex or claude-code; "
+        "`/model --runtime codex|auto` alone is the profile's Codex toggle)."),
     MODEL_SWITCH_ERR_RESET_WITH_FLAGS: (
         "/model reset takes no flags — it clears this session's model override so the "
         "configured default applies again.")}
@@ -638,14 +639,16 @@ def parse_model_switch_args(raw: str) -> ModelSwitchRequest:
             parsed.explicit_provider or parsed.reasoning_effort or parsed.runtime or parsed.is_global
             or parsed.is_session or parsed.is_once):
         errors.append(MODEL_SWITCH_ERR_RESET_WITH_FLAGS)
+    # A runtime-only pick changes nothing a profile could persist: it is this session's, whatever the persist default.
+    is_session = parsed.is_session or bool(
+        parsed.runtime and not (parsed.model_input or parsed.explicit_provider or parsed.is_global or parsed.is_once))
     # First matching flag wins: once > session > global > default.
-    scope = next((name for name, on in (("once", parsed.is_once), ("session", parsed.is_session),
+    scope = next((name for name, on in (("once", parsed.is_once), ("session", is_session),
                                         ("global", parsed.is_global)) if on), "default")
     return ModelSwitchRequest(
-        raw=raw, target=parsed.model_input, scope=scope, errors=tuple(errors),
+        raw=raw, target=parsed.model_input, scope=scope, errors=tuple(errors), is_session=is_session,
         **{f: getattr(parsed, f)
-           for f in ("explicit_provider", "reasoning_effort", "runtime", "is_global", "is_session", "is_once",
-                     "force_refresh")})
+           for f in ("explicit_provider", "reasoning_effort", "runtime", "is_global", "is_once", "force_refresh")})
 
 
 def _effective_model_candidate(value: Any) -> str:
@@ -1830,12 +1833,35 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
         runtime=st.runtime)
 
 
+# ``--runtime auto``: no explicit runtime for this session; provider ownership, the profile's pins and defaults decide.
+RUNTIME_AUTO = "auto"
+
+
 def _canonical_runtime(name: Any) -> str:
-    """An explicit runtime as the registry spells it (``codex`` -> ``codex_app_server``); '' when none was chosen."""
+    """An explicit runtime as the registry spells it (``codex`` -> ``codex_app_server``, ``hermes`` -> ``default``); ''
+    when none was chosen."""
     if not str(name or "").strip():
         return ""
     from hermes_cli.runtime_provider import canonical_runtime_name
     return canonical_runtime_name(name)
+
+
+def _runtime_spelling(name: str) -> str:
+    return "hermes" if name == "default" else name
+
+
+def _route_choices_text(runtime: str, provider: str, model: str) -> str:
+    """The explicit routes a refused runtime selection offers (nothing is switched on the user's behalf)."""
+    from hermes_cli.runtime_provider import runtime_route_choices
+    try:
+        choices = runtime_route_choices(runtime, provider, model=model)
+    except Exception:
+        return ""
+    spelled = _runtime_spelling(runtime)
+    lines = [f"  /model --runtime {spelled} --provider {p}  ({how})" for p, how in choices]
+    if not lines:
+        return ""
+    return "\nNothing was changed. Choose a route explicitly:\n" + "\n".join(lines)
 
 
 def switch_model(
@@ -1850,11 +1876,18 @@ def switch_model(
     ``user_providers`` / ``custom_providers`` are the config.yaml ``providers:`` dict and
     ``custom_providers:`` list.
 
-    ``runtime`` is an EXPLICIT runtime for this pick (``--runtime``). ``current_runtime`` is the explicit runtime the
-    session already holds: it rides along a model-only pick (no ``--provider``, no ``runtime``), and if that pick then
-    fails, a switch to another provider is returned instead of the error, i.e. leaving the provider clears it. Only an
+    Provider, model and runtime are three choices. ``runtime`` is an EXPLICIT runtime for this pick (``--runtime``;
+    ``hermes`` is the Hermes runtime, ``auto`` clears the choice so ownership, pins and defaults decide). Given alone
+    (no model, no ``--provider``) it keeps the session's provider and model; one that cannot run them is refused, naming
+    the explicit routes that can (another provider is never picked for it: that is a billing/login choice).
+    ``current_runtime`` is the explicit runtime the session already holds: it rides along any pick that does not name
+    a runtime, and when the picked provider cannot run it, that pick still lands without it and says so. Only an
     explicitly chosen runtime is ever passed in or reported (``result.runtime``): derived ones follow config."""
-    carried = "" if (explicit_provider or runtime) else _canonical_runtime(current_runtime)
+    clear = str(runtime or "").strip().lower() == RUNTIME_AUTO
+    runtime = "" if clear else runtime
+    if (runtime or clear) and not explicit_provider and not str(raw_input or "").strip():
+        raw_input = current_model
+    carried = "" if (runtime or clear) else _canonical_runtime(current_runtime)
 
     def once(chosen: str) -> ModelSwitchResult:
         return _switch_model_once(raw_input, current_provider, current_model, current_base_url, current_api_key,
@@ -1863,6 +1896,9 @@ def switch_model(
     if carried and not result.success:
         moved = once("")
         if moved.success and (moved.target_provider or "").strip().lower() != (current_provider or "").strip().lower():
+            why = (result.error_message or "").split("\n", 1)[0]
+            note = f"runtime {_runtime_spelling(carried)} was not kept for provider {moved.target_provider}: {why}"
+            moved.warning_message = f"{moved.warning_message} | {note}" if moved.warning_message else note
             return moved
     return result
 
@@ -1882,7 +1918,8 @@ def _switch_model_once(
             if fail is not None:
                 return fail
     except RuntimeSelectionError as exc:
-        return ModelSwitchResult(success=False, is_global=is_global, error_message=str(exc))
+        choices = _route_choices_text(st.runtime, st.target_provider, st.new_model) if st.runtime else ""
+        return ModelSwitchResult(success=False, is_global=is_global, error_message=f"{exc}{choices}")
     return _build_switch_result(st)
 
 

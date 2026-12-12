@@ -180,7 +180,7 @@ def _switch_request(raw_input: str, parsed_flags, persist_override) -> tuple[str
     if persist_override is None:
         persist_override = resolve_persist_behavior(
             is_global_flag, is_session, is_once=one_turn, explicit_provider=explicit_provider)
-    if not model_input:
+    if not model_input and not getattr(f, "runtime", ""):  # ``--runtime X`` alone keeps the session's model
         raise ValueError("model value required")
     return model_input, explicit_provider, one_turn, persist_override, getattr(f, "reasoning_effort", "") or ""
 
@@ -316,7 +316,7 @@ def _apply_model_switch(
     runtime = str(getattr(parsed_flags, "runtime", "") or "")  # ``--runtime``: an explicit runtime for this session
     held = str(getattr(agent, "_explicit_runtime", "") or "")  # the one this session already chose explicitly
     result = switch_model(
-        raw_input=model_input or (current_model if runtime else ""), current_provider=current_provider,
+        raw_input=model_input or "", current_provider=current_provider,
         current_model=current_model, current_base_url=current_base_url, current_api_key=current_api_key,
         is_global=persist_global, explicit_provider=explicit_provider, user_providers=user_provs,
         custom_providers=custom_provs, **({"runtime": runtime} if runtime else {}),

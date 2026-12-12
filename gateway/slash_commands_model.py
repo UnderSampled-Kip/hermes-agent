@@ -174,9 +174,9 @@ class GatewayModelCommandsMixin:
     ):
         """Resolve a /model switch off-loop. Returns ``(result, None)`` or ``(None, error_text)``.
 
-        ``runtime``: an explicit ``--runtime`` for this session (saved with it). Without one, the runtime the session
-        already holds explicitly rides along a model-only switch on the same provider, and a switch to another
-        provider clears it."""
+        ``runtime``: an explicit ``--runtime`` for this session (saved with it; ``auto`` clears it). Without one, the
+        runtime the session already holds explicitly rides along the switch while the new route can run it
+        (``switch_model`` says so when it cannot)."""
         from gateway.run import _load_gateway_config
         from hermes_cli.model_switch import switch_model
 
@@ -191,8 +191,7 @@ class GatewayModelCommandsMixin:
             if ctx.persist_global:
                 return None, t("gateway.model.error_prefix", error=t("gateway.model.err_runtime_global"))
         saved = self._session_model_overrides.get(ctx.session_key) or {}
-        carry = (saved.get("runtime", "") if not (runtime or explicit_provider)
-                 and saved.get("provider") == ctx.current_provider else "")
+        carry = saved.get("runtime", "") if not runtime and saved.get("provider") == ctx.current_provider else ""
 
         result = await asyncio.to_thread(
             switch_model, raw_input=raw_input, current_provider=ctx.current_provider,
@@ -705,10 +704,10 @@ class GatewayModelCommandsMixin:
         ctx.apply_override(self._session_model_overrides.get(session_key, {}))
         if not request.target and not request.explicit_provider and not request.runtime:
             return await self._model_listing_reply(event, ctx, profile_home)
-        # ``/model --runtime X``: the same model and provider, on that runtime.
-        target = request.target or (ctx.current_model if request.runtime else "")
+        # ``/model --runtime X`` alone: the same model and provider, on that runtime (``switch_model`` keeps them).
         result, error = await self._perform_model_switch(
-            ctx, target, request.explicit_provider, source, **({"runtime": request.runtime} if request.runtime else {}))
+            ctx, request.target, request.explicit_provider, source,
+            **({"runtime": request.runtime} if request.runtime else {}))
         if error is not None:
             return error
         guard_fired, guard_reply = await self._model_selection_guard_reply(event, ctx, result)
@@ -891,7 +890,8 @@ class GatewayModelCommandsMixin:
     # -------------------------------------------------- /codex-runtime, /personality
 
     async def _handle_codex_runtime_command(self, event: MessageEvent, args: Optional[str] = None) -> str:
-        """Handle /codex-runtime and ``/model --runtime`` (``args`` = what follows the flag); a real change
+        """Handle /codex-runtime and the profile Codex toggle ``/model --runtime [auto|codex_app_server]`` (``args`` =
+        what follows the flag; a session's runtime choice is ``/model``'s own ``--runtime``); a real change
         evicts the cached agent so the new api_mode applies on the next message (avoids prompt-cache
         invalidation mid-session)."""
         from hermes_cli import codex_runtime_switch as crs
