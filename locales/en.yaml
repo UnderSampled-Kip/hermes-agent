@@ -70,7 +70,7 @@ gateway:
     switched: "Model switched to `{model}`"
     provider_label: "Provider: {provider}"
     runtime_label: "Runtime: {runtime} (explicit, saved with this session)"
-    err_runtime_local: "`--runtime` is not available in this session: its launch policy follows the profile config. Use a runtime-owned provider (`codex`, `claude-code`) or `runtime.provider_defaults`."
+    err_runtime_local: "`--runtime` is not available in this session: its launch policy follows the profile config. Use a runtime-owned provider (`codex_app_server`, `claude-code`) or `runtime.provider_defaults`."
     err_runtime_global: "`--runtime` is saved with this session only: add `--session` (config selects the runtime for new sessions through a runtime-owned provider or `runtime.provider_defaults`)."
     context_label: "Context: {tokens} tokens"
     max_output_label: "Max output: {tokens} tokens"

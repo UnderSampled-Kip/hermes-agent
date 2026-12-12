@@ -1,4 +1,4 @@
-"""Runtime-owned providers (``codex``, ``claude-code``), explicit runtime names, and a real provider forwarded to a native
+"""Runtime-owned providers (``codex_app_server``, ``claude-code``), explicit runtime names, and a real provider forwarded to a native
 runtime. Synthetic runtimes and credential rungs; no provider call, no CLI."""
 from types import SimpleNamespace
 
@@ -29,7 +29,7 @@ def world(monkeypatch):
     monkeypatch.setitem(nr._REGISTRY, "codex_app_server", _Native(
         "codex_app_server", ("codex",), ("codex_responses", "chat_completions"), ("api_key",)))
     providers.register_provider(ProviderProfile(
-        name="codex", runtime="codex_app_server", aux_fallback_provider="openai-codex", display_name="Codex",
+        name="codex_app_server", runtime="codex_app_server", aux_fallback_provider="openai-codex", display_name="Codex",
         api_mode="codex_responses", auth_type="external_process"))
     providers.register_provider(ProviderProfile(
         name="claude-code", runtime="claude_code", aux_fallback_provider="anthropic", display_name="Claude Code",
@@ -45,10 +45,10 @@ def _rung(monkeypatch, provider, wire, key="sk-synthetic-key", url="https://synt
 
 
 def test_an_owned_provider_implies_its_runtime_with_no_defaults_entry():
-    assert rp.select_runtime(provider="codex", api_mode="codex_responses") == "codex_app_server"
+    assert rp.select_runtime(provider="codex_app_server", api_mode="codex_responses") == "codex_app_server"
     assert rp.select_runtime(provider="claude-code", api_mode="anthropic_messages") == "claude_code"
     # Naming the same runtime (any spelling) is fine.
-    assert rp.select_runtime(provider="codex", api_mode="x", explicit="codex") == "codex_app_server"
+    assert rp.select_runtime(provider="codex_app_server", api_mode="x", explicit="codex") == "codex_app_server"
     assert rp.select_runtime(provider="claude-code", api_mode="x", explicit="claude_code") == "claude_code"
 
 
@@ -56,8 +56,8 @@ def test_an_owned_provider_implies_its_runtime_with_no_defaults_entry():
 def test_pairing_an_owned_provider_with_another_runtime_is_a_clear_error(world, explicit, pin):
     if pin:
         world["runtime"] = {"agent": pin}
-    with pytest.raises(rp.RuntimeSelectionError, match="provider 'codex' runs only on runtime 'codex_app_server'"):
-        rp.select_runtime(provider="codex", api_mode="codex_responses", explicit=explicit)
+    with pytest.raises(rp.RuntimeSelectionError, match="provider 'codex_app_server' runs only on runtime 'codex_app_server'"):
+        rp.select_runtime(provider="codex_app_server", api_mode="codex_responses", explicit=explicit)
 
 
 def test_resolving_an_owned_provider_resolves_no_hermes_credential(monkeypatch):
@@ -66,18 +66,28 @@ def test_resolving_an_owned_provider_resolves_no_hermes_credential(monkeypatch):
     assert rt == {"provider": "claude-code", "api_mode": "claude_code", "base_url": "", "api_key": "",
                   "source": "runtime-login", "requested_provider": "claude-code"}
     with pytest.raises(rp.RuntimeSelectionError, match="cannot be paired"):
-        rp.resolve_runtime_provider(requested="codex", runtime_selection="claude_code")
+        rp.resolve_runtime_provider(requested="codex_app_server", runtime_selection="claude_code")
 
 
 def test_a_registered_name_outranks_the_legacy_spelling_it_shares():
     import providers
     from hermes_cli import auth, models
     from hermes_cli import providers as hp
-    assert providers.get_provider_profile("codex").name == "codex"
+    assert providers.get_provider_profile("codex_app_server").name == "codex_app_server"
     assert providers.get_provider_profile("openai-codex").name == "openai-codex"
     for fn in (hp.normalize_provider, models.normalize_provider, auth.resolve_provider):
-        assert fn("codex") == "codex" and fn("claude-code") == "claude-code"
+        assert fn("codex_app_server") == "codex_app_server" and fn("claude-code") == "claude-code"
     assert hp.normalize_provider("claude") == "anthropic"  # the other legacy spellings are untouched
+
+
+def test_upstreams_codex_spelling_of_its_chatgpt_login_is_left_alone():
+    """The Codex runtime's own provider is ``codex_app_server``: ``codex`` stays upstream's name for ``openai-codex``, and
+    as a RUNTIME name it still means the Codex runtime."""
+    import providers
+    from hermes_cli import auth
+    assert providers.get_provider_profile("codex").name == "openai-codex" and auth.resolve_provider("codex") == "openai-codex"
+    assert rp.runtime_owned_profile("codex") is None
+    assert rp.canonical_runtime_name("codex") == "codex_app_server"
 
 
 def test_runtime_names_accept_their_spellings(world):
@@ -115,7 +125,7 @@ def test_forwarding_is_refused_with_the_right_provider_named(monkeypatch):
         rp.resolve_runtime_provider(requested="openrouter", runtime_selection="claude_code")
     # a login credential no runtime can carry (Hermes's ChatGPT OAuth)
     _rung(monkeypatch, "openai-codex", "codex_responses", key="chatgpt-oauth-synthetic")
-    with pytest.raises(rp.RuntimeSelectionError, match=r"login.*Use provider 'codex'"):
+    with pytest.raises(rp.RuntimeSelectionError, match=r"login.*Use provider 'codex_app_server'"):
         rp.resolve_runtime_provider(requested="openai-codex", runtime_selection="codex_app_server")
     # nothing to forward
     _rung(monkeypatch, "openai", "codex_responses", key="")
@@ -134,7 +144,7 @@ def test_an_openai_key_is_forwarded_to_codex_and_the_owned_provider_forwards_not
     codex = nr.get_runtime("codex_app_server")
     agent = SimpleNamespace(provider="openai", base_url=rt["base_url"], api_key=rt["api_key"], model="gpt-6.1-sol")
     assert rp.forwarded_route(agent, codex)["wire_api_mode"] == "codex_responses"
-    owned = SimpleNamespace(provider="codex", base_url="", api_key="", model="gpt-6.1-sol")
+    owned = SimpleNamespace(provider="codex_app_server", base_url="", api_key="", model="gpt-6.1-sol")
     assert rp.forwarded_route(owned, codex) is None
 
 
@@ -166,14 +176,14 @@ def test_an_explicit_runtime_from_the_environment_outranks_the_profile_pin(monke
 
 def test_auxiliary_calls_of_an_owned_provider_use_its_fallback_provider():
     from agent import auxiliary_client as ac
-    assert ac._aux_main_provider("claude-code") == "anthropic" and ac._aux_main_provider("codex") == "openai-codex"
+    assert ac._aux_main_provider("claude-code") == "anthropic" and ac._aux_main_provider("codex_app_server") == "openai-codex"
     assert ac._aux_main_provider("anthropic") == "anthropic"
-    assert ac._normalize_main_runtime({"provider": "Codex", "requested_provider": "codex"})["provider"] == "openai-codex"
+    assert ac._normalize_main_runtime({"provider": "Codex_App_Server", "requested_provider": "codex_app_server"})["provider"] == "openai-codex"
 
 
 def test_an_owned_provider_builds_an_agent_client_without_hermes_credentials():
     from agent.agent_init import _build_client
-    agent = SimpleNamespace(provider="codex", api_mode="codex_app_server", model="gpt-6.1-sol", quiet_mode=True,
+    agent = SimpleNamespace(provider="codex_app_server", api_mode="codex_app_server", model="gpt-6.1-sol", quiet_mode=True,
                             _anthropic_client=object(), _is_anthropic_oauth=True)
     _build_client(agent, "", "", None)
     assert agent.client is None and agent._client_kwargs == {} and agent.api_key == "" and agent._primary_client_deferred
@@ -191,8 +201,8 @@ def test_runtime_flag_parses_and_cannot_be_global():
 def test_cli_runtime_flag_is_accepted_wherever_provider_is():
     from hermes_cli._parser import build_top_level_parser
     parser = build_top_level_parser()[0]
-    ns = parser.parse_args(["chat", "--provider", "codex", "--runtime", "codex"])
-    assert (ns.provider, ns.runtime) == ("codex", "codex")
+    ns = parser.parse_args(["chat", "--provider", "codex_app_server", "--runtime", "codex"])
+    assert (ns.provider, ns.runtime) == ("codex_app_server", "codex")
     assert parser.parse_args(["--provider", "openai", "--runtime", "hermes", "-z", "hi"]).runtime == "hermes"
 
 
@@ -218,7 +228,7 @@ def test_only_a_hermes_held_login_is_uninjectable_an_anthropic_oauth_bearer_forw
     agent = SimpleNamespace(provider="anthropic", base_url=rt["base_url"], api_key=rt["api_key"], model="claude-opus-5-5")
     assert rp.forwarded_route(agent, nr.get_runtime("claude_code"))["credential_kind"] == "bearer"
     _rung(monkeypatch, "openai-codex", "codex_responses", key="chatgpt-oauth-synthetic", url="https://chatgpt.com/backend-api/codex")
-    with pytest.raises(rp.RuntimeSelectionError, match=r"Hermes-held OAuth/device login.*Use provider 'codex'"):
+    with pytest.raises(rp.RuntimeSelectionError, match=r"Hermes-held OAuth/device login.*Use provider 'codex_app_server'"):
         rp.resolve_runtime_provider(requested="openai-codex", runtime_selection="codex_app_server")
 
 

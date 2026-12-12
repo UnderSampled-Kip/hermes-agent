@@ -511,7 +511,7 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
 
     if runtime_selection and not values["provider"]:
         raise ValueError(f"Delegation route names runtime '{runtime_selection}' without a provider: a runtime runs a "
-                         f"provider's route (the runtime-owned providers are 'codex' and 'claude-code').")
+                         f"provider's route (the runtime-owned providers are 'codex_app_server' and 'claude-code').")
     if values["base_url"] and not is_native_sdk_provider and not runtime_selection:
         if (values["provider"] or "").lower() not in ("", "custom", "auto") and not values["api_key"]:
             # The parent's key belongs to the parent's provider: a named provider resolves its own key for this URL.

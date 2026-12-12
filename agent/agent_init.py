@@ -712,7 +712,7 @@ def _is_runtime_owned_provider(provider) -> bool:
 
 
 def _init_runtime_owned_client(agent):
-    """A runtime-owned provider (``codex``, ``claude-code``) has no Hermes credential: its runtime runs the turn on its
+    """A runtime-owned provider (``codex_app_server``, ``claude-code``) has no Hermes credential: its runtime runs the turn on its
     own login and the host's primary client stays deferred (``_install_primary_openai_client`` does the same for any
     external runtime). Hermes-side calls (titles, summaries) go through the auxiliary client, which the provider's
     ``aux_fallback_provider`` routes to ordinary Hermes credentials."""

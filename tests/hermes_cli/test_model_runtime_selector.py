@@ -33,7 +33,7 @@ def world(monkeypatch):
         monkeypatch.setattr(providers, name, dict(getattr(providers, name)))
     monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)
     providers.register_provider(ProviderProfile(
-        name="codex", runtime="codex_app_server", aux_fallback_provider="openai-codex", display_name="Codex",
+        name="codex_app_server", runtime="codex_app_server", aux_fallback_provider="openai-codex", display_name="Codex",
         api_mode="codex_responses", auth_type="external_process"))
     providers.register_provider(ProviderProfile(
         name="claude-code", runtime="claude_code", aux_fallback_provider="anthropic", display_name="Claude Code",
@@ -46,7 +46,7 @@ def world(monkeypatch):
     monkeypatch.setattr("hermes_cli.config.load_config", lambda: cfg)
     # ``openai`` resolves to the custom rung over the OpenAI host (its Responses wire), as a real API-key route does.
     wire = {"anthropic": "anthropic_messages", "custom": "codex_responses", "openai-codex": "codex_responses",
-            "claude-code": "anthropic_messages", "codex": "codex_responses"}
+            "claude-code": "anthropic_messages", "codex_app_server": "codex_responses"}
     monkeypatch.setattr(rp, "_ladder_rungs", lambda requested, key, url, model: [{
         "provider": requested, "api_mode": wire.get(requested, "chat_completions"), "api_key": key or "synthetic-key",
         "base_url": url or "https://synthetic.invalid/v1", "source": "test"}])
@@ -124,7 +124,7 @@ def test_a_runtime_the_route_cannot_run_is_refused_with_explicit_routes_and_no_p
     codex = _pick("codex", current="openai-codex")                        # Hermes's ChatGPT login: Codex cannot take it
     assert not codex.success and "Hermes-held OAuth/device login" in codex.error_message
     assert "Nothing was changed" in codex.error_message
-    assert "/model --runtime codex_app_server --provider codex  (its own login)" in codex.error_message
+    assert "/model --runtime codex_app_server --provider codex_app_server  (its own login)" in codex.error_message
     assert "--provider openai " in codex.error_message                     # the configured pairing, an API key
     claude = _pick("claude-code", current="openai")
     assert not claude.success and "--provider claude-code  (its own login)" in claude.error_message
@@ -147,7 +147,7 @@ def test_a_held_runtime_rides_along_where_it_can_run_and_is_dropped_out_loud_whe
     moved = _pick(model="gpt-y", provider="openai-codex", current="openai", held="codex_app_server")
     assert moved.success and moved.runtime == "" and moved.target_provider == "openai-codex"
     assert "runtime codex_app_server was not kept for provider openai-codex" in moved.warning_message
-    assert "Use provider 'codex'" in moved.warning_message
+    assert "Use provider 'codex_app_server'" in moved.warning_message
 
 
 # ---------------------------------------------------------------- surfaces

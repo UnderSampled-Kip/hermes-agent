@@ -177,8 +177,8 @@ def register_provider(profile: ProviderProfile) -> None:
     layer = _REGISTRATION_TARGET.get()
     if layer is not None:
         layer.registry[profile.name] = profile
-        # A profile's own name is never another profile's alias: ``codex`` the runtime-owned provider outranks
-        # ``openai-codex``'s legacy ``codex`` spelling.
+        # A profile's own name is never another profile's alias: ``claude-code`` the runtime-owned provider outranks
+        # ``anthropic``'s legacy ``claude-code`` spelling.
         layer.aliases.pop(profile.name, None)
         for alias in profile.aliases:
             if alias not in layer.registry and alias not in _REGISTRY:
@@ -263,7 +263,7 @@ _RUNTIME_OWNED_NAMES: set[str] = set()
 
 
 def is_registered_name(name: str) -> bool:
-    """True when *name* is a registered runtime-owned provider (``codex``, ``claude-code``): its own name outranks every
+    """True when *name* is a registered runtime-owned provider (``codex_app_server``, ``claude-code``): its own name outranks every
     legacy spelling table, so ``claude-code`` is not ``anthropic``."""
     return isinstance(name, str) and name in _RUNTIME_OWNED_NAMES
 

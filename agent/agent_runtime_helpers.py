@@ -1737,7 +1737,7 @@ def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_
     # Empty base_url while the provider changes means upstream resolution failed; falling back to
     # the old provider's URL pairs the wrong host and persists via _primary_runtime. Fail loud.
     # Same-provider re-select (credential refresh) may keep the URL. A moved route never keeps its old key. A
-    # runtime-owned provider (``codex``, ``claude-code``) has no endpoint or Hermes credential by design: its runtime
+    # runtime-owned provider (``codex_app_server``, ``claude-code``) has no endpoint or Hermes credential by design: its runtime
     # runs on its own login, so the old provider's URL and key are dropped, exactly as agent init leaves them
     # (``_init_runtime_owned_client``).
     from hermes_cli.runtime_provider import runtime_owned_profile

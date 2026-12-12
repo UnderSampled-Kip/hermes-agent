@@ -389,7 +389,7 @@ def canonical_runtime_name(name: Any) -> str:
 
 
 def runtime_owned_profile(provider: Any):
-    """The provider profile of a runtime-owned provider (``codex``, ``claude-code``: it means one runtime and uses that
+    """The provider profile of a runtime-owned provider (``codex_app_server``, ``claude-code``: it means one runtime and uses that
     runtime's own login), else None."""
     name = str(provider or "").strip().lower()
     if not name:

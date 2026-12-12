@@ -2374,7 +2374,7 @@ def _refresh_nous_recommended_model(*, vision: bool, stale_model: Optional[str])
 
 
 def _aux_main_provider(name: str) -> str:
-    """The provider Hermes-side calls use when ``name`` is the main one: a runtime-owned provider (``codex``,
+    """The provider Hermes-side calls use when ``name`` is the main one: a runtime-owned provider (``codex_app_server``,
     ``claude-code``) has no Hermes credential, so its profile names the ordinary provider that serves them (today's
     behaviour and billing for titles, summaries, vision...). Any other provider is itself."""
     key = (name or "").strip().lower()

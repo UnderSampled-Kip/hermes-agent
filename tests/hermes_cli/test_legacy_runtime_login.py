@@ -15,7 +15,7 @@ class _Codexish(nr.AgentRuntime):
     spellings, forward_api_modes, forward_credentials = ("codex",), ("codex_responses",), ("api_key",)
 
     def eligible(self, provider, requested_provider=""):
-        return provider in {"codex", "openai"} or requested_provider in {"codex", "openai"}
+        return provider in {"codex_app_server", "openai"} or requested_provider in {"codex_app_server", "openai"}
 
 
 @pytest.fixture(autouse=True)
@@ -27,7 +27,7 @@ def world(monkeypatch):
         monkeypatch.setattr(providers, name, dict(getattr(providers, name)))
     monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)
     providers.register_provider(ProviderProfile(
-        name="codex", runtime="codex_app_server", aux_fallback_provider="openai-codex", display_name="Codex",
+        name="codex_app_server", runtime="codex_app_server", aux_fallback_provider="openai-codex", display_name="Codex",
         api_mode="codex_responses", auth_type="external_process"))
     monkeypatch.setitem(nr._REGISTRY, "codex_app_server", _Codexish())
     cfg = {}
@@ -45,7 +45,7 @@ def test_legacy_on_an_api_key_provider_is_refused_with_both_explicit_choices():
     with pytest.raises(rp.RuntimeSelectionError) as exc:
         _legacy("openai")
     message = str(exc.value)
-    assert "`model.provider: codex` (its own login, as before)" in message
+    assert "`model.provider: codex_app_server` (its own login, as before)" in message
     assert "`runtime.provider_defaults: {openai: codex_app_server}`" in message and "billed to it" in message
     assert SECRET not in message
 
@@ -53,11 +53,11 @@ def test_legacy_on_an_api_key_provider_is_refused_with_both_explicit_choices():
 def test_legacy_on_hermes_chatgpt_login_offers_only_the_runtime_own_login():
     with pytest.raises(rp.RuntimeSelectionError) as exc:
         _legacy("openai-codex")
-    assert "`model.provider: codex`" in str(exc.value) and "provider_defaults" not in str(exc.value)
+    assert "`model.provider: codex_app_server`" in str(exc.value) and "provider_defaults" not in str(exc.value)
 
 
 def test_the_runtime_owned_provider_and_the_modern_selector_are_unaffected(world):
-    assert _legacy("codex") == "codex_app_server"
+    assert _legacy("codex_app_server") == "codex_app_server"
     world["runtime"] = {"provider_defaults": {"openai": "codex_app_server"}}   # the explicit, forwarding choice
     assert _legacy("openai") == "codex_app_server"
 
