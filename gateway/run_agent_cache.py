@@ -56,6 +56,38 @@ def _defers_for_pending_work(agent: Any, last_activity: Any, idle_ttl: Callable[
     return idle <= idle_ttl() * _PENDING_WORK_GRACE_FACTOR
 
 
+def cached_native_work(runner: Any) -> list[dict[str, Any]]:
+    """One entry per cached agent with no running turn whose external runtime still owns work after its final
+    (``AgentRuntime.pending_work``): ``{"session", "runtime", "pending"}``. Between turns that work is held only by the
+    cache entry; a restart, suspend or stop that cannot see it ends it mid-run. A ``pending_work`` that raises cannot
+    be proven idle and counts as one item. Never raises."""
+    from agent.agent_runtime import runtimes_for_agent
+    from gateway.run import _AGENT_PENDING_SENTINEL
+    cache, lock = getattr(runner, "_agent_cache", None), getattr(runner, "_agent_cache_lock", None)
+    if not cache:
+        return []
+    with lock or nullcontext():
+        entries = list(cache.items())
+    running = getattr(runner, "_running_agents", None) or {}
+    work = []
+    for key, entry in entries:
+        agent = _first_agent(entry)
+        if agent is None or agent is _AGENT_PENDING_SENTINEL or key in running:
+            continue
+        for runtime in runtimes_for_agent(agent):
+            try:
+                if runtime.session(agent) is None:
+                    continue
+                pending = len(runtime.pending_work(agent))
+            except Exception:
+                logger.warning("runtime %s pending_work failed during the active-work check", runtime.name,
+                               exc_info=True)
+                pending = 1
+            if pending:
+                work.append({"session": key, "runtime": runtime.name, "pending": pending})
+    return work
+
+
 def _holds_runtime_session(agent: Any) -> bool:
     from agent.agent_runtime import runtimes_for_agent
     return any(runtime.session(agent) is not None for runtime in runtimes_for_agent(agent))

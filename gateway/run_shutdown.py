@@ -351,6 +351,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             with _log_suppressed(logging.DEBUG, f"scale-to-zero {label} check failed", exc_info=True):
                 if probe():
                     return True
+        from gateway.run_agent_cache import cached_native_work
+        if cached_native_work(self):  # a cached agent's native work outlived its turn: a freeze would stall it
+            return True
         return False
 
     @staticmethod
@@ -811,8 +814,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
 
     # Drain / interrupt
     def _drain_work_counts(self) -> tuple:
-        """``(agents, cron, api, deferred, delegations)`` the drain waits on: managed-worker turns are chat, released runtimes deferred."""
+        """``(agents, cron, api, deferred, delegations)`` the drain waits on: managed-worker turns are chat; released
+        runtimes and a cached agent's post-final native work are deferred."""
         from agent.agent_runtime import released_runtime_count
+        from gateway.run_agent_cache import cached_native_work
         cron = self._active_cron_job_count()
         with suppress(Exception):  # restart: per profile; a scoped worker of any age outlives it
             from cron.scheduler import get_running_job_details
@@ -820,7 +825,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 cron = sum(not run["restart_safe"] for run in get_running_job_details()) + self._cron_fire_admissions()
         return (
             self._running_agent_count() + managed_turn_count(self), cron,
-            self._active_api_run_count(), self._active_deferred_agent_worker_count() + released_runtime_count(),
+            self._active_api_run_count(),
+            self._active_deferred_agent_worker_count() + released_runtime_count() + len(cached_native_work(self)),
             _active_async_delegation_count(),
         )
 
@@ -1537,14 +1543,22 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         subtracting from the bare-ID active count: two profiles can run the same job ID, and one
         excluded run must not hide the other.
         """
+        from agent.agent_runtime import INACTIVITY_REPORT_S, released_runtime_work
+        from gateway.run_agent_cache import cached_native_work
         non_cron = (
             self._running_agent_count()
             + managed_turn_count(self)
             + self._active_api_run_count()
             + self._active_deferred_agent_worker_count()
         )
+        # Native work that outlived its turn. A cached agent's is bounded by the cache's pending-work eviction grace; a
+        # released session has no deadline, so one already reported silent no longer holds the restart (as a wedged
+        # turn does not).
+        native = len(cached_native_work(self)) + sum(
+            work["idle_s"] < INACTIVITY_REPORT_S for work in released_runtime_work())
         return (
             max(0, non_cron - self._wedged_chat_agent_count())
+            + native
             + _active_async_delegation_count()
             + self._restart_wait_cron_counts()["awaitable"]
         )
@@ -1554,8 +1568,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         (``hermes update``, ``hermes gateway status``) can name it instead of printing a bare count.
 
         ``kind`` ∈ ``chat`` (session turn), ``cron`` (job id + external worker pid when the run was handed to a
-        restart-safe scope), ``managed`` (session + worker pid when a worker holds it), ``api`` / ``deferred``
-        (count only). Best-effort: a source that can't be read is omitted, never raises."""
+        restart-safe scope), ``managed`` (session + worker pid when a worker holds it), ``native`` (an external
+        runtime's work that outlived its turn: the cached agent's session key, or ``released`` with the session id),
+        ``api`` / ``deferred`` (count only). Best-effort: a source that can't be read is omitted, never raises."""
         from gateway.run import _AGENT_PENDING_SENTINEL
         now = time.time()
         units: list = []
@@ -1584,6 +1599,13 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                               "wedged": job["job_id"] in wedged,
                               "restart_safe": bool(job.get("restart_safe"))})
         units.extend(uncounted_runtime_work_units(self))
+        with suppress(Exception):
+            from gateway.run_agent_cache import cached_native_work
+            units.extend({"kind": "native", **work, "pid": os.getpid()} for work in cached_native_work(self))
+        with suppress(Exception):
+            from agent.agent_runtime import released_runtime_work
+            units.extend({"kind": "native", "released": True, **work, "pid": os.getpid()}
+                         for work in released_runtime_work())
         for kind, count in (("api", self._active_api_run_count()), ("deferred", self._active_deferred_agent_worker_count())):
             units.extend({"kind": kind, "pid": os.getpid()} for _ in range(count))
         with suppress(Exception):

@@ -496,6 +496,24 @@ def released_runtime_count() -> int:
         return len(_released)
 
 
+def released_runtime_work() -> list[dict[str, Any]]:
+    """One entry per released, not yet closed session: ``{"session", "runtime", "pending", "idle_s"}`` (``idle_s``:
+    the runtime's ``idle_seconds``, past ``INACTIVITY_REPORT_S`` once it was reported silent). Never raises."""
+    with _lifecycle_lock:
+        held_now = list(_released.values())
+    work = []
+    for held in held_now:
+        runtime, agent = held.runtime, held.agent
+        try:
+            pending, idle = len(runtime.pending_work(agent)) or 1, float(runtime.idle_seconds(agent))
+        except Exception:
+            logger.debug("runtime %s released-work check failed", runtime.name, exc_info=True)
+            pending, idle = 1, 0.0
+        work.append({"session": getattr(agent, "session_id", None) or None, "runtime": runtime.name,
+                     "pending": pending, "idle_s": round(idle, 1)})
+    return work
+
+
 def close_released_runtimes() -> None:
     """Shutdown: end what every released session still runs (each reports it stopped), and finish those releases."""
     with _lifecycle_lock:
