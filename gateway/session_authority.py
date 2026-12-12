@@ -1434,11 +1434,13 @@ class SessionAuthority:
         launches the worker can issue it; it then outlives that claim until revoked (gateway/session_background_lease.py)."""
         from gateway.session_background_lease import BackgroundLease
         from approval.gate import register_gateway_notify
-        live = self.sessions[session_id]
-        with live.event_stream.lock:
-            self.check_approval_generation(session_id, generation)
+
+        def issue():
             lease = BackgroundLease(self, session_id, generation, route)
             self.background_leases[lease.id] = lease
+            return lease
+
+        lease = self.with_running_generation(session_id, generation, issue)
         register_gateway_notify(lease.route, lease.notify)
         return lease
 
