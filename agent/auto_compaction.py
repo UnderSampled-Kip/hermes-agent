@@ -65,12 +65,20 @@ def resolve_policy(cfg: dict, api_mode: str) -> AutoCompactionPolicy:
         raise ValueError("compression.auto must be native, hermes or off")
     raw = cfg.get("threshold_tokens")
     limit = None
-    if raw is not None:
+    runtime = _runtime(api_mode)
+    if raw is not None and runtime is None:
+        # Ordinary Hermes keeps upstream's lenient cap (agent_init._positive_int): a non-positive or unparsable
+        # value means the ratio-only threshold, never a refused config.
+        try:
+            limit = int(raw)
+        except (TypeError, ValueError):
+            limit = None
+        limit = limit if limit is not None and limit > 0 else None
+    elif raw is not None:
         if isinstance(raw, bool) or not str(raw).isdigit() or int(raw) <= 0:
             raise ValueError("compression.threshold_tokens must be a positive integer or null")
         limit = int(raw)
     policy = AutoCompactionPolicy(mode, limit, source, api_mode)
-    runtime = _runtime(api_mode)
     error = runtime.compaction_policy_error(policy) if runtime is not None else None
     if error:
         raise ValueError(error)

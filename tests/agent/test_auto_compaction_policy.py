@@ -106,3 +106,34 @@ def test_a_usage_less_turn_after_a_native_compaction_brakes_the_next_attempts():
     agent = SimpleNamespace(_native_compaction_awaiting_usage=True)
     _usage_less_after_compaction(agent, compressor)
     assert agent._native_compaction_awaiting_usage is False and len(cooldowns) == 1 and cooldowns[0] > 0
+
+
+@pytest.mark.parametrize("raw, expected", [
+    (0, None), (-5, None), ("0", None), ("lots", None), (True, 1),
+    (100_000.0, 100_000), ("100000", 100_000), (150_000, 150_000),
+])
+def test_ordinary_threshold_tokens_parse_as_upstream_accepted_them(raw, expected):
+    """An ordinary Hermes route never refuses a threshold_tokens value upstream accepted: the policy and the
+    compressor cap agree with upstream's lenient parsing (non-positive or garbage: the ratio-only cap)."""
+    settings = _parse_compression_config(host("chat_completions"), {"compression": {"threshold_tokens": raw}})
+    assert settings.threshold_tokens == expected
+    assert settings.auto_policy.mode == "hermes" and settings.auto_policy.token_limit == expected
+
+
+@pytest.mark.parametrize("raw", [0, -5, "lots", True, 100_000.5])
+def test_native_threshold_tokens_stay_strict(raw, monkeypatch):
+    from agent import agent_runtime
+    from agent.auto_compaction import resolve_policy
+    from agent.native_runtime_host import NativeRuntime
+
+    class _Native(NativeRuntime):
+        name = api_mode = "example_native"
+        session_attr = "_example_session"
+
+        def eligible(self, provider, requested_provider=""):
+            return False
+
+    monkeypatch.setattr(agent_runtime._runtime_registry, "_providers", dict(agent_runtime._runtime_registry._providers))
+    agent_runtime.register_runtime(_Native())
+    with pytest.raises(ValueError, match="positive integer"):
+        resolve_policy({"threshold_tokens": raw}, "example_native")
