@@ -919,9 +919,13 @@ class _NativeCompaction:
     def begin(self) -> None:
         """The compaction status and activity heartbeat while the native operation runs."""
         from agent.conversation_compression import COMPACTION_STATUS, _CompressionActivityHeartbeat
+        from agent.session_activity import compaction_persists_session_activity
         with contextlib.suppress(Exception):
             self._agent._emit_status(COMPACTION_STATUS)
-        self._heartbeat = _CompressionActivityHeartbeat(self._agent, emit_client_status=True).start()
+        # A background pass (cache_expiry, idle outside a turn) keeps liveness without advancing durable recency.
+        persist = compaction_persists_session_activity(self._agent, (self._seed or {}).get("trigger_source"))
+        self._heartbeat = _CompressionActivityHeartbeat(self._agent, emit_client_status=True,
+                                                        persist_activity=persist).start()
 
     def end(self, ok: bool) -> None:
         if self._heartbeat is not None:
