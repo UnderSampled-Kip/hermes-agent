@@ -76,13 +76,15 @@ class PendingControls:
                     self.events.publish(session_id, {'prompt_id': prompt_id,
                         'execution_generation': prompt['execution_generation']}, event_type='approval.settled')
 
-    def snapshot(self, session_id, generation):
+    def snapshot(self, session_id, generation, *, fence=True):
+        """The pending prompts; settles inactive ones and, with ``fence``, every turn prompt not of ``generation``."""
         with self.events.lock:
             for prompt_id, (route, prompt) in list(self.pending.items()):
                 active = (prompt_id in self.remote_responders or
                           (not route.event.is_set() if prompt['kind'] == 'clarify' else
                            any(p['request_id'] == prompt_id for p in list_gateway_approvals(route))))
-                if (prompt['execution_generation'] != generation and 'lease_id' not in prompt) or not active:
+                stale = fence and prompt['execution_generation'] != generation and 'lease_id' not in prompt
+                if stale or not active:
                     del self.pending[prompt_id]
                     self.remote_responders.pop(prompt_id, None)
                     self.events.publish(session_id, {'prompt_id': prompt_id,
@@ -91,7 +93,10 @@ class PendingControls:
 
     def respond(self, session_id, generation, prompt_id, response, *, kind="approval"):
         with self.events.lock:
-            self.snapshot(session_id, generation)
+            # A lease prompt is answered with its own (older) generation: that never settles the running turn's prompts.
+            entry = self.pending.get(prompt_id)
+            fence = entry is None or 'lease_id' not in entry[1]
+            self.snapshot(session_id, generation, fence=fence)
             entry = self.pending.get(prompt_id)
             if entry is None:
                 return {'status': 'already_resolved', 'prompt_id': prompt_id}
@@ -107,7 +112,7 @@ class PendingControls:
                 self.remote_responders[prompt_id](kind, prompt_id, response[field])
                 del self.remote_responders[prompt_id]
                 del self.pending[prompt_id]
-                self.events.publish(session_id, {'prompt_id': prompt_id, 'execution_generation': generation},
+                self.events.publish(session_id, {'prompt_id': prompt_id, 'execution_generation': prompt['execution_generation']},
                                     event_type=kind + '.settled')
                 return {'status': 'resolved', 'prompt_id': prompt_id}
             if kind == 'clarify':
@@ -117,12 +122,12 @@ class PendingControls:
                     raise AuthorityRefusal('invalid_params')
                 # An empty answer is the documented skip; the waiter reads a bare "" as a timeout.
                 resolved = resolve_gateway_clarify(prompt_id, response['answer'] if response['answer'].strip() else SKIPPED)
-                self.snapshot(session_id, generation)
+                self.snapshot(session_id, generation, fence=fence)
                 return {'status': 'resolved' if resolved else 'already_resolved', 'prompt_id': prompt_id}
             if not isinstance(response, dict) or set(response) != {'choice'} or response['choice'] not in prompt['choices']:
                 raise AuthorityRefusal('invalid_params')
             # The tools lock arbitrates native taps versus attached responders;
             # an exact request ID can never consume the next FIFO approval.
             resolved = resolve_gateway_approval(route, response['choice'], request_id=prompt_id)
-            self.snapshot(session_id, generation)
+            self.snapshot(session_id, generation, fence=fence)
             return {'status': 'resolved' if resolved else 'already_resolved', 'prompt_id': prompt_id}
