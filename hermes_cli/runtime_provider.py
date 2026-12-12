@@ -946,19 +946,27 @@ def _get_model_config() -> dict[str, Any]:
     return cfg
 
 
+# This installation's own spellings (local-hacks layer, not for upstream): our configs and sessions said ``codex`` for the
+# Codex runtime's own login before its provider became ``codex_app_server``. Upstream's ``codex`` is ``openai-codex``.
+LOCAL_PROVIDER_ALIASES = {"codex": "codex_app_server"}
+
+
 def resolve_requested_provider(requested: Optional[str] = None) -> str:
     """Provider request from explicit arg, then config, then ``HERMES_INFERENCE_PROVIDER``, else
     "auto". Config beats the env so chat uses the endpoint the user last saved, not a stale
     shell/.env override."""
     if requested and requested.strip():
-        return requested.strip().lower()
-    cfg_provider = _get_model_config().get("provider")
-    if isinstance(cfg_provider, str) and cfg_provider.strip():
-        return cfg_provider.strip().lower()
-    from agent.session_client_env import bound_client_env
-    client = bound_client_env()  # a local session's turn: its client's export, never the daemon's
-    requested = client.get("HERMES_INFERENCE_PROVIDER", "") if client is not None else get_secret_str("HERMES_INFERENCE_PROVIDER", "")
-    return requested.strip().lower() or "auto"
+        name = requested
+    else:
+        cfg_provider = _get_model_config().get("provider")
+        if isinstance(cfg_provider, str) and cfg_provider.strip():
+            name = cfg_provider
+        else:
+            from agent.session_client_env import bound_client_env
+            client = bound_client_env()  # a local session's turn: its client's export, never the daemon's
+            name = client.get("HERMES_INFERENCE_PROVIDER", "") if client is not None else get_secret_str("HERMES_INFERENCE_PROVIDER", "")
+    name = name.strip().lower() or "auto"
+    return LOCAL_PROVIDER_ALIASES.get(name, name)
 
 
 # ── extracted collaborators (re-exported; see module docstring) ────────────────────────────
